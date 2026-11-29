@@ -129,7 +129,7 @@ constexpr char kSchema[] =
           "\"width_ms\",\"transfer_ms\",\"transfer_deg\",\"coast_margin_j\",\"margin_j\",\"work_j\","
           "\"work_supported\",\"ready_after_us\",\"solve_us\",\"gate_mask\",\"baseline_flags\","
           "\"raw_vbat_mv\",\"model_vbat_mv\",\"model_vbat_status\",\"phase\",\"anchor\","
-          "\"terminal_deg\",\"terminal_ms\",\"coast_frames\",\"pulse_id\",\"current_after_zero_ms\",\"capture_us32\"],\"rows\":[";
+          "\"terminal_deg\",\"terminal_ms\",\"coast_frames\",\"pulse_id\",\"current_after_zero_ms\",\"capture_us32\",\"imu_age_us\"],\"rows\":[";
 constexpr size_t kFooterBytes = sizeof(",\"metadata_json_final_bytes\":4294967295}") - 1;
 constexpr size_t kClosingBytes = sizeof("],\"exported\":4294967295}") - 1;
 // Two brackets, 41 values and 40 commas.
@@ -205,6 +205,7 @@ void SupportTransferAudit::append(PsramString& json) const {
     row.integer(s.pulse_id);
     if (s.current_after_zero_ms == UINT16_MAX) row.number(NAN); else row.integer(s.current_after_zero_ms);
     row.integer(s.captured_us);
+    if (s.imu_age_us == UINT16_MAX) row.number(NAN); else row.integer(s.imu_age_us);
     row.finish();
   };
   uint32_t exported = 0;

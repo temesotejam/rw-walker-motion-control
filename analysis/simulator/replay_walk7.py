@@ -42,6 +42,50 @@ def run(exe, lines):
                           capture_output=True, check=True).stdout.splitlines()
 
 
+def snapshot_gyro_clocks(snapshots, imu, epoch):
+    """Date the gyro actually used by each periodic support call, in unwrapped us."""
+    stamps = sorted(imu)
+    calls = {int(r["packet"]): r for r in snapshots}
+    captured = {n: epoch + ((int(r["capture_us32"]) - epoch) & 0xffffffff)
+                for n, r in calls.items()}
+    clocks = {}
+    for n, r in calls.items():
+        at = captured[n]
+        if r.get("imu_age_us", "") != "":
+            clocks[n] = (at - int(r["imu_age_us"]), "recorded")
+        elif not int(r["gate_mask"]) & 1:
+            nearby = stamps[bisect_right(stamps, at-10001):bisect_right(stamps, at)]
+            matched = [s for s in nearby if abs(imu[s][0] - float(r["lateral_deg"])) <= .0051
+                       and abs(imu[s][1] - float(r["rate_dps"])) <= .011]
+            if len(matched) == 1:
+                clocks[n] = (matched[0], "matched")
+
+    # Old logs lack a gyro timestamp on this row. observeSupportTransfer
+    # stored (v_now-v_prev)/dt for consecutive foot packets. A directly
+    # known neighbor can date the missing acquisition. A later neighbor
+    # supplies only the historical clock, never an input to that decision.
+    estimates = defaultdict(list)
+    for n, curr in calls.items():
+        prev = calls.get(n-1)
+        if not prev or not curr["accel_dps2"]:
+            continue
+        accel = float(curr["accel_dps2"])
+        if not math.isfinite(accel) or abs(accel) < 5:
+            continue  # Rounded rates poorly constrain the interval at low acceleration.
+        dt = round(1e6 * (float(curr["rate_dps"]) - float(prev["rate_dps"])) / accel)
+        if not 15000 <= dt <= 50000:
+            continue
+        if n-1 in clocks and n not in clocks:
+            estimates[n].append(clocks[n-1][0] + dt)
+        if n in clocks and n-1 not in clocks:
+            estimates[n-1].append(clocks[n][0] - dt)
+    for n, candidates in estimates.items():
+        if (not int(calls[n]["gate_mask"]) & 1 and max(candidates)-min(candidates) <= 50
+                and all(0 <= captured[n]-s <= 10000 for s in candidates)):
+            clocks[n] = (min(candidates), "recovered")
+    return clocks
+
+
 def restart_replay(exe, meta, samples, epoch, packets, frames, peaks, decisions):
     fore = meta["walking_energy"]["fore_aft_motion_guard"]
     # The guard has no per-sample allow bit in RWLOG v56. Accept only a run
@@ -132,6 +176,19 @@ def replay(folder, exe, after_first=False, event_allocation=False, bilateral=Fal
         raise ValueError("Ambiguous source images")
     frame_times = [f["control_observed_us"] for f in frames]
     packets = rows(folder, "foot_periodic")
+    packet_times = [epoch + int(p["publish_us"]) for p in packets]
+    flags_order = ("timestamp_valid", "frame_valid", "zero_ready", "left_valid", "right_valid",
+                   "left_control_range_ok", "right_control_range_ok")
+
+    def latest_frame(at):
+        index = bisect_right(frame_times, at) - 1
+        if index < 0:
+            return [0, 0, 0, None, None]
+        frame = frames[index]
+        return [sum(1 << i for i, key in enumerate(flags_order) if frame[key]),
+                max(0, frame["measurement_time_us"] // 1000), (frame["control_observed_us"] - epoch) // 1000,
+                frame["left_deg"], frame["right_deg"]]
+
     timeseries = rows(folder, "timeseries")
     snapshots = rows(folder, "support_transfer_shadow")
     imu = {}
@@ -151,7 +208,7 @@ def replay(folder, exe, after_first=False, event_allocation=False, bilateral=Fal
             at = epoch + ((int(s["body_rate_sample_time_us"]) - epoch) & 0xffffffff)
             imu[at] = (float(s["pitch_mekf_detector_relative_deg"]),
                        (float(s["gy_dps"])-float(s["mekf_bias_y_dps"]))*meta["mekf_gyro_y_scale"])
-    imu_stamps = sorted(imu)
+    gyro_clocks = snapshot_gyro_clocks(snapshots, imu, epoch)
     wheel_times = sorted(wheel_speeds)
     # Ordinary ZERO is interpolated before its decision. An exact match on
     # milliseconds would discard real passages and the last wheel observation.
@@ -268,6 +325,9 @@ def replay(folder, exe, after_first=False, event_allocation=False, bilateral=Fal
             lines.append(wire("P",p["physical_peak_side"],p["peak_time_ms"],p["peak_amplitude_deg"],
                               bool(p["pending_command_matched"] and (p["pending_q_command_mA_s"] or 0)>0)))
         candidates = []
+        # The firmware caches the qualified zero-command current on a foot publication.
+        # A faster gyro tick may reuse that cache only after the snapshot and in that slot.
+        snapshot_cache = {}
         for r in sample_rows:
             at = epoch + ((int(r["capture_us32"]) - epoch) & 0xffffffff)
             number = int(r["packet"])
@@ -276,13 +336,6 @@ def replay(folder, exe, after_first=False, event_allocation=False, bilateral=Fal
             if published > at:
                 raise ValueError("Support snapshot predates its foot packet")
             flags = int(r["gate_mask"])
-            frame_index = bisect_right(frame_times, at) - 1
-            f = frames[frame_index] if frame_index >= 0 else None
-            flags_order = ("timestamp_valid", "frame_valid", "zero_ready", "left_valid", "right_valid",
-                           "left_control_range_ok", "right_control_range_ok")
-            raw = [sum(1 << i for i,k in enumerate(flags_order) if f[k]),
-                   max(0, f["measurement_time_us"] // 1000), (f["control_observed_us"] - epoch) // 1000,
-                   f["left_deg"], f["right_deg"]] if f else [0, 0, 0, None, None]
             sides = []
             for side in ("left", "right"):
                 seq = int(p[side + "_sequence"])
@@ -310,18 +363,16 @@ def replay(folder, exe, after_first=False, event_allocation=False, bilateral=Fal
             stamp,rpm = wheel_speeds[wheel_times[wheel_index]] if wheel_index >= 0 else (0,None)
             if ((at-stamp) & 0xffffffff) > 50000:
                 rpm = None
-            # A CAD snapshot stores its capture clock and freshness gate, not
-            # its gyro clock. Match the rounded observed angle and rate to the
-            # logged IMU sample. Otherwise use the worst age allowed by that
-            # gate, particularly for the first few milliseconds after release.
-            stamps = imu_stamps[bisect_right(imu_stamps,at-10001):bisect_right(imu_stamps,at)]
-            matching = [stamp for stamp in stamps if abs(imu[stamp][0]-float(r["lateral_deg"]))<=.0051 and
-                        abs(imu[stamp][1]-float(r["rate_dps"]))<=.011]
-            age = 10001 if flags & 1 else (at-min(matching) if matching else 10000)
-            candidates.append((at, 0, wire("S", at, r["time_ms"], (at-age)&0xffffffff, age,
-                active, number, epoch + int(p["slot_us"]), published, *sides, *raw, r["lateral_deg"],
+            clock = gyro_clocks.get(number)
+            # An undated packet can cancel an already armed return, but cannot
+            # serve as timed evidence for a new pulse in the event-energy model.
+            age = at-clock[0] if clock else (10001 if flags & 1 else 10000)
+            foot = [number, epoch + int(p["slot_us"]), published, *sides]
+            snapshot_cache[number] = (at, foot, active, aligned, at-current_age, r, rpm)
+            candidates.append((at, 0, clock[0] if clock else None, wire("S", at, r["time_ms"], (at-age)&0xffffffff, age,
+                active and (bool(clock) or not bilateral), *foot, *latest_frame(at), r["lateral_deg"],
                 r["rate_dps"], r["fore_aft_deg"], r["accel_dps2"], aligned, r["goal_ma"], current_age,
-                min(remaining,int(r["cap_ms"])),rpm)))
+                min(remaining,int(r["cap_ms"])),rpm,r["time_ms"],rpm)))
         # Preserve cancellations visible on independent IMU samples between the
         # 40 Hz publications, including an observed zero or reversal.
         for s in timeseries:
@@ -332,8 +383,40 @@ def replay(folder, exe, after_first=False, event_allocation=False, bilateral=Fal
             age = int(s["imu_sample_age_us"])
             at = epoch + ((stamp - epoch) & 0xffffffff) + age
             rate = (float(s["gy_dps"]) - float(s["mekf_bias_y_dps"])) * meta["mekf_gyro_y_scale"]
-            candidates.append((at, 1, wire("I", at, now, stamp, age, s["pitch_mekf_detector_relative_deg"], rate)))
-        lines.extend(line for _, _, line in sorted(candidates))
+            if bilateral:
+                slot = bisect_right(packet_times, at)
+                saved = snapshot_cache.get(slot)
+                if saved and saved[0] <= at:
+                    _, foot, active, aligned, current_at, shadow, snapshot_rpm = saved
+                    # Do not look ahead to the next camera/current result or supply the
+                    # 25 ms acceleration on this independent gyro sample.
+                    wheel_i = bisect_right(wheel_times, at)-1
+                    wheel_stamp, rpm = wheel_speeds[wheel_times[wheel_i]] if wheel_i >= 0 else (0,None)
+                    if ((at-wheel_stamp) & 0xffffffff) > 50000:
+                        rpm = None
+                    active = active and s["pulse_active"] == "0" and rpm is not None
+                    fore = float(s["roll_mekf_abs_deg"]) - walking["fore_aft_motion_guard"]["start_roll_deg"]
+                    candidates.append((at, 1, at-age, wire("S", at, now, stamp, age, active, *foot, *latest_frame(at),
+                        s["pitch_mekf_detector_relative_deg"], rate, fore, None, aligned, shadow["goal_ma"],
+                        at-current_at, min(remaining, int(shadow["cap_ms"])), rpm, shadow["time_ms"], snapshot_rpm)))
+                    continue
+            candidates.append((at, 1, at-age, wire("I", at, now, stamp, age, s["pitch_mekf_detector_relative_deg"], rate)))
+        # Firmware runs once per acquisition. A periodic snapshot is that
+        # call, even if several logger rows later repeat the same acquisition.
+        ordered = sorted(candidates, key=lambda c: (c[0], c[1]))
+        periodic_stamps = iter(stamp for _, independent, stamp, _ in ordered if not independent and stamp is not None)
+        next_periodic = next(periodic_stamps, None)
+        last_gyro = -1
+        for _, independent, stamp, line in ordered:
+            if bilateral and stamp is not None:
+                if not independent:
+                    next_periodic = next(periodic_stamps, None)
+                elif next_periodic is not None and stamp >= next_periodic:
+                    continue
+                if stamp <= last_gyro:
+                    continue
+                last_gyro = stamp
+            lines.append(line)
 
     for reply in run(exe, lines):
         if reply.startswith("G "):

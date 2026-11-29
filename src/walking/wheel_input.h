@@ -668,17 +668,36 @@ constexpr char kRevision[]="return_aid_then_main_energy_v18";
 constexpr uint16_t kEnvelopeMs=walking_energy_policy::kMaxPulseMs;
 enum class Kind : uint8_t { ReturnAid,Main,PostAid,Recheck };
 
+// For the event work fit, Q is in mA s. During a longer pulse current stays
+// below the larger endpoint. Bound the extension inside the observed charge range.
+inline uint16_t supportedMainWidth(uint16_t base_ms,float base_q,float i0,float goal,uint16_t proposed_ms) {
+  const float max_q=lateral_energy::workCoefficients(1,true).charge_max_mAs;
+  const float room_ms=1000.f*(max_q-base_q)/std::fmax(i0,goal);
+  const auto extra=static_cast<uint16_t>(std::fmax(0.f,std::fmin(room_ms,float(kEnvelopeMs))));
+  return std::min<uint16_t>(proposed_ms,base_ms+extra);
+}
+
 class Ledger {
  public:
   void reset(){*this=Ledger{};}
   // Call for an accepted source peak. Repeated calls for that peak preserve
   // its spending. A stale peak, or a new peak while output is unresolved,
   // cannot restore allowance. Run-relative peak timestamps are ordered.
-  bool sourcePeak(uint32_t peak){
+  bool sourcePeak(uint32_t peak,int source_side=0,bool matched_main=false){
     if(!peak)return false;
     if(peak==peak_ms_)return true;
     if(active() || (peak_ms_ && peak<peak_ms_))return false;
-    reset();peak_ms_=peak;return true;
+    const bool paired=source_side && source_side==-source_side_ && peak-peak_ms_<=1500;
+    const uint32_t previous=spent_ms_;
+    const bool closed=main_used_;
+    reset();peak_ms_=peak;source_side_=source_side;
+    if (paired && previous>kEnvelopeMs)
+      limit_ms_=previous>=2u*kEnvelopeMs?0:2u*kEnvelopeMs-previous;
+    // A completed negative-going half can donate its unused time to the
+    // following positive ZERO. Never carry credit across a second peak.
+    if (paired && closed && matched_main && source_side==-1 && previous>0 && previous<kEnvelopeMs)
+      main_credit_ms_=std::min<uint32_t>(20,kEnvelopeMs-previous);
+    return true;
   }
   uint16_t cap(uint32_t peak,uint16_t requested_cap=kEnvelopeMs)const{
     if(!matches(peak))return 0;
@@ -705,8 +724,12 @@ class Ledger {
   // Call only after transport acceptance, or for a valid zero-width main
   // coast. A failed write has no reservation. Uncertain transport is handled
   // by the runner's existing unresolved-command stop, never by retrying here.
-  bool accepted(Kind kind,uint16_t width){
-    if (!allows(kind,peak_ms_) || width>remaining() || (!width && kind!=Kind::Main)) return false;
+  uint16_t mainCredit() const {return main_credit_ms_;}
+  bool accepted(Kind kind,uint16_t width,uint16_t credit=0){
+    if (!allows(kind,peak_ms_) || (credit && (kind!=Kind::Main || credit>main_credit_ms_)) ||
+        width>kEnvelopeMs || width>remaining(credit) ||
+        (!width && kind!=Kind::Main)) return false;
+    if (credit && width>remaining()) limit_ms_=static_cast<uint16_t>(spent_ms_+width);
     if (kind==Kind::Main) main_used_=true;
     else ++accepted_aids_;
     reserved_ms_=width;
@@ -726,14 +749,17 @@ class Ledger {
   uint32_t peakMs()const{return peak_ms_;}
   uint32_t spentMs()const{return spent_ms_;}
   uint16_t reservedMs()const{return reserved_ms_;}
-  uint16_t remaining()const{
-    if(spent_ms_>=kEnvelopeMs)return 0;
-    const uint16_t unspent=static_cast<uint16_t>(kEnvelopeMs-spent_ms_);
+  uint16_t remaining(uint16_t credit=0)const{
+    const uint16_t limit=limit_ms_+std::min(credit,main_credit_ms_);
+    if(spent_ms_>=limit)return 0;
+    const uint16_t unspent=static_cast<uint16_t>(limit-spent_ms_);
     return reserved_ms_>=unspent?0:static_cast<uint16_t>(unspent-reserved_ms_);
   }
  private:
   bool matches(uint32_t peak)const{return peak && peak==peak_ms_;}
   uint32_t peak_ms_=0,spent_ms_=0;
+  int8_t source_side_=0;
+  uint16_t limit_ms_=kEnvelopeMs,main_credit_ms_=0;
   uint16_t reserved_ms_=0;
   uint8_t accepted_aids_=0;
   bool main_used_=false;

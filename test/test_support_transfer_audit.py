@@ -87,7 +87,8 @@ def main():
         full = blocks[9]["support_transfer_shadow"]
         assert full["exported"] == full["stored"] == 1201
         assert [row[2] for row in full["rows"]] == list(range(1, 1202))
-        assert [row[-1] for row in full["rows"]] == list(range(2**32 - 1210, 2**32 - 9))
+        clock = full["columns"].index("capture_us32")
+        assert [row[clock] for row in full["rows"]] == list(range(2**32 - 1210, 2**32 - 9))
         carry, restarted = (block["support_transfer_shadow"] for block in blocks[11:13])
         observed = [dict(zip(carry["columns"], row)) for row in carry["rows"]]
         assert observed[0]["reason"] == observed[1]["reason"] == 0

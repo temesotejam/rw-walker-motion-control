@@ -285,6 +285,33 @@ static void turn_main_response(){
 #endif
 int main(){
 #if WALKING_EVENT_ENERGY
+#if WALKING_TURN_OBSERVER
+ for(unsigned variant=0;variant<4;++variant){
+  ExperimentRunner r;ready19(r);r.event_energy=true;
+  auto& budget=r.walking_half_cycle_budget_;
+  budget.reset();assert(budget.sourcePeak(400,1));
+  assert(budget.accepted(half_cycle_energy_budget::Kind::Main,60));assert(budget.complete(60));
+  assert(budget.sourcePeak(900,-1,variant!=3));
+  r.energy_control_autonomous_last_peak_ms_=900;r.energy_control_autonomous_last_peak_side_=-1;
+  assert(budget.accepted(half_cycle_energy_budget::Kind::ReturnAid,55));assert(budget.complete(55));
+  r.walking_energy_peaks_[1]=2.f;r.walking_energy_peak_ms_[1]=400;
+  confirmed_right_weak(r);
+  auto& cycle=r.gait_turn_run_.value.latest;
+  cycle.weak_side=variant==1 ? 1 : -1;cycle.turn_sign=1;
+  cycle.left_swing_deg=.7f;cycle.right_swing_deg=6.f;
+  clock19(r,1200);
+  auto& p=r.periodic_foot_packet_;p.count=48;p.epoch_us=1;p.published_us=mock_us-1000;
+  p.left.sequence=p.right.sequence=23;p.left.image_us=p.right.image_us=mock_us-(variant==2?90000:35000);
+  p.left.measured=p.left.estimated=.2f;p.right.measured=p.right.estimated=7.f;
+  main19(r,1200,19.f);
+  const auto& a=r.walking_energy_active_pulse_;
+  assert(a.executed && a.side==1 && !a.return_event && a.assisted_cycle);
+  if(!variant){
+    assert(a.turn_base_ms<=25 && a.guarded_ms>25 && a.guarded_ms<=45);
+    assert(a.turn_adjustment_j>0 && a.decision.charge_supported && a.turn_candidate_ms==a.guarded_ms);
+  }else assert(a.guarded_ms<=25 && a.turn_adjustment_j==0);
+ }
+#endif
  for(int side:{-1,1}){
   ExperimentRunner r;ready19(r);r.event_energy=true;
   r.energy_control_autonomous_last_peak_side_=-side;

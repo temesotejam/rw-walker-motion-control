@@ -30,7 +30,7 @@
 
 </details>
 
-**実機での呼び出し**　[測定開始の設定](control_setup/run_settings.h)から歩行モードを選び、[experiment_runner.cpp](experiment_runner.cpp) が足・胴体の観測ごとに判断し、ホイールの通電を開始・終了します。最初の補助を使っても中央までの残速が不足する場合、続く2回の減速観測に基づいて残り予算から一度だけ追加できます。停止後の再始動もこの測定ループ内で扱います。[再判定の条件と2試行の検証](../docs/SUPPORT_TRANSFER_V39.md#walk8-energy3)
+**実機での呼び出し**　[測定開始の設定](control_setup/run_settings.h)から歩行モードを選び、[experiment_runner.cpp](experiment_runner.cpp) が足・胴体の観測ごとに判断し、ホイールの通電を開始・終了します。最初の補助の後は、有効な足姿勢とジャイロで不足仕事を再評価します。左足の振り不足が続いたときは、正の中央通過に直前の未使用時間を配分できます。停止後の再始動もこの測定ループ内で扱います。[制御と2試行の検証](../docs/SUPPORT_TRANSFER_V39.md#walk8-energy4)
 
 **③の適用範囲**　通常版 `event_energy_v1` は同じ接近判定を左右に適用します。足裏の高さと胴体の減速から求める残速は推定値です。実際に荷重が移る時刻や歩幅は直接計測していません。[transfer_speed.h](walking/transfer_speed.h) にある左右別の到達履歴・経験式は旧版の比較に使えます。PCでの動画上の足縁交代後の速度推定も別に検証しています。[通常版の制御式](../docs/SUPPORT_TRANSFER_V39.md#walk8-event-energy) · [PCの3項式](../analysis/README.md#左右の移行候補の速度式を評価する)
 

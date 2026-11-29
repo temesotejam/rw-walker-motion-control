@@ -588,13 +588,32 @@ class PostAidObserver {
       peak_=0; return out;
     }
     const auto* p=in.periodic;
-    if (!p || !p->count || p->count==packet_) return out;
-    if (p->published_us<p->epoch_us+uint64_t(end_)*1000 || !std::isfinite(in.periodic_acceleration_dps2)) return out;
-    const bool adjacent=packet_ && p->count-packet_==1 && p->scheduled_us==slot_+periodic_foot::period_us;
-    const float last_decel=adjacent ? (recheck?recheck_decel_:decel_) : 0.f, last_speed=speed_;
+    if (!p || !p->count || p->published_us<p->epoch_us+uint64_t(end_)*1000) return out;
+    const bool between_images=p->count==packet_;
+    const uint32_t gyro_dt=in.sample_us-anchor_us_;
+    // An image certifies foot shape. A subsequent gyro observation can confirm
+    // continuing loss during the same 25 ms slot. Use the 6 ms confirmation
+    // interval already used by the event-energy approach observer.
+    if (between_images && (!in.event_energy || !anchor_us_ || gyro_dt<6000 ||
+                           gyro_dt>periodic_foot::period_us)) return out;
+    if (!between_images && !std::isfinite(in.periodic_acceleration_dps2)) return out;
+    const bool adjacent=between_images || (packet_ && p->count-packet_==1 && p->scheduled_us==slot_+periodic_foot::period_us);
+    float last_decel=adjacent ? (recheck?recheck_decel_:decel_) : 0.f;
+    const float last_speed=speed_;
     const float last_angle=angle_;
     const uint64_t last_image=image_;
-    packet_=p->count;slot_=p->scheduled_us;decel_=0;speed_=0;image_=0;
+    // At the next publication the whole intervening motion is known. The
+    // previous slot may still have been accelerating when a loss began.
+    // With constant deceleration the mean speed is v_start - a*dt/2.
+    if (in.event_energy && !between_images && adjacent && anchor_us_ && gyro_dt>=15000 && gyro_dt<=50000) {
+      const float dt=gyro_dt*1.e-6f;
+      const float mean_speed=(last_angle-distance)/dt;
+      if (mean_speed>0 && speed<last_speed)
+        last_decel=std::fmax(last_decel,2*(last_speed-mean_speed)/dt);
+    }
+    if (!between_images) {
+      packet_=p->count;slot_=p->scheduled_us;decel_=0;speed_=0;image_=0;anchor_us_=0;
+    }
     if (!adjacent) max_speed_=0;
     const auto& l=p->left;
     const auto& r=p->right;
@@ -620,17 +639,20 @@ class PostAidObserver {
           side*gap(l.estimated,r.estimated,in.fore_aft_deg,in.angle_deg)>0)) {
       max_speed_=0; return out;
     }
-    image_=l.image_us;speed_=speed;angle_=distance;max_speed_=std::fmax(max_speed_,speed);
-    const float a=-side*in.periodic_acceleration_dps2;
+    if (!between_images) {
+      image_=l.image_us;speed_=speed;angle_=distance;anchor_us_=in.sample_us;
+      max_speed_=std::fmax(max_speed_,speed);
+    }
+    const float a=between_images ? (last_speed-speed)/(gyro_dt*1.e-6f) : -side*in.periodic_acceleration_dps2;
     if (!(std::isfinite(a) && a>0 && (in.event_energy || speed*speed<2.f*a*distance))) return out;
-    decel_=a;
+    if (!between_images) decel_=a;
     const float kinetic=walking_energy_policy::passiveCoefficients(side).omega2_j*
                         lateral_energy::kRadPerDeg*lateral_energy::kRadPerDeg;
     // The foot camera is slower than the IMU. For a recheck the images certify
     // geometry; two new body samples, not two new exposures, certify the loss.
-    const bool post_motion=recheck ? distance<last_angle : image_>=p->epoch_us+uint64_t(end_)*1000;
-    if (!(last_decel>0 && speed<last_speed && last_image && image_>last_image &&
-          post_motion && std::isfinite(aligned_current_ma))) return out;
+    if (!(last_decel>0 && speed<last_speed && last_image && std::isfinite(aligned_current_ma))) return out;
+    if (!in.event_energy && !(image_>last_image &&
+        (recheck ? distance<last_angle : image_>=p->epoch_us+uint64_t(end_)*1000))) return out;
     // A passed work budget describes the command model. It need not all
     // appear as observable lateral kinetic energy, especially across impact.
     const float conservative=std::fmin(last_decel,a);
@@ -642,9 +664,12 @@ class PostAidObserver {
     const float one_slot_travel=speed*(periodic_foot::period_us*1.e-6f);
     const float carry=support_transfer_plan::kCarryDps;
     if (in.event_energy) {
-      // Two post-pulse losses agree that even the smaller deceleration would
-      // leave too little momentum at ZERO. The gyro must still be moving inward.
-      if (last_image<p->epoch_us+(uint64_t(end_)+1)*1000 || distance>=last_angle ||
+      // The current and previous body observations must both predict a deficit.
+      // Preserve the same one-degree coast margin as the primary IMU
+      // approach before intervening early.
+      if (distance>=last_angle ||
+          last_speed*last_speed>=coast_motion::requiredSpeedSquared(last_angle,carry,last_decel) ||
+          stopping_distance+1.f>=distance ||
           speed*speed>=coast_motion::requiredSpeedSquared(distance,carry,conservative))
         return out;
     } else if (!lost_first_work && (!continuation || distance-stopping_distance<=one_slot_travel)) return out;
@@ -686,7 +711,7 @@ class PostAidObserver {
     return out;
   }
  private:
-  uint32_t peak_=0,end_=0,packet_=0,ready_sample_us_=0;
+  uint32_t peak_=0,end_=0,packet_=0,ready_sample_us_=0,anchor_us_=0;
   uint64_t slot_=0,image_=0;
   float onset_speed_=0, first_work_=0, max_speed_=0, speed_=0, decel_=0, angle_=0, recheck_decel_=0;
 };

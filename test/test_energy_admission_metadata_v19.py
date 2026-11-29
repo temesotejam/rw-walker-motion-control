@@ -251,7 +251,11 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 [str(exe), 'mixed-first', '954133']).splitlines()
             assert first == retry and int(first_crc) == int(retry_crc) == zlib.crc32(retry)
             packed = parse(retry)
-            assert packed['walking_energy']['control_math_revision'] == 5
+            assert packed['walking_energy']['control_math_revision'] == 6
+            budget = packed['walking_energy']
+            assert (budget['base_half_cycle_ms'], budget['single_pulse_max_ms'],
+                    budget['left_swing_zero_max_credit_ms'], budget['combined_half_cycle_envelope_ms'],
+                    budget['consecutive_pair_budget_ms']) == (80, 80, 20, 100, 160)
             assert packed['walking_energy']['cad_hinge_deg_per_forward_camera_deg'] == -1
             rwlog = temp / 'event_energy_v1.rwlog'
             write_fixture(rwlog, packed)
@@ -272,7 +276,7 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 raw, _ = map(parse, payload.splitlines())
                 model = raw['walking_energy']
                 assert raw['walking_profile'] == 'event_energy_v1'
-                assert model['control_math_revision'] == 5 and model['total'] == expected
+                assert model['control_math_revision'] == 6 and model['total'] == expected
                 assert raw['energy_model'] == raw['wheel_work_model_revision'] == model['selector_revision'] == 'event_energy_v1'
                 assert raw['early_energy_main']['active'] is False
                 assert all(e['free_model_revision'] == 'event_energy_v1' for e in raw['event_revision_checks'] if e['branch'] == 24)

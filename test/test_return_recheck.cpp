@@ -33,7 +33,61 @@ Input load(const RecordedSlot& s,periodic_foot::Packet& p) {
   in.current_rise_tau_s=.031652216f;in.periodic=&p;in.target_j=.000432975f;
   return in;
 }
+
+// Two actual final rightward returns, aligned to their own measurement epochs.
+// Reusing a recent foot image cannot turn a repeated gyro read into new evidence.
+static void testEventEnergyAfterFirstAid() {
+  for (unsigned variant=0;variant<=7;++variant) {
+    PostAidObserver observer;
+    observer.arm(13815,13963,14.0008f,73.865e-6f);
+    periodic_foot::Packet p;
+    auto in=load({13979,559,47'000,-6.731153f,13.88795f,-156.471f,
+                  -.0429f,13.29536f,-.0501f,13.22585f},p);
+    in.peak_ms=13815;in.side=-1;in.event_energy=true;in.current_goal_ma=347.7515f;
+    in.current_age_us=7468;in.target_j=.000733424f;in.fore_aft_deg=1.34f;
+    const auto tick=[&](unsigned ms,uint32_t age,float angle,float rate) {
+      in.now=ms;in.sample_us=p.epoch_us+ms*1000ULL-age;in.sample_age_us=age;
+      in.angle_deg=angle;in.rate_dps=rate;
+      return observer.observe(in,p.epoch_us+ms*1000ULL,339.f,true);
+    };
+    if (variant==1) in.active=false;
+    assert(!tick(13979,1388,in.angle_deg,in.rate_dps).selected);
+    in.periodic_acceleration_dps2=NAN;  // Same foot packet, no new 40 Hz acceleration.
+    in.current_age_us=variant==2?50001:20175;
+    if (variant==3) p.right.image_us-=100001;
+    if (variant==4) assert(!tick(13985,1800,-6.60f,-1.f).selected);
+    if (variant==5) in.foot.run_id=2;
+    if (variant==6) assert(!tick(13979,1388,-6.52f,12.8f).selected);
+    if (variant==7) in.current_goal_ma=300;
+    const auto a=tick(13992,2153,-6.52f,12.79747f);
+    assert(a.selected==(variant==0 || variant==6));
+    if (a.selected) {
+      assert(a.evidence==Evidence::ContinuationShortfall && a.loss_cap_ms>26 &&
+             a.foot_age_ms<=75 && a.request_j>0 && a.gross_work_limit_j>=a.request_j);
+      assert(!tick(13998,1000,-6.48f,9.f).selected);
+    }
+  }
+
+  // The slot just after release was accelerating. By the next slot the
+  // observed angular travel and the lower end speed both show subsequent loss.
+  PostAidObserver observer;
+  observer.arm(11181,11351,21.3673f,112.191e-6f);
+  periodic_foot::Packet p;
+  const auto read=[&](const RecordedSlot& row,uint32_t age,float current) {
+    auto in=load(row,p); in.side=-1;in.event_energy=true;in.peak_ms=11181;
+    in.sample_age_us=age;in.sample_us=p.epoch_us+row.time*1000ULL-age;
+    in.target_j=.000733424f;in.fore_aft_deg=1.67f;in.current_goal_ma=347.75f;in.current_age_us=7410;
+    return observer.observe(in,p.epoch_us+row.time*1000ULL,current,true);
+  };
+  assert(!read({11377,455,29'000,-5.486655f,28.84792f,202.6114f,
+                .0154f,10.82873f,.0154f,10.62367f},10000,289).selected);
+  const auto changed=read({11404,456,33'000,-5.073504f,18.55212f,-380.0452f,
+                           -.08405f,10.18948f,-.08405f,9.875227f},1307,215);
+  assert(changed.selected && changed.loss_cap_ms>=12 && changed.loss_cap_ms<29);
+}
+
 int main() {
+  testEventEnergyAfterFirstAid();
   using namespace half_cycle_energy_budget;
   Ledger budget;
   assert(budget.sourcePeak(19395) && !budget.allowRecheck(19395));

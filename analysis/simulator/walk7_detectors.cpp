@@ -121,29 +121,35 @@ int main() {
       unsigned guarded_cap;
       std::cin >> in.current_age_us >> guarded_cap;
       const float rpm=number();
+      unsigned snapshot_ms;
+      std::cin >> snapshot_ms;
+      const float snapshot_rpm=number();
       in.periodic = &packet;
       const auto result = first_stage ? observer.observe(in,now,current,true,event_allocation)
                                       : observer.observeRecheck(in,now,current,event_allocation);
-      if (result.selected && guarded_cap > 0) {
+      if (result.selected && guarded_cap > 0 && std::isfinite(rpm)) {
         inverse.body_angle_deg = in.angle_deg; inverse.rate_dps = inverse.side*in.rate_dps;
         inverse.initial_current_ma = current; inverse.goal_current_ma = goal;
         inverse.return_work_j=result.request_j;
         // The snapshot stores the wheel-limited complete budget. The runner
         // applies the shorter stopping horizon before the wheel limiter.
-        const auto guard=[&](unsigned width){
+        const auto guard=[&](unsigned width,float speed,unsigned ms){
           auto copy=wheel;
-          return copy.limit(inverse.side,rpm,true,in.now,width);
+          return copy.limit(inverse.side,speed,true,ms,width);
         };
         unsigned raw=remaining;
-        while (raw && guard(raw)>guarded_cap) --raw;
-        const bool matched=std::isfinite(rpm) && guard(raw)==guarded_cap;
+        while (raw && guard(raw,snapshot_rpm,snapshot_ms)>guarded_cap) --raw;
+        const bool matched=std::isfinite(snapshot_rpm) && guard(raw,snapshot_rpm,snapshot_ms)==guarded_cap;
         inverse.cap_ms=std::min<unsigned>(matched?raw:guarded_cap,result.loss_cap_ms);
         const auto selected=half_cycle_energy_budget::selectPostAid(geometry,current_model,inverse,result.gross_work_limit_j);
-        const uint16_t before=std::min<uint16_t>(selected.width_ms,matched?guard(inverse.cap_ms):guarded_cap);
+        // A newer wheel reading can tighten the limit before another foot
+        // publication. Never exceed either observed or reconstructed bound.
+        const auto cap=std::min<unsigned>(guarded_cap,guard(inverse.cap_ms,rpm,in.now));
+        const uint16_t before=std::min<unsigned>(selected.width_ms,cap);
         const auto allocation=event_allocation ? return_crossing_work::planPostAidPassage(passages,in.peak_ms,
             in.now,remaining,current_model,inverse,in.target_j,result.gross_work_limit_j,
             result.deceleration_dps2,before) : return_crossing_work::Audit{};
-        const uint16_t width=allocation.final_ms?allocation.final_ms:before;
+        const uint16_t width=allocation.final_ms?std::min<unsigned>(allocation.final_ms,cap):before;
         const auto final=half_cycle_energy_budget::selectPostAid(geometry,current_model,inverse,result.gross_work_limit_j,width);
         const float extra=final.valid ? final.predicted_work_j-half_cycle_energy_budget::postAidCoastWork(
             inverse.rate_dps,current,width,inverse.event_energy,inverse.side) : 0;

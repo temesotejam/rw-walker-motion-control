@@ -3517,7 +3517,14 @@ bool ExperimentRunner::recordEnergyControlAutonomousPeak(uint32_t peak_ms, int8_
   energy_control_autonomous_last_peak_side_ = physical_side;
   energy_control_autonomous_last_peak_ms_ = peak_ms;
 #if defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
+#if WALKING_EVENT_ENERGY
+  walking_half_cycle_budget_.sourcePeak(peak_ms,isEventEnergyProfile()?physical_side:0,
+      event.pending_command_matched && complete_match && completed.ordinary_energy_zero &&
+      completed.side==physical_side && completed.peak_ms==walking_half_cycle_budget_.peakMs() &&
+      completed.output_end_ms<=peak_ms && completed.completion.duration_completed);
+#else
   walking_half_cycle_budget_.sourcePeak(peak_ms);
+#endif
 #endif
   energy_control_autonomous_zero_cross_consumed_for_peak_ = false;
   energy_control_autonomous_half_cycle_state_ = EnergyControlAutonomousHalfCycleState::WAIT_ZERO_CROSS;
@@ -4004,7 +4011,8 @@ void ExperimentRunner::observeSupportTransfer(uint32_t t, uint32_t sample_us, fl
   const uint64_t left_age = age(packet.left), right_age = age(packet.right);
   s.left_age_ms = left_age / 1000 < UINT16_MAX ? left_age / 1000 : UINT16_MAX;
   s.right_age_ms = right_age / 1000 < UINT16_MAX ? right_age / 1000 : UINT16_MAX;
-  if (s.captured_us - sample_us > 10000) s.gate_mask |= SupportTransferAudit::StaleImu;
+  s.imu_age_us=std::min<uint32_t>(UINT16_MAX,s.captured_us-sample_us);
+  if (s.imu_age_us>10000) s.gate_mask |= SupportTransferAudit::StaleImu;
   if (!packet.published_us || now < packet.published_us || now - packet.published_us > periodic_foot::period_us)
     s.gate_mask |= SupportTransferAudit::StalePacket;
   if (left_age > periodic_foot::maximum_age_us || right_age > periodic_foot::maximum_age_us ||
@@ -8853,6 +8861,7 @@ bool ExperimentRunner::tryWalkingEnergy(
   using PulseKind=half_cycle_energy_budget::Kind;
   const auto kind=recheck ? PulseKind::Recheck : post_aid ? PulseKind::PostAid :
       return_aid ? PulseKind::ReturnAid : PulseKind::Main;
+  uint16_t main_credit_ms=0;
   a.envelope_before_ms=walking_half_cycle_budget_.remaining();a.envelope_after_ms=a.envelope_before_ms;
   a.assisted_cycle=walking_half_cycle_budget_.aidUsed() || return_aid;
   a.return_evidence=return_aid?static_cast<uint8_t>(walking_return_observation_.evidence):0;
@@ -9255,6 +9264,43 @@ bool ExperimentRunner::tryWalkingEnergy(
   // Use the confirmed cycle only on an ordinary, already admissible motion
   // event. Both model inversions start with the same pre-command guard state.
   const auto& turn=gait_turn_run_.status();
+#if WALKING_EVENT_ENERGY
+  // Positive ZERO swings the left foot. If it is repeatedly short and the previous
+  // positive peak stayed low, use spare time only to supply the existing energy deficit.
+  const auto& cycle=turn.latest;
+  if (in.event_energy && side==1 && e.event_kind==0 && kind==PulseKind::Main && a.assisted_cycle &&
+      !optional_early_event_ && !stall_rescue_event_ && !foot_support_event_ && width &&
+      turn.enabled && cycle.reason==gait_turn::Reason::Confirmed && cycle.weak_side==-1 &&
+      cycle.turn_sign==1 && cycle.left_swing_deg<cycle.right_swing_deg && status_.steering.gyro_valid &&
+      cycle.end_ms>cycle.start_ms && t>=cycle.end_ms && t-cycle.end_ms<=cycle.end_ms-cycle.start_ms &&
+      in.same_side_peak_deg<in.target_deg && selected.saturated && actual.work_rate_supported &&
+      actual.charge_supported && walking_half_cycle_budget_.mainCredit()) {
+    const auto& p=periodic_foot_packet_;
+    const uint16_t credit=walking_half_cycle_budget_.mainCredit();
+    auto expanded=calculation;
+    expanded.cap_ms=std::min(tilt_priority_.timingCap(side,t,80),walking_half_cycle_budget_.remaining(credit));
+    if (expanded.cap_ms>in.cap_ms && p.left.sequence &&
+        periodic_foot::matchesPair(p,esp_timer_get_time(),p.left.sequence,p.left.image_us) &&
+        std::isfinite(p.left.measured) && std::isfinite(p.right.measured) &&
+        std::isfinite(p.left.estimated) && std::isfinite(p.right.estimated)) {
+      const auto proposal=energy::decide(lateral_energy_geometry_,walking_energy_current_,expanded);
+      auto next_guard=wheel_cycle_guard_;
+      if (proposal.valid && !proposal.coast) {
+        const auto limited=next_guard.limit(side,e.pre_input_wheel_speed_rpm,true,t,proposal.width_ms);
+        const uint16_t next=half_cycle_energy_budget::supportedMainWidth(width,actual.q_mas,
+            in.initial_current_ma,in.goal_current_ma,limited);
+        const auto after=energy::evaluateWidth(lateral_energy_geometry_,walking_energy_current_,expanded,next);
+        if (next>width && after.valid && after.charge_supported && after.unmet_j<actual.unmet_j) {
+          main_credit_ms=credit;
+          a.turn_cycle_end_ms=cycle.end_ms;a.turn_base_ms=width;a.turn_candidate_ms=next;
+          a.turn_adjustment_j=after.predicted_work_j-actual.predicted_work_j;
+          in.cap_ms=expanded.cap_ms;calculation=expanded;selected=proposal;guard=next_guard;width=next;actual=after;
+          a.requested_ms=selected.width_ms;
+        }
+      }
+    }
+  }
+#endif
   if (!in.event_energy && !small_step && e.event_kind==0 && !optional_early_event_ && !stall_rescue_event_ && !foot_support_event_ &&
       !walking_return_event_ && !a.assisted_cycle && !exhausted && width && !selected.coast &&
       energy_control_autonomous_target_peak_deg_==8.f && energy_control_autonomous_input_peak_percent_==0 &&
@@ -9399,7 +9445,7 @@ bool ExperimentRunner::tryWalkingEnergy(
     save();return true;
   }
 #if defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
-  if(!walking_half_cycle_budget_.accepted(kind,width)){
+  if(!walking_half_cycle_budget_.accepted(kind,width,main_credit_ms)){
     requestEmergencyStop("energy_envelope_reservation_failed");save();return true;
   }
   a.envelope_after_ms=walking_half_cycle_budget_.remaining();
@@ -9569,7 +9615,7 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
   json+=",\"walking_energy\":{\"revision\":\"walking_energy_admission_v19\",\"output_enabled\":true,\"branch\":24,";
   if (event_energy)
-    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":5,\"cad_hinge_deg_per_forward_camera_deg\":-1,\"optional_main_support_required\":false,";
+    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":6,\"cad_hinge_deg_per_forward_camera_deg\":-1,\"optional_main_support_required\":false,";
   else
     json+="\"selector_revision\":\"walking_energy_admission_v19\",\"control_math_revision\":2,\"optional_main_support_required\":true,";
 #if WALKING_TURN_OBSERVER
@@ -9590,7 +9636,10 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
     json+="\"arrival_feedback\":\"causal_completed_unassisted_main_only\",\"arrival_bias_limit_target_fraction\":0.25,";
     json+="\"return_budget\":\"explicit_local_rate_energy_reachability_J_only_no_nominal_U_or_passive_reservoir_credit\",\"return_budget_limit_target_fraction\":0.5,\"dropout_budget_limit_target_fraction\":0.25,";
   }
-  json+="\"return_then_main\":true,\"main_at_real_zero_after_aid\":true,\"combined_half_cycle_envelope_ms\":80,\"envelope_accounting\":\"accepted_reservation_replaced_by_all_actual_elapsed_software_ms\",";
+  if (event_energy)
+    json+="\"combined_half_cycle_envelope_ms\":100,\"base_half_cycle_ms\":80,\"single_pulse_max_ms\":80,\"consecutive_pair_budget_ms\":160,\"left_swing_zero_max_credit_ms\":20,\"post_aid_motion_source\":\"gyro_with_latest_qualified_sole_pose\",";
+  else json+="\"combined_half_cycle_envelope_ms\":80,";
+  json+="\"return_then_main\":true,\"main_at_real_zero_after_aid\":true,\"envelope_accounting\":\"accepted_reservation_replaced_by_all_actual_elapsed_software_ms\",";
   json+="\"aid_prediction_semantics\":\"available_J_zero;predicted_arrival_J_means_local_return_demand_fulfillment_not_next_peak\",\"aid_cutoff_at_fresh_mechanical_zero\":true,";
   json+="\"return_evidence_names\":[\"unavailable\",\"observed_shape\",\"recognition_dropout\",\"range_rejected\",\"observed_unseparated\"";
 #if SUPPORT_TRANSFER_STALL_V3

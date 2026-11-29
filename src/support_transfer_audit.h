@@ -24,6 +24,7 @@ class SupportTransferAudit {
     bool camera_forward_to_cad = false;
     uint16_t raw_vbat_mv = 0, model_vbat_mv = 0;
     uint8_t model_vbat_status = 2;
+    uint16_t imu_age_us = UINT16_MAX;
   };
   void begin(float rise_tau_s);
   void startRun();

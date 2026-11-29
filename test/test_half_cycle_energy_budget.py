@@ -56,6 +56,20 @@ int main(){
   assert(l.complete(UINT32_MAX));assert(l.remaining()==0 && l.spentMs()==UINT32_MAX);
   assert(!l.accepted(b::Kind::Main,1));assert(l.accepted(b::Kind::Main,0));}
  lateral_energy::Geometry g;lateral_energy::CurrentTable table;assert(table.prepare(.031652216f));
+ // Only a matched, alternating negative-going main can leave time for the positive ZERO.
+ // The next half repays measured time even when the stop request was one ms late.
+ for(bool matched:{false,true}){
+  b::Ledger l;assert(l.sourcePeak(100,1));assert(l.accepted(b::Kind::Main,64));assert(l.complete(64));
+  assert(l.sourcePeak(500,-1,matched));assert(l.mainCredit()==(matched?16:0));
+  assert(l.accepted(b::Kind::ReturnAid,40));assert(l.complete(40));assert(l.remaining()==40);
+  assert(!l.accepted(b::Kind::PostAid,50,16));
+  assert(l.accepted(b::Kind::Main,56,16)==matched);
+  if(matched){
+    assert(l.complete(57));assert(l.spentMs()==97);
+    assert(l.sourcePeak(900,1,true));assert(!l.mainCredit() && l.remaining()==63);
+    assert(!l.accepted(b::Kind::Main,64) && l.accepted(b::Kind::Main,63));
+  }
+ }
  auto in=input();const auto aid=b::decideReturnAid(g,table,in);
  assert(aid.valid && !aid.coast && aid.extrapolated && aid.width_ms>15);
  assert(aid.available_j==0 && close(aid.request_j,in.return_work_j));
