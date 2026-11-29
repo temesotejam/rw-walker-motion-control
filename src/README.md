@@ -25,7 +25,7 @@
 | [walking/contact_geometry.h](walking/contact_geometry.h) | ① 接地幾何。左右の足角・胴体姿勢から `supportGap()` で足裏の高さ差、`arcEntryDeg()` で受け側円弧の入口を求める。`potential()` は名目円弧上の傾きを位置エネルギーに換算する。 |
 | [walking/coast_motion.h](walking/coast_motion.h) | ② 接地までの運動。`Observer::observe()` が足姿勢と戻り途中の胴体角・角速度から減速を検出し、`stoppingDistanceDeg()` が停止までに進める角度を求める。 |
 | [walking/coast_motion.h](walking/coast_motion.h) | ③ 到達時の残速。左右とも、進入速度・減速・残り角度から受け足円弧まで惰性で進んだ場合の速度二乗を評価する。 |
-| [walking/required_work.h](walking/required_work.h) | ④ 不足仕事。`computePeakWork()` が目標ピークのエネルギーと惰行到達分の差を求める。戻り補助では `energyShortfall()` が受け側までの角度・減速・残したい速度を局所的な必要仕事に換算する。 |
+| [walking/required_work.h](walking/required_work.h) | ④ 不足仕事。`computePeakWork()` は目標ピークと惰行到達分のエネルギー差を求める。通常の中心通過では `nominalPulseRequest()` が直近の同側ピーク誤差を使って公称仕事に換算する。戻り補助では `energyShortfall()` が受け側までの角度・減速・残したい速度を必要仕事に換算する。 |
 | [walking/wheel_input.h](walking/wheel_input.h) | ⑤ 通電。`eventAidAllocation()` が先行補助と中心通過で必要な幅を同じ半周期に配分する。`widthForWork()` が電流の立ち上がりを考慮して仕事から通電幅を決める。 |
 
 </details>

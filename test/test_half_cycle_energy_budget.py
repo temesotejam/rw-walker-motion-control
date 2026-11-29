@@ -107,6 +107,20 @@ int main(){
   assert(c.current_end_ma>0);}
  // Single walking work scale on both sides, for ordinary pulses, guarded
  // widths, approach aid and its actual-duration completion.
+ {walking_return_energy::ArrivalFeedback history;
+  const float target=.0005f,coast=.0002f,nominal=.0001f;
+  history.observePulse(1,1000,.00055f,coast,nominal,target);
+  assert(close(history.pulseResidual(1,1010),.00015f));
+  assert(history.pulseResidual(-1,1010)==0 && history.pulseResidual(1,999)==0);
+  assert(close(history.pulseResidual(1,4000),.00015f) && history.pulseResidual(1,4001)==0);
+  history.observePulse(1,2000,.00005f,coast,.1f*target,target); // tiny pulse cannot overwrite
+  history.observePulse(1,999,.00005f,coast,nominal,target); // late/doubled sample
+  assert(close(history.pulseResidual(1,2001),.00015f));
+  history.observePulse(-1,2100,.00005f,coast,nominal,target);
+  assert(close(history.pulseResidual(-1,2101),-.00015f));
+  history.observePulse(1,2100,.00032f,coast,nominal,target);
+  assert(history.pulseResidual(1,2100)==0); // the last eligible matched pulse replaces the old error
+  history.reset();assert(history.pulseResidual(-1,2101)==0);}
  for(int side:{-1,1}) {
   auto x=in;x.event_energy=true;x.side=side;x.body_angle_deg=0;x.rate_dps=25;
   x.initial_current_ma=0;x.target_deg=8;
@@ -114,6 +128,33 @@ int main(){
   const auto main=walking_return_energy::decide(g,table,x);
   assert(main.valid && main.peak_correction_j==0 && main.extra_energy_j==0);
   const auto fit=lateral_energy::workCoefficients(side,true);
+  for(float residual:{-.0004f,-.00001f,0.f,.00001f,.0004f}) {
+   for(float target:{3.f,4.5f,6.f,8.f}) {
+    auto corrected=x;corrected.pulse_residual_j=residual;corrected.target_deg=target;
+    const auto pick=walking_return_energy::decide(g,table,corrected);
+    assert(pick.valid);
+    unsigned expected=0;
+    for(;expected<corrected.cap_ms;++expected){
+     const auto q=lateral_energy::charge(table,expected,0,corrected.goal_current_ma);
+     const float raw=lateral_energy::work(fit,corrected.rate_dps*lateral_energy::kRadPerDeg,q);
+     if(raw+std::fmin(.5f*raw,std::fmax(-.5f*raw,residual))>=pick.request_j)break;
+    }
+    assert(pick.width_ms==expected);
+    if(!expected)assert(pick.predicted_work_j==0 && close(pick.predicted_arrival_j,pick.available_j));
+    for(unsigned ms=1;ms<=expected;++ms){
+     const auto at=walking_return_energy::evaluateWidth(g,table,corrected,ms);assert(at.valid);
+     const float raw=lateral_energy::work(fit,corrected.rate_dps*lateral_energy::kRadPerDeg,at.q_mas);
+     const float effective=raw+std::fmin(.5f*raw,std::fmax(-.5f*raw,residual));
+     assert(close(at.predicted_work_j,effective));
+     energy_pulse_completion::Input p;p.side=side;p.event_energy=true;p.pulse_residual_j=residual;
+     p.goal_current_ma=corrected.goal_current_ma;p.initial_current_ma=0;p.rate_dps=corrected.rate_dps;
+     p.tau_s=table.tau;p.actual_elapsed_ms=ms;p.planned_ms=expected;
+     p.available_j=at.available_j;p.request_j=at.request_j;
+     const auto ended=energy_pulse_completion::evaluate(p);
+     assert(ended.work_valid && close(ended.arrival_j,at.predicted_arrival_j) && close(ended.unmet_j,at.unmet_j));
+    }
+   }
+  }
   for(float rate:{7.822225571f,44.548332214f}) {
    auto edge=x;edge.rate_dps=rate;
    assert(walking_return_energy::decide(g,table,edge).work_rate_supported);

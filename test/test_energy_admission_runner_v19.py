@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 from _project import ROOT
-from fixtures.energy.runner import build_runner_fixture, runner
+from fixtures.energy.runner import build_runner_fixture, method, runner
 
 fixture = build_runner_fixture()
 # Preserve the production emergency-stop pulse path while omitting unrelated
@@ -37,6 +37,7 @@ fixture = r'''
 struct GaitStateFixture {
  gait_turn::Status value;
  const gait_turn::Status& status() const {return value;}
+ void peak(int8_t,uint32_t,float) {}
 };
 #endif
 #if SUPPORT_TRANSFER_CARRY2
@@ -52,7 +53,27 @@ struct StreamDouble {
 #endif
 ''' + fixture
 fixture = fixture.replace('struct Status {', 'struct Status {\n#if WALKING_TURN_OBSERVER\n'
-    ' struct { bool gyro_valid = false; } steering;\n#endif\n', 1)
+    ' struct { bool gyro_valid = false; float yaw_deg = 0; } steering;\n#endif\n', 1)
+# Compile the complete production peak handler, including command/side matching,
+# actual completion checks, peak potential, and the half-cycle state transition.
+peak_header = (ROOT / 'src/psram_logger.h').read_text(encoding='utf8')
+peak_type = peak_header.split('  struct EnergyControlAutonomousPeakEvent {', 1)[1].split('\n  };', 1)[0]
+fixture = fixture.replace('namespace PsramLogger {', 'namespace PsramLogger {\n'
+    'struct EnergyControlAutonomousPeakEvent {' + peak_type + '\n};', 1)
+fixture = fixture.replace('struct Logger {', '''struct Logger {
+ PsramLogger::EnergyControlAutonomousPeakEvent last_peak;
+ bool energyControlAutonomousEventCapacityReached() const{return false;}
+ void markEnergyControlAutonomousEventOverflow(){}
+ void addEnergyControlAutonomousPeakEvent(const PsramLogger::EnergyControlAutonomousPeakEvent& e){last_peak=e;}
+''', 1)
+fixture = fixture.replace('struct Telemetry {', 'struct Telemetry {bool current_valid=true;'
+    'uint32_t current_sample_time_us=1999900;', 1)
+config = (ROOT / 'src/config.h').read_text(encoding='utf8')
+for key in ('TARGET_TOLERANCE_DEG', 'ENERGY_CONTROL_AUTONOMOUS_MIN_ZERO_TO_PEAK_MS'):
+    setting = re.search(r'^static constexpr [^\n]+ ' + key + r' = [^;]+;', config, re.MULTILINE)[0]
+    fixture = fixture.replace('namespace Config {', 'namespace Config {\n' + setting, 1)
+fixture = '#include "models/lateral_cg_energy.h"\n#include "models/low_peak_energy.h"\n' + \
+    '#include "control_trials/fixed_foot/one_peak_energy_inverse.h"\n' + fixture
 fixture = fixture.replace('struct EnergyControlAutonomousZeroCrossEvent {',
     'struct EnergyControlAutonomousZeroCrossEvent {\n#if WALKING_TURN_OBSERVER\n'
     ' uint8_t event_kind = 0;\n#endif\n', 1)
@@ -71,6 +92,22 @@ fixture = fixture.replace('class ExperimentRunner {public:', '''class Experiment
  bool transfer_recheck=false;
  bool event_energy=false;
  bool isEventEnergyProfile()const{return event_energy;}
+ bool recordEnergyControlAutonomousPeak(uint32_t,int8_t,float,float);
+ float energyControlPeakTarget(int8_t)const;
+ void notifyPositiveLeftPeak(int8_t,uint32_t,float,const PsramLogger::EnergyControlAutonomousPeakEvent&);
+ void recordFootPhasePeak(int8_t,uint32_t,float){} // Detached foot observer for the ZERO-only series.
+ void observeWheelWorkPeak(const PsramLogger::EnergyControlAutonomousPeakEvent&){assert(false);}
+ bool energyInverseMode()const{return false;}
+ wheel_speed_balance::Controller wheel_speed_balance_;
+ positive_left_boost::Controller positive_left_boost_;
+ gradual_start::Controller gradual_start_;
+ low_peak_energy::Feedback low_peak_feedback_;
+ peak_error_adaptation::Model peak_error_model_;
+ bool peak_adaptation_enabled_=false,negative_probe_mode_=false,energy_bridge_enabled_=true;
+ float inverse_negative_residual_j_[3]={},inverse_negative_pending_bias_j_=0;
+ uint8_t inverse_negative_residual_next_=0,inverse_negative_residual_count_=0,inverse_negative_extra_ms_=0;
+ uint16_t inverse_negative_pending_width_ms_=0;
+ float energy_control_autonomous_integral_plus_j_=0,energy_control_autonomous_integral_minus_j_=0;
  bool isRecoveryWalkingProfile()const{return recovery_profile;}
  bool isTransferRecheckProfile()const{return transfer_recheck;}
  bool isContinuationPriorityProfile()const{return continuation_priority;}
@@ -106,6 +143,9 @@ fixture = fixture.replace(observer_stub, '''
 observer_begin = runner.index('bool ExperimentRunner::observeInwardStallRescue(')
 observer_end = runner.index('#elif defined(WALKING_RETURN_ENERGY)', observer_begin)
 fixture += '\n#if WALKING_RETURN_HISTORY\n' + runner[observer_begin:observer_end] + '\n#endif\n}\n#endif\n'
+fixture += '\n#if WALKING_EVENT_ENERGY\n' + '\n'.join([
+    method('energyControlPeakTarget', 'float'), method('notifyPositiveLeftPeak', 'void'),
+    method('recordEnergyControlAutonomousPeak', 'bool')]) + '\n#endif\n'
 fixture += r'''
 static void refresh19(ExperimentRunner& r){
  fore_aft_motion_guard::Input in;in.valid=true;in.now_us=mock_us;in.sample_us=mock_us;
@@ -249,6 +289,7 @@ int main(){
   ExperimentRunner r;ready19(r);r.event_energy=true;
   r.energy_control_autonomous_last_peak_side_=-side;
   positive_bias(r,.0001f);
+  r.walking_arrival_feedback_.observePulse(side,1100,.00075f,.0002f,.0002f,.0005f);
   r.tryAngleEarlyCandidate(1200,mock_us,-side*.9f,side*32.f);
   assert(!r.status_.pulse_active && r.roller_obj.writes==0);
   r.walking_return_observation_.evidence=return_observation_policy::Evidence::PredictedArcShortfall;
@@ -261,6 +302,7 @@ int main(){
   r.walking_return_event_=r.stall_rescue_event_=false;
   const auto aid=r.walking_energy_active_pulse_;
   assert(aid.executed && aid.side==side && aid.main_reserve_ms>0 && aid.guarded_ms>0);
+  assert(!aid.ordinary_energy_zero && aid.arrival_bias_j==0);
   assert(aid.guarded_ms+aid.main_reserve_ms<=80 && r.roller_obj.last_command==side*1200);
   const unsigned crossing=aid.output_start_ms+3;
   clock19(r,crossing);
@@ -276,6 +318,37 @@ int main(){
   clock19(r,main.output_start_ms+main.guarded_ms);r.updateEnergyControlAutonomousPulse(mock_ms);
   assert(!r.status_.pulse_active && main.completion.valid && near(main.completion.work_j,
       lateral_energy::kEventWorkPerOmegaQ*main.start_rate_dps*lateral_energy::kRadPerDeg*main.completion.q_mas*.001f));
+ }
+ for(int side:{-1,1}){
+  ExperimentRunner r;ready19(r);r.event_energy=true;r.energy_control_autonomous_last_peak_side_=-side;
+  main19(r,1200,side*25.f);
+  const auto first=r.walking_energy_active_pulse_;
+  assert(first.executed && first.ordinary_energy_zero && first.arrival_bias_j==0);
+  clock19(r,first.output_start_ms+first.guarded_ms);r.updateEnergyControlAutonomousPulse(mock_ms);
+  clock19(r,1400);
+  assert(r.recordEnergyControlAutonomousPeak(1400,side,12.f,side*12.f));
+  assert(r.log_obj.last_peak.pending_command_matched && r.log_obj.last_peak.model_residual_observed);
+  const float learned=r.log_obj.last_peak.measured_energy_j-first.decision.available_j-
+      first.decision.predicted_work_j-.2f*first.decision.target_j;
+  assert(learned>0 && near(r.walking_arrival_feedback_.pulseResidual(side,1400),learned));
+  assert(r.walking_arrival_feedback_.pulseResidual(-side,1400)==0);
+  main19(r,1600,-side*25.f);
+  const auto other=r.walking_energy_active_pulse_;
+  assert(other.executed && other.ordinary_energy_zero && other.side==-side && other.arrival_bias_j==0);
+  clock19(r,other.output_start_ms+other.guarded_ms);r.updateEnergyControlAutonomousPulse(mock_ms);
+  clock19(r,1800);assert(r.recordEnergyControlAutonomousPeak(1800,-side,6.f,-side*6.f));
+  main19(r,2000,side*25.f);
+  const auto& main=r.walking_energy_active_pulse_;
+  assert(main.executed && main.ordinary_energy_zero && main.side==side && near(main.arrival_bias_j,learned));
+  const float nominal=lateral_energy::kEventWorkPerOmegaQ*main.start_rate_dps*lateral_energy::kRadPerDeg*main.decision.q_mas*.001f;
+  assert(near(main.decision.predicted_work_j,nominal+std::fmin(.5f*nominal,learned)));
+  clock19(r,main.output_start_ms+main.guarded_ms);r.updateEnergyControlAutonomousPulse(mock_ms);
+  const float elapsed=lateral_energy::kEventWorkPerOmegaQ*main.start_rate_dps*lateral_energy::kRadPerDeg*main.completion.q_mas*.001f;
+  assert(main.completion.work_valid && near(main.completion.work_j,elapsed+std::fmin(.5f*elapsed,learned)));
+  // The next peak updates against nominal work even though this command used a correction.
+  clock19(r,2200);assert(r.recordEnergyControlAutonomousPeak(2200,side,12.f,side*12.f));
+  const float next=r.log_obj.last_peak.measured_energy_j-main.decision.available_j-nominal-.2f*main.decision.target_j;
+  assert(next>0 && near(r.walking_arrival_feedback_.pulseResidual(side,2200),next));
  }
 #endif
 #if WALKING_RETURN_HISTORY

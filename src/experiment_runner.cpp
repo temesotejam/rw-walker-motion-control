@@ -3439,8 +3439,25 @@ bool ExperimentRunner::recordEnergyControlAutonomousPeak(uint32_t peak_ms, int8_
       peak_ms>energy_control_autonomous_pending_zero_ms_ &&
       peak_ms-energy_control_autonomous_pending_zero_ms_<=1500 &&
       imu_ && imu_->acquisitionHealthy() && !imu_->stale(millis());
-  walking_arrival_feedback_.observe(physical_side,peak_ms,event.measured_energy_j,
-      energy_control_autonomous_pending_model_energy_j_,walking_arrival_pending_bias_j_,event.target_energy_j,learn);
+#if WALKING_EVENT_ENERGY
+  if(isEventEnergyProfile()) {
+    if(learn && completed.ordinary_energy_zero && completed.side==physical_side &&
+       completed.peak_ms==energy_control_autonomous_last_peak_ms_ &&
+       completed.peak_ms<completed.trigger_ms && completed.output_end_ms<=peak_ms &&
+       completed.completion.duration_completed) {
+      // The calibration used the nominal prediction at the *guarded command*,
+      // with elapsed duration checked. Never learn against an already corrected forecast.
+      const float nominal=lateral_energy::work(lateral_energy::workCoefficients(physical_side,true),
+          completed.start_rate_dps*lateral_energy::kRadPerDeg,completed.decision.q_mas);
+      walking_arrival_feedback_.observePulse(physical_side,peak_ms,event.measured_energy_j,
+          completed.decision.available_j,nominal,completed.decision.target_j);
+    }
+  } else
+#endif
+  {
+    walking_arrival_feedback_.observe(physical_side,peak_ms,event.measured_energy_j,
+        energy_control_autonomous_pending_model_energy_j_,walking_arrival_pending_bias_j_,event.target_energy_j,learn);
+  }
   if(learn){event.model_residual_j=event.measured_energy_j-energy_control_autonomous_pending_model_energy_j_;
     event.model_residual_observed=true;}
 #endif
@@ -8703,6 +8720,7 @@ void ExperimentRunner::finishWalkingEnergyPulse(uint32_t now_ms,uint8_t reason){
   energy_pulse_completion::Input in;in.side=a.side;in.rate_dps=a.start_rate_dps;
 #if WALKING_EVENT_ENERGY
   in.event_energy=isEventEnergyProfile();
+  if(a.ordinary_energy_zero)in.pulse_residual_j=a.arrival_bias_j;
 #endif
   in.initial_current_ma=a.start_i0_ma;in.goal_current_ma=a.start_goal_ma;in.tau_s=a.start_tau_s;
   in.available_j=a.decision.available_j;in.request_j=a.decision.request_j;
@@ -8936,6 +8954,15 @@ bool ExperimentRunner::tryWalkingEnergy(
   in.arrival_bias_j=(small_step || in.event_energy)?0.f:walking_arrival_feedback_.bias(side,t,lateral_energy::potential(lateral_energy_geometry_,in.target_deg));
   in.return_work_j=walking_return_event_?walking_return_choice_.request_j:0;
   a.arrival_bias_j=in.arrival_bias_j;a.return_work_j=in.return_work_j;a.return_event=walking_return_event_;
+#if WALKING_EVENT_ENERGY
+  a.ordinary_energy_zero=in.event_energy && e.event_kind==0 && !a.optional && !a.rescue &&
+      !foot_support_event_ && !walking_return_event_ && !a.assisted_cycle &&
+      a.peak_ms==e.previous_peak_time_ms && energy_control_autonomous_last_peak_side_==-side;
+  if(a.ordinary_energy_zero){
+    in.pulse_residual_j=walking_arrival_feedback_.pulseResidual(side,t);
+    a.arrival_bias_j=in.pulse_residual_j;
+  }
+#endif
   if(walking_return_event_){a.return_deceleration_dps2=walking_return_choice_.deceleration_dps2;
     a.return_stopping_distance_deg=walking_return_choice_.stopping_distance_deg;
     a.return_foot_age_ms=
@@ -9539,7 +9566,7 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
   json+=",\"walking_energy\":{\"revision\":\"walking_energy_admission_v19\",\"output_enabled\":true,\"branch\":24,";
   if (event_energy)
-    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":3,\"optional_main_support_required\":false,";
+    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":4,\"optional_main_support_required\":false,";
   else
     json+="\"selector_revision\":\"walking_energy_admission_v19\",\"control_math_revision\":2,\"optional_main_support_required\":true,";
 #if WALKING_TURN_OBSERVER
@@ -9555,7 +9582,7 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
   json+="\"selector_revision\":\"walking_energy_transfer_v18\",";
 #endif
   if (event_energy)
-    json+="\"arrival_feedback\":\"off\",\"return_budget\":\"receiving_arc_distance_and_measured_deceleration\",\"carry_target_dps\":5,\"return_budget_limit_target_fraction\":null,\"dropout_budget_limit_target_fraction\":0,";
+    json+="\"arrival_feedback\":\"previous_same_side_completed_unassisted_zero_pulse\",\"pulse_error_deadband_target_fraction\":0.2,\"pulse_error_minimum_work_target_fraction\":0.1,\"pulse_error_limit_nominal_work_fraction\":0.5,\"pulse_error_max_age_ms\":3000,\"return_budget\":\"receiving_arc_distance_and_measured_deceleration\",\"carry_target_dps\":5,\"return_budget_limit_target_fraction\":null,\"dropout_budget_limit_target_fraction\":0,";
   else {
     json+="\"arrival_feedback\":\"causal_completed_unassisted_main_only\",\"arrival_bias_limit_target_fraction\":0.25,";
     json+="\"return_budget\":\"explicit_local_rate_energy_reachability_J_only_no_nominal_U_or_passive_reservoir_credit\",\"return_budget_limit_target_fraction\":0.5,\"dropout_budget_limit_target_fraction\":0.25,";
@@ -9925,6 +9952,9 @@ bool ExperimentRunner::serviceWalkingRestart(uint32_t t,uint32_t sample,float be
   }
   a.start=active_pulse_start_test_ms_;
   walking_restart_.accepted(width);
+#if WALKING_EVENT_ENERGY
+  if(isEventEnergyProfile())walking_arrival_feedback_.reset();
+#endif
   wheel_cycle_guard_=wheel;
   // The old half cycle ended without an opposite peak; its pending fitted
   // arrival must never be learned from the externally assisted next peak.

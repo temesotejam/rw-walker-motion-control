@@ -107,7 +107,7 @@ function supportTransferTrial(s) {
   return /^walking-support-transfer-v39(?:-|$)/.test(s?.diagnostic_build_id || '');
 }
 function walkingRelease(s) {
-  if (s?.diagnostic_build_id === 'walking-support-transfer-v39-walk8-energy1') return 8;
+  if (/^walking-support-transfer-v39-walk8-energy[12]$/.test(s?.diagnostic_build_id || '')) return 8;
   const match = /^walking-support-transfer-v39-walk([1-7])(?:-logfix[1-9][0-9]*)?$/.exec(s?.diagnostic_build_id || '');
   return match ? Number(match[1]) : 0;
 }

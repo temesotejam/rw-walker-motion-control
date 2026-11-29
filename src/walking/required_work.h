@@ -25,7 +25,18 @@ struct Input {
   float extra_energy_j=0;
   uint16_t cap_ms=kMaxPulseMs;
   bool event_energy=false; // Fixed coast baseline plus work from the current pulse.
+  float pulse_residual_j=0; // Previous matched same-side ordinary ZERO, after its dead band.
 };
+
+// Bias acts on the energy gained during a pulse. At zero work its effect is zero.
+inline float correctedPulseWork(float nominal_j, float residual_j) {
+  const float bound=.5f*nominal_j;
+  return nominal_j+std::fmax(-bound,std::fmin(bound,residual_j));
+}
+
+inline float nominalPulseRequest(float deficit_j, float residual_j) {
+  return std::fmax(deficit_j/1.5f,std::fmin(2.f*deficit_j,deficit_j-residual_j));
+}
 struct Decision {
   bool valid=false,selected=false,coast=false,saturated=false,extrapolated=false;
   bool rate_supported=false,charge_supported=false,early_state_transfer=false;
@@ -64,6 +75,7 @@ inline bool computePeakWork(const lateral_energy::Geometry& geometry,
      (!in.event_energy && (!std::isfinite(in.previous_peak_deg) || in.previous_peak_deg<0 ||
        (!std::isnan(in.same_side_peak_deg) && (!std::isfinite(in.same_side_peak_deg) || in.same_side_peak_deg<0)))) ||
      !std::isfinite(in.initial_current_ma) || !std::isfinite(in.goal_current_ma) || in.goal_current_ma<=0 ||
+     !std::isfinite(in.pulse_residual_j) ||
      (!in.event_energy && (!std::isfinite(in.extra_energy_j) || in.extra_energy_j<0)))return false;
   const auto c=lateral_energy::workCoefficients(in.side,in.event_energy);
   const auto passive=passiveCoefficients(in.side);
@@ -150,6 +162,21 @@ inline bool updateWorkRequest(Decision& out, const Input& in) {
 class ArrivalFeedback {
  public:
   void reset(){*this=ArrivalFeedback{};}
+  float pulseResidual(int side,uint32_t now) const {
+    if(side!=1 && side!=-1)return 0;
+    const auto& p=pulse_[side>0];
+    return p.ms && now>=p.ms && now-p.ms<=3000 ? p.j : 0.f;
+  }
+  void observePulse(int side,uint32_t peak_ms,float measured_j,float coast_j,float nominal_j,float target_j) {
+    if((side!=1 && side!=-1) || !peak_ms || !std::isfinite(measured_j) || measured_j<0 ||
+       !std::isfinite(coast_j) || coast_j<0 || !std::isfinite(nominal_j) ||
+       !std::isfinite(target_j) || target_j<=0 || nominal_j<=.1f*target_j)return;
+    auto& p=pulse_[side>0];
+    if(peak_ms<=p.ms)return;
+    const float error=measured_j-(coast_j+nominal_j);
+    p.j=std::copysign(std::fmax(0.f,std::fabs(error)-.2f*target_j),error);
+    p.ms=peak_ms;
+  }
   float bias(int side,uint32_t now,float target_j)const{
     if((side!=1 && side!=-1) || !std::isfinite(target_j) || target_j<=0)return 0;
     const auto& s=state_[side>0];
@@ -168,6 +195,7 @@ class ArrivalFeedback {
     s.j=s.count?.75f*s.j+.25f*residual:residual;s.ms=now;if(s.count<255)++s.count;
   }
  private:
+  struct PreviousPulse {float j=0;uint32_t ms=0;}; PreviousPulse pulse_[2];
   struct State{float j=0;uint32_t ms=0;uint8_t count=0;};State state_[2];
 };
 } // namespace walking_return_energy

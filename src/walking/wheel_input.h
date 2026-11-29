@@ -12,6 +12,7 @@ namespace wheel_input {
 // request, its residual is reported by the caller after evaluating this width.
 inline uint16_t widthForWork(const lateral_energy::CurrentTable& current,
     const walking_energy_policy::Input& in, float requested_j, uint16_t& evaluations) {
+  requested_j=walking_energy_policy::nominalPulseRequest(requested_j,in.pulse_residual_j);
   const auto coefficients = lateral_energy::workCoefficients(in.side,in.event_energy);
   const float omega = in.rate_dps * lateral_energy::kRadPerDeg;
   uint16_t low = 0, high = in.cap_ms;
@@ -56,6 +57,7 @@ struct Input {
   uint32_t actual_elapsed_ms=0;
   uint16_t planned_ms=0;
   bool event_energy=false; // Must match the model that issued this pulse.
+  float pulse_residual_j=0;
 };
 struct Result {
   // valid covers inputs and finite current/charge arithmetic. A negative net
@@ -77,7 +79,7 @@ inline Result evaluate(const Input& in){
   if((in.side!=1 && in.side!=-1) || !std::isfinite(in.rate_dps) || in.rate_dps<0 ||
       !std::isfinite(in.initial_current_ma) || !std::isfinite(in.goal_current_ma) || in.goal_current_ma<=0 ||
       !std::isfinite(in.tau_s) || in.tau_s<=0 || !std::isfinite(in.available_j) || in.available_j<0 ||
-      !std::isfinite(in.request_j) || in.request_j<0)return out;
+     !std::isfinite(in.request_j) || in.request_j<0 || !std::isfinite(in.pulse_residual_j))return out;
   const auto c=lateral_energy::workCoefficients(in.side,in.event_energy);
   out.rate_supported=in.rate_dps>=c.rate_min_dps && in.rate_dps<=c.rate_max_dps;
   const double seconds=static_cast<double>(in.actual_elapsed_ms)*.001;
@@ -94,8 +96,9 @@ inline Result evaluate(const Input& in){
   out.charge_supported=lateral_energy::chargeSupported(c,out.q_mas,in.event_energy);
   out.extrapolated=!out.width_supported || !out.rate_supported || !out.charge_supported;
   if(out.q_mas<0){out.extrapolated=true;return out;}
-  out.work_j=in.actual_elapsed_ms?
+  const float nominal=in.actual_elapsed_ms?
       lateral_energy::work(c,in.rate_dps*lateral_energy::kRadPerDeg,out.q_mas):0.f;
+  out.work_j=walking_energy_policy::correctedPulseWork(nominal,in.pulse_residual_j);
   if(!std::isfinite(out.work_j) || out.work_j<0){out.work_j=NAN;out.extrapolated=true;return out;}
   out.arrival_j=in.available_j+out.work_j;
   out.unmet_j=std::fmax(0.f,in.request_j-out.work_j);
@@ -417,7 +420,7 @@ inline Decision peakBudget(const lateral_energy::Geometry& geometry,
   const float omega=in.rate_dps*lateral_energy::kRadPerDeg;
   const float maximum_q=lateral_energy::charge(current,in.cap_ms,in.initial_current_ma,in.goal_current_ma);
   if(!std::isfinite(out.available_j) || !std::isfinite(out.request_j) || !std::isfinite(maximum_q))return out;
-  out.maximum_work_j=maximum_q>0?lateral_energy::work(c,omega,maximum_q):0.f;
+  out.maximum_work_j=correctedPulseWork(maximum_q>0?lateral_energy::work(c,omega,maximum_q):0.f,in.pulse_residual_j);
   if(!std::isfinite(out.maximum_work_j) || out.maximum_work_j<0)return out;
   out.predicted_arrival_j=out.available_j;
   out.valid=out.selected=true;
@@ -441,7 +444,7 @@ inline Decision decide(const lateral_energy::Geometry& geometry,
       const float q=lateral_energy::charge(current,width,in.initial_current_ma,in.goal_current_ma);
       ++out.evaluations;
       if(q<0 || !std::isfinite(q))continue;
-      const float work=lateral_energy::work(c,omega,q);
+      const float work=correctedPulseWork(lateral_energy::work(c,omega,q),in.pulse_residual_j);
       if(!std::isfinite(work) || work<0)continue;
       const float candidate_error=std::fabs(work-out.request_j);
       if(candidate_error<error || (candidate_error==error && width<out.width_ms)){
@@ -467,7 +470,7 @@ inline Decision evaluateWidth(const lateral_energy::Geometry& geometry,
   const auto c=lateral_energy::workCoefficients(in.side,in.event_energy);
   const float omega=in.rate_dps*lateral_energy::kRadPerDeg;
   const float q=actual_width_ms?lateral_energy::charge(current,actual_width_ms,in.initial_current_ma,in.goal_current_ma):0.f;
-  const float work=actual_width_ms?lateral_energy::work(c,omega,q):0.f;
+  const float work=correctedPulseWork(actual_width_ms?lateral_energy::work(c,omega,q):0.f,in.pulse_residual_j);
   if(!std::isfinite(q) || q<0 || !std::isfinite(work) || work<0){
     out.valid=out.selected=false;out.reason=Reason::Invalid;return out;
   }
@@ -507,7 +510,8 @@ inline Decision atWidth(Decision out,const lateral_energy::CurrentTable& current
       out.valid=out.selected=false;out.saturated=true;out.reason=Reason::Invalid;
       out.predicted_work_j=out.predicted_arrival_j=NAN;return out;
     }
-    out.predicted_work_j=lateral_energy::work(c,in.rate_dps*lateral_energy::kRadPerDeg,out.q_mas);
+    out.predicted_work_j=walking_energy_policy::correctedPulseWork(
+        lateral_energy::work(c,in.rate_dps*lateral_energy::kRadPerDeg,out.q_mas),in.pulse_residual_j);
     if(!std::isfinite(out.predicted_work_j) || out.predicted_work_j<0){
       out.valid=out.selected=false;out.saturated=true;out.reason=Reason::Invalid;return out;
     }
@@ -548,7 +552,7 @@ inline Decision selectWidth(Decision out,const lateral_energy::CurrentTable& cur
       const float q=lateral_energy::charge(current,forced-1,in.initial_current_ma,in.goal_current_ma);
       ++out.evaluations;
       longer=!std::isfinite(q) || (q>=0 && lateral_energy::work(lateral_energy::workCoefficients(in.side,in.event_energy),
-          in.rate_dps*lateral_energy::kRadPerDeg,q)>=out.request_j);
+          in.rate_dps*lateral_energy::kRadPerDeg,q)>=walking_energy_policy::nominalPulseRequest(out.request_j,in.pulse_residual_j));
     }
     if(longer){out.valid=out.selected=false;out.reason=Reason::Invalid;return out;}
     return detail::atWidth(out,current,in,forced);

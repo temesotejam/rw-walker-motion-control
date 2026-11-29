@@ -2,6 +2,27 @@
 
 新しい試行を受け取ったら、[歩行シミュレータ](simulator/simulate.py) で胴体・足の応答を評価し、[walk7の入力再生](simulator/replay_walk7.py) で同じ観測から実機の判定を再現できる。ここで比較できる範囲は、新しい入力を最初に選ぶ時点までの実測軌道に限られる。入力を変えた後の歩幅・進行方向は別の実測で確認する。
 
+## エネルギー制御と画像からの3D復元を再現する
+
+歩行器の入力に採用した式、実測の誤差、PCで比較した早期通電を[walk8-energy2の検証](../docs/SUPPORT_TRANSFER_V39.md#walk8-energy2)にまとめた。通常ZEROから次のピークまでは36試行、支持移行前の判定には当時受領済みの足角が得られる試行を使う。次のコマンドは研究PCの元のRWLOGからCRCを再確認して再生する。PythonにNumPy、図と写真の計測にはOpenCVとMatplotlibが必要。
+
+```powershell
+$raw = "$env:USERPROFILE/Downloads"
+python -B analysis/simulator/optimize_zero_work.py $raw --chains --output analysis/local/energy-policy/zero-chain.json
+python -B analysis/simulator/approach_energy.py --raw-dir $raw --output analysis/local/early-energy/rebuilt --bootstrap 1000
+```
+
+3D復元には、試行105712643と302756926それぞれの `analysis/local/<試行>/sync/source=dv.mp4`、同フォルダーの一つ上の `shared-video.mp4`、`decoded/` の展開ログを使う。胴体4点の座標は組立GLBから取り出す。`--cad` でファイルを指定できる。足板の推論環境を作る手順は[MASt3Rの実行環境](mast3r/README.md)にある。
+
+```powershell
+python -B analysis/measurement/verify_video_body_motion.py --data analysis/local --output analysis/local/visual-energy-20261129
+python -B analysis/mast3r/validate_walking_clips.py --data analysis/local --output analysis/local/reproduced-foot --runtime analysis/local/mast3r-runtime
+python -B analysis/simulator/transfer_rollout.py --raw-dir $raw --plans analysis/local/early-energy/rebuilt/events.csv --video-windows analysis/local/visual-energy-20261129/camera-event-windows.csv --out analysis/local/energy-policy/rollout.json --plot analysis/local/energy-policy/rollout.png
+python -B analysis/measurement/verify_terminal_video.py --video-64352791 "$env:USERPROFILE/Pictures/Camera Roll/WIN_20261127_19_21_36_Pro.mp4" --video-72996579 analysis/local/72996579/shared-video.mp4 --output analysis/local/visual-energy-20261129
+```
+
+短期シミュレータは11/25の6試行で胴体の運動を同定し、11/27の4試行を評価に使う。角速度を一定と置く場合、足角を固定して胴体を積分する場合、足角も伝播させる場合を比較する。支持判定を前倒しした場合は、元の通電と同じ幅を遅らせた場合とを同じ初期状態から積分する。実行されなかった入力の図はモデル予測である。停止時の動画追跡は、LED同期の幅と射影が許す範囲で折り返しの有無を検証する。
+
 ## 新しいRWLOGを評価する
 
 リポジトリのルートから実行する。シミュレータはPython 3とNumPyを使う。実機と同じC++の判定を再生するには `g++` もPATHに必要。
@@ -48,11 +69,14 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 </details>
 
 <details>
-<summary>実測に基づくシミュレーション（23件）</summary>
+<summary>実測に基づくシミュレーション（26件）</summary>
 
 | ファイル | 役割 |
 | --- | --- |
 | [simulator/action_model.py](simulator/action_model.py) | ログから角速度の変化を学習し、正側ピークから中心へ戻る区間で別の電流入力を試算する。 |
+| [simulator/approach_energy.py](simulator/approach_energy.py) | 足姿勢と運動エネルギーから早期通電の利得を調べ、別試行・別日・試行単位再標本化で確認する。 |
+| [simulator/optimize_zero_work.py](simulator/optimize_zero_work.py) | エネルギー収支に対する通常ZEROの仕事補正を選び、単発と連続3半周期で予測する。 |
+| [simulator/transfer_rollout.py](simulator/transfer_rollout.py) | 早期通電を同じ初期状態から5 ms刻みで積分し、実際の指令の再生と外部映像に照合する。 |
 | [simulator/add_early_watch.py](simulator/add_early_watch.py) | 中心へ戻る途中に早めの監視角を加えた場合の検出・見逃しを比較する。 |
 | [simulator/aid_current_delivery.py](simulator/aid_current_delivery.py) | 左向きの補助入力で、中心通過または折り返しまでに届いた電流を積分する。 |
 | [simulator/arrival_calibration.cpp](simulator/arrival_calibration.cpp) | 右へ揺れる際の到達エネルギーと入力選択の本体コードをPCから呼び出す。 |
@@ -94,11 +118,14 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 </details>
 
 <details>
-<summary>足角・計測の分析（8件）</summary>
+<summary>足角・計測の分析（11件）</summary>
 
 | ファイル | 役割 |
 | --- | --- |
 | [measurement/analyze_energy_neutral_v14.py](measurement/analyze_energy_neutral_v14.py) | 足角を固定して重心高さの谷と左右の接触が切り替わる角度を比較する。 |
+| [measurement/verify_video_body_motion.py](measurement/verify_video_body_motion.py) | CADの実寸4点で動画の胴体位置を復元し、LEDとIMUで検証する。 |
+| [measurement/video_validation_inputs.json](measurement/video_validation_inputs.json) | 再現に使う動画のフレーム、LED時計の範囲、足縁の注釈を保存する。 |
+| [measurement/verify_terminal_video.py](measurement/verify_terminal_video.py) | 自立停止した2試行で補助通電の直前・直後の胴体を追跡する。 |
 | [measurement/analyze_foot_latency.py](measurement/analyze_foot_latency.py) | ログにあるカメラの取得・処理・制御受領の時刻から各段階の遅れを集計する。 |
 | [measurement/audit_walking_foot_measurements.py](measurement/audit_walking_foot_measurements.py) | 歩行中の足角の有効率、欠測間隔や観測時刻を実測ログで調べる。 |
 | [measurement/replay_periodic_foot.py](measurement/replay_periodic_foot.py) | 過去の足角が制御側に届いた時刻に合わせて定周期推定器を再生する。 |
@@ -132,7 +159,7 @@ python analysis/measurement/replay_video_pose.py --video clip.mp4 --decoded anal
 
 複数のLED時刻から時計のずれを求めた場合は `--video-zero-s` の代わりに `--clock clock.json` を渡す。形式は `[有効区間開始ms, 有効区間終了ms, [[傾き, 切片ms], ...]]`。計測時刻は「傾き × 動画時刻 + 切片」で求める。CADでは機体中心を固定し、胴体の左右・前後傾斜と脚の振りを再生する。足裏高さは水平な床とCADの円弧から計算する。撮影時刻で足角を補間できないフレームは欠測として表示する。床上移動・ヨー・鉛直荷重の推定には別途測定が必要。
 
-[MASt3Rの解析フォルダー](mast3r/)には環境作成、動画ペアの推論、依存リスト、実行案内の4ファイルがある。
+[MASt3Rの解析フォルダー](mast3r/)には環境作成、動画ペアの推論、依存リスト、実行案内、[歩行動画の2解像度での再現・採点](mast3r/validate_walking_clips.py)がある。
 
 ## 左右の移行候補の速度式を評価する
 

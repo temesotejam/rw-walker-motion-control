@@ -824,6 +824,9 @@ private:
     walking_energy_policy::Decision decision;
 #if defined(WALKING_RETURN_ENERGY) && WALKING_RETURN_ENERGY
     float arrival_bias_j=0,return_work_j=0;
+#if WALKING_EVENT_ENERGY
+    bool ordinary_energy_zero=false;
+#endif
     float return_deceleration_dps2=0,return_stopping_distance_deg=0;
     uint32_t return_foot_age_ms=0;
     bool return_event=false;

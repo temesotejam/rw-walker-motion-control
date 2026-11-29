@@ -697,7 +697,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
       : "omega_rad_per_s;effective_energy_J;Q_log_mA_s;Q_fit_A_s;time_ms") + "\",";
   json += "\"lateral_energy_formula\":\"" + String(
 #if defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
-      event_energy ? "E_free=U(theta)+b_side*omega_rad^2+a_side*min(1,rate_dps/20)^2;W=kappa*abs(omega_rad)*Q_As;peak_request=max(0,Utarget-E_free);arc_request=K_side*max(0,2*d*distance+v_required^2-v^2);see_walking_energy_for_bounds" :
+      event_energy ? "E_free=U(theta)+b_side*omega_rad^2+a_side*min(1,rate_dps/20)^2;W=kappa*abs(omega_rad)*Q_As;unassisted_ZERO_peak=E_free+W+clamp(previous_side_error_after_deadband,-W/2,W/2);arc_request=K_side*max(0,2*d*distance+v_required^2-v^2);see_walking_energy_for_bounds" :
       walking_energy_mode && !small_step ? "aid_available=0;aid_request=bounded_local_return_demand;nominal_U_diagnostic_not_aid_credit;aid_width=min_integer_W_ge_aid_request_else_remaining_cap;actual_ZERO_Eavailable=max(0,U_at_fresh_ZERO_sample+effective_rate_energy+offset+clamped_side_bias);ZERO_request=max(0,Utarget+C+R-Eavailable);ZERO_width=min_integer_W_ge_request_else_remaining_cap;combined_software_elapsed_envelope80ms;no_physical_U_or_inertia_identification" :
 #endif
       return_energy_mode ? "Eavailable=max(0,U_nominal+effective_rate_energy+offset+clamped_side_bias);request=max(0,Utarget+C+R-Eavailable,clamped_return_work);return_work=b_side*rad_per_deg^2*max(0,2*local_deceleration*distance-rate_dps^2);width=min_integer_W_ge_request_else_cap;no_physical_U_or_inertia_identification" : early_energy_mode
@@ -777,7 +777,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
       negative_probe_batch::kDurationMs : work_mode ? Config::WHEEL_WORK_CONTROL_DURATION_MS : Config::ENERGY_CONTROL_AUTONOMOUS_DURATION_MS) + ",";
   json += "\"energy_control_autonomous_free_model\":\"" + String(
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
-      event_energy ? "fixed_coast_plus_rate_charge;actual_ZERO_no_arrival_bias_or_paired_peak_correction;before_ZERO_local_receiving_arc_deficit" :
+      event_energy ? "fixed_coast_plus_rate_charge;unassisted_ZERO_uses_last_matched_side_peak_residual;before_ZERO_local_receiving_arc_deficit" :
       walking_energy_mode && !small_step ? "walking_energy_admission_v19:unchanged_v18_J_and_width;aid_available_zero;nominal_U_diagnostic_only_for_aid;ZERO_effective_rate_energy+offset+causal_side_bias;optional_main_empirical_support_gate;fore_aft_guard_is_motion_envelope_not_energy_identification" :
 #elif defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
       walking_energy_mode && !small_step ? "walking_energy_transfer_v18:aid_available_zero;nominal_U_diagnostic_only_for_aid;ZERO_effective_rate_energy+offset+causal_side_bias;local_return_demand_is_not_identified_potential_or_next_peak_energy" :
