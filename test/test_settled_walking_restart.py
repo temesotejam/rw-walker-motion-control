@@ -22,6 +22,7 @@ PREFIX = r'''
 #define EARLY_ENERGY_MAIN 1
 #define WALKING_ADMISSION_V19 1
 #include "walking/wheel_input.h"
+#define SUPPORT_TRANSFER_STALL_V3 1
 #include "periodic_foot_state.h"
 #include "control_setup/run_settings.h"
 #include "models/peak_error_adaptation.h"
@@ -70,6 +71,10 @@ class ExperimentRunner {
  float predicted_signed_current_end_mA_=0;uint32_t predicted_current_end_ms_=0,active_pulse_start_ms_=0,active_pulse_start_test_ms_=0;
  uint32_t run_start_ms_=0,last_pulse_end_ms_=0,next_pulse_start_test_ms_=0;
  settled_walking_restart::Detector walking_restart_;wheel_cycle_guard::Controller wheel_cycle_guard_;
+ settled_walking_restart::InwardReentry walking_reentry_;float walking_reentry_deceleration_=0;
+ int8_t energy_control_autonomous_last_peak_side_=-1;uint32_t energy_control_autonomous_last_peak_ms_=1050;
+ bool isEventEnergyProfile() const{return true;}
+ struct {void reset(){}}walking_arrival_feedback_;
  periodic_foot::Packet periodic_foot_packet_;uint32_t walking_restart_checked_packet_=0;
  struct {float angle_deg=1,rate_dps=0;} walking_fore_aft_last_;
  struct {uint16_t timingCap(int,uint32_t,uint16_t n){return n;}} tilt_priority_;
@@ -144,6 +149,26 @@ int main(){
  ExperimentRunner healthy;healthy.seed(-1);
  for(uint32_t t=1005;t<6000;t+=5){float angle=4+2*std::sin(t*.012f);healthy.tick(t,angle,angle,24*std::cos(t*.012f));}
  CHECK(healthy.bus.writes==0);
+ for(int veto=0;veto<5;++veto) {
+   ExperimentRunner r;r.seed(1);
+   r.walking_reentry_.begin(1050,1);r.walking_reentry_deceleration_=105;
+   for(uint32_t t=1100;t<1150;t+=5)r.tick(t,-5,-5,15);
+   r.tick(1150,-5,-4.8f,1);r.tick(1155,-4.8f,-5.4f,-17);
+   r.tick(1160,-5.4f,-5.8f,-5);
+   if(veto==1)r.foot_fresh=false;
+   if(veto==2)r.bus.tel.current_valid=false;
+   if(veto==3)r.energy_control_autonomous_last_peak_ms_=1100;
+   if(veto==4)r.walking_fore_aft_last_.angle_deg=11;
+   r.tick(1165,-5.8f,-5.1f,22);
+   CHECK(r.bus.writes==(veto?0:1));
+   if(!veto){
+     const auto& a=r.walking_restart_.records[0];
+     CHECK(a.moving_return && a.reference_speed==5 && a.entry_rate_dps==22 && a.width>0 && a.width<=80);
+     CHECK(std::fabs(a.demand_j-coast_motion::energyShortfall(1,5.1f,22,5,105))<1.e-9f);
+     r.tick(1170,-5.1f,-4.9f,-3);CHECK(!r.status_.pulse_active && !r.bus.command);
+     r.tick(1175,-4.9f,-5.6f,-9);r.tick(1180,-5.6f,-4.9f,22);CHECK(r.bus.writes==1);
+   }
+ }
  ExperimentRunner end;end.seed(1);end.settle(1,29500,31000);CHECK(end.bus.writes==0);
  std::puts("settled walk: signed command, real crossing + peak, timer/manual stop, bounded failed attempts and vetoes PASS");
 }
@@ -154,7 +179,7 @@ source = PREFIX + method("bool ExperimentRunner::beginEnergyControlAutonomousPul
 source += method("void ExperimentRunner::updateEnergyControlAutonomousPulse(", "#if defined(FOOT_SUPPORT_ASSIST)")
 source += method("void ExperimentRunner::stopActivePulse(", "float ExperimentRunner::predictedChargeMaS")
 source += method("void ExperimentRunner::stopMotor()", "void ExperimentRunner::setSyncLed")
-source += method("bool ExperimentRunner::serviceWalkingRestart(", "void ExperimentRunner::appendWalkingRestartMetadata(") + TEST
+source += "\n#define WALKING_EVENT_ENERGY 1\n" + method("bool ExperimentRunner::serviceWalkingRestart(", "void ExperimentRunner::appendWalkingRestartMetadata(") + TEST
 with tempfile.TemporaryDirectory() as tmp:
     test = Path(tmp) / "restart.cpp"
     test.write_text(source, encoding="utf-8")

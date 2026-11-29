@@ -26,6 +26,8 @@ struct Input {
   uint16_t cap_ms=kMaxPulseMs;
   bool event_energy=false; // Fixed coast baseline plus work from the current pulse.
   float pulse_residual_j=0; // Previous matched same-side ordinary ZERO, after its dead band.
+  // Optional ceiling from the last completed alternating cycle, on the strong swing only.
+  float strong_swing_reference_deg=NAN;
 };
 
 // Bias acts on the energy gained during a pulse. At zero work its effect is zero.
@@ -119,6 +121,11 @@ inline bool computePeakWork(const lateral_energy::Geometry& geometry,
   if (!in.event_energy) {
     out.extra_energy_j=std::fmin(in.extra_energy_j,.5f*out.target_j);
     out.extra_energy_clamped=out.extra_energy_j!=in.extra_energy_j;
+  }
+  if (in.event_energy && std::isfinite(in.strong_swing_reference_deg)) {
+    if (in.side!=-1 || !(in.strong_swing_reference_deg>0 && in.strong_swing_reference_deg<in.target_deg))
+      return false;
+    out.peak_correction_j=lateral_energy::potential(geometry,in.strong_swing_reference_deg)-out.target_j;
   }
   out.requestWork();
   out.coast_residual_q_mas=in.initial_current_ma*kCoastFallTauS;
@@ -435,6 +442,18 @@ inline uint16_t boundWidth(uint16_t baseline,uint16_t candidate,uint16_t envelop
 #include "gait_turn_observer.h"
 
 namespace gait_turn_energy {
+// With a faster entry than calibrated passive returns, the previous completed
+// right swing provides a measured peak reference. Its return to the opposite
+// peak is represented by the middle and end of the same observed gait cycle.
+inline bool usePreviousStrongPeak(const walking_energy_policy::Input& in,const gait_turn::Result& cycle,
+                                  uint32_t same_peak_ms,uint32_t source_peak_ms) {
+  return in.event_energy && in.side==-1 && in.target_deg==8.f &&
+      in.rate_dps>walking_energy_policy::passiveCoefficients(-1).rate_max_dps &&
+      in.rate_dps<=lateral_energy::workCoefficients(-1,true).rate_max_dps &&
+      in.previous_peak_deg>0 && in.previous_peak_deg<in.same_side_peak_deg && in.same_side_peak_deg<in.target_deg &&
+      cycle.start_ms<same_peak_ms && same_peak_ms<=cycle.mid_ms &&
+      cycle.mid_ms<source_peak_ms && source_peak_ms<=cycle.end_ms;
+}
 // One-step identification trial on the observed right-foot/negative-yaw pattern.
 // 0.20 deg is the size of the project's earlier side-target response trial.
 // Matched historical commands were compared at differences of at least 5 ms.

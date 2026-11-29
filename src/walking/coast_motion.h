@@ -1071,6 +1071,8 @@ struct Attempt {
   uint16_t width=0;
   float angle=NAN, reference_speed=NAN, demand_j=NAN, predicted_j=NAN;
   bool queued=false;
+  bool moving_return=false;
+  float entry_rate_dps=0, prior_deceleration_dps2=0;
 };
 class Detector {
  public:
@@ -1134,6 +1136,10 @@ class Detector {
     return std::max(std::min(a,b),std::min(std::max(a,b),c));
   }
   uint16_t remaining()const{return used_<episode_ms?episode_ms-used_:0;}
+  bool canAttempt(uint32_t now)const {
+    return !pending_ && !write_failed_ && count<max_attempts && remaining() &&
+        (!count || now-records[count-1].start>=retry_ms);
+  }
   int8_t pending()const{return pending_;}
   bool bracketed()const{return bracket_;}
   Attempt& attempt(uint32_t t,int8_t direction) {
@@ -1166,5 +1172,53 @@ class Detector {
   bool bracket_=false,write_failed_=false;
   float quiet_angle_=0,quiet_left_=0,quiet_right_=0,candidate_speed_=0;
   struct Reference {float speeds[3]{};uint8_t size=0,next=0;} reference_[2];
+};
+
+// A failed return can rebound toward the centre a second time without ever
+// generating a mechanical ZERO. Start tracking at the end of the first aid.
+class InwardReentry {
+ public:
+  void reset() {*this=InwardReentry{};}
+  void begin(uint32_t source_peak_ms,int8_t side) {
+    if (!source_peak_ms || source_peak_ms<=peak_ || (side!=1 && side!=-1)) return;
+    reset();peak_=source_peak_ms;side_=side;
+  }
+  bool observe(uint32_t source_peak_ms,uint32_t sample_us,int8_t side,float angle_deg,
+               float rate_dps,bool valid) {
+    if (!peak_ || source_peak_ms!=peak_ || side!=side_ || closed_) return false;
+    if (!valid || !sample_us || !std::isfinite(angle_deg) || !std::isfinite(rate_dps)) {
+      clearMotion();return false;
+    }
+    const uint32_t dt=sample_us-last_us_;
+    if (last_us_ && (!dt || dt>0x7fffffffu)) return false;
+    if (last_us_ && dt>30000) clearMotion();
+    last_us_=sample_us;
+    const float y=side*angle_deg, v=side*rate_dps;
+    if (y>=0.f) {consume();return false;}
+    if (!std::isfinite(closest_)) {closest_=y;return false;}
+    if (!std::isfinite(outward_)) {
+      closest_=std::max(closest_,y);
+      if (closest_-y>=.5f && v<=-5.f) outward_=y;
+      return false;
+    }
+    if (y<outward_) {outward_=y;inward_peak_dps_=0.f;}
+    if (offered_ && v<=-5.f) {consume();return false;}
+    inward_peak_dps_=std::max(inward_peak_dps_,v);
+    if (v<5.f || y-outward_<.5f) return false;
+    offered_=true;
+    return true;
+  }
+  void consume() {closed_=true;}
+  float firstClosestDeg() const {return side_*closest_;}
+  float outwardExtremeDeg() const {return side_*outward_;}
+  float inwardPeakSpeedDps() const {return inward_peak_dps_;}
+ private:
+  void clearMotion() {
+    closest_=outward_=NAN;inward_peak_dps_=0.f;offered_=false;
+  }
+  uint32_t peak_=0,last_us_=0;
+  int8_t side_=0;
+  float closest_=NAN,outward_=NAN,inward_peak_dps_=0.f;
+  bool closed_=false,offered_=false;
 };
 } // namespace settled_walking_restart

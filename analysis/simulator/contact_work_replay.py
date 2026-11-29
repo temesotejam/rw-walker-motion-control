@@ -339,6 +339,97 @@ def plot(results, walks, path):
     plt.close(fig)
 
 
+def audit_moving_return(folder, command, fit_start, gains, delay_ms=3):
+    """Retrospective pulse perturbation through its own first crossing or reversal.
+
+    Identify local restoring acceleration and damping on a later, unpowered
+    interval. These are plant parameters for sensitivity, never controller inputs.
+    Preserve the measured disturbance and change only the proposed pulse.
+    """
+    from transfer_rollout import gyro_samples, measurement_epoch
+
+    meta = json.loads((folder / "metadata.json").read_bytes())
+    if json.loads((folder / "header.json").read_bytes())["run_start_us"] != command["run"]:
+        raise ValueError("Decoded run does not match the replay command")
+    ti, vi, xi = map(np.asarray, gyro_samples(meta, table(folder / "timeseries.csv"), measurement_epoch(meta)))
+    start = int(command["at"]) + delay_ms
+    if start < ti[0] or fit_start + 1650 > ti[-1]:
+        raise ValueError("Requested motion interval falls outside the IMU record")
+    if any(r.get("executed") and start <= r["output_start_ms"] < fit_start + 1650
+           for r in meta["walking_energy"]["records"]) or any(
+            int(r["start_ms"]) in range(start, fit_start + 1650)
+            for r in table(folder / "walking_restart.csv") if r["queued"].lower() in ("true", "1")):
+        raise ValueError("Baseline includes another commanded pulse")
+    clock = np.arange(start, fit_start + 1651)
+    x, v = np.interp(clock, ti, xi), np.interp(clock, ti, vi)
+    heldout = fit_start - start + 850
+    indices = np.arange(fit_start - start + 10, heldout - 9, 10)
+    design = np.column_stack((np.ones(len(indices)), -(x[indices+10]+x[indices-10])/2,
+                              -(v[indices+10]+v[indices-10])/2))
+    intercept, k, d = np.linalg.lstsq(design, (v[indices+10]-v[indices-10])/.020, rcond=None)[0]
+    if not (k > 0 and d > 0):
+        raise ValueError("Local fit did not identify a damped restoring response")
+    predicted, rate = x[heldout], v[heldout]
+    errors = []
+    for j in range(heldout, heldout + 800):
+        errors.append(predicted-x[j])
+        acceleration = intercept-k*predicted-d*rate
+        predicted += .001*rate+.5e-6*acceleration
+        rate += .001*acceleration
+    result = dict(neutral_deg=float(intercept/k), stiffness_per_s2=float(k), damping_per_s=float(d),
+                  heldout_rms_deg=float(np.sqrt(np.mean(np.square(errors)))), start_ms=start,
+                  width_ms=command["width"], measured_deg=x[:501].tolist(), scenarios=[])
+    for gain in gains:
+        dx = dv = 0.
+        ref_i = changed_i = command["i0"]
+        angle, speed, trace = x[0], v[0], [float(x[0])]
+        if angle >= 0 or speed <= 0:
+            raise ValueError("This comparison requires a positive-going return from negative tilt")
+        crossing = None
+        ended = "window"
+        for j in range(min(len(x)-1, 500)):
+            ref_mean, ref_i = input_mean(ref_i, 0.)
+            drive = command["goal"] if j < command["width"] else 0.
+            changed_mean, changed_i = input_mean(changed_i, drive)
+            acceleration = -k*dx-d*dv+gain*(changed_mean-ref_mean)
+            dx += .001*dv+.5e-6*acceleration
+            dv += .001*acceleration
+            next_angle, next_speed = x[j+1]+dx, v[j+1]+dv
+            trace.append(float(next_angle))
+            if angle < 0 <= next_angle:
+                f = -angle/(next_angle-angle)
+                crossing = dict(time_ms=float(clock[j]+f), rate_dps=float(speed+f*(next_speed-speed)))
+                ended = "mechanical_zero"
+                break
+            if next_speed <= 0:
+                ended = "reversal"
+                break
+            angle, speed = next_angle, next_speed
+        result["scenarios"].append(dict(gain=float(gain), start_ms=start, end=ended, crossing=crossing,
+                                        best_deg=max(trace), trace_deg=trace))
+    return result
+
+
+def plot_moving_return(results, path):
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(1,2,figsize=(10,4.2),constrained_layout=True)
+    for ax,(run,data) in zip(axes,sorted(results.items())):
+        base = data["start_ms"] / 1000
+        ax.plot(base+np.arange(len(data["measured_deg"]))/1000, data["measured_deg"],
+                color="#333333",label="Recorded, original input")
+        for scenario,color in zip(data["scenarios"],["#006a71","#b16900","#855d91"]):
+            trace = scenario["trace_deg"]
+            ax.plot(base+np.arange(len(trace))/1000,trace,"--",color=color,
+                    label=f'Model, gain {scenario["gain"]:.2f}')
+        ax.axhline(0,color="#535353",lw=.8)
+        ax.axvspan(base,base+data["width_ms"]/1000,color="#789f92",alpha=.2,label="Proposed pulse")
+        ax.set(title=f'Run {run}',xlabel="Measurement time (s)",ylabel="Body roll (degrees)")
+        ax.grid(alpha=.2)
+        ax.legend(fontsize=8)
+    fig.savefig(path,dpi=160)
+    plt.close(fig)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--local",type=Path,default=Path("analysis/local"))
@@ -346,8 +437,29 @@ def main():
     parser.add_argument("--ground",type=Path,help="ground-summary.json from measure_ground_contact.py")
     parser.add_argument("--body",type=Path,help="body-summary.json from recover_floor_body_pose.py")
     parser.add_argument("--plot",type=Path)
+    parser.add_argument("--reentry-audit",type=Path,nargs="?",const=Path("-"),
+                        help="Compare November 29 moving returns; optionally read an alternative command audit")
     parser.add_argument("--output",type=Path,required=True)
     args=parser.parse_args()
+    if args.reentry_audit:
+        # Fit windows start after the observed foot has settled in each trial.
+        windows = {58540203:14412, 168252285:12200}
+        # On the recorded states, these are the accepted controller replay widths,
+        # currents and estimated motor goals. Width is ms and current is mA.
+        entries = ([
+            dict(run=58540203, at=14257, width=62, i0=7., goal=352.7842089),
+            dict(run=168252285, at=11667, width=41, i0=5., goal=351.4119515),
+        ] if args.reentry_audit == Path("-") else json.loads(args.reentry_audit.read_bytes()))
+        gains = [RIGHT_ACCEL*GAIN, 1.668, 1.794]  # walking fit and range of three independent restarts
+        results = {r["run"]:audit_moving_return(args.local/str(r["run"])/"decoded",r,windows[r["run"]],gains)
+                   for r in entries if r["run"] in windows}
+        if set(results) != set(windows):
+            parser.error("Missing guarded moving-return command for a November 29 trial")
+        args.output.parent.mkdir(parents=True,exist_ok=True)
+        args.output.write_text(json.dumps(results,indent=2,allow_nan=False),encoding="utf8")
+        if args.plot:
+            plot_moving_return(results,args.plot)
+        return
     walks={}
     episodes=[]
     for run in RUNS:

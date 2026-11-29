@@ -286,6 +286,30 @@ static void turn_main_response(){
 int main(){
 #if WALKING_EVENT_ENERGY
 #if WALKING_TURN_OBSERVER
+ // At a fast negative ZERO with a verified left-swing deficit, cap projected
+ // energy at the last returning negative peak; keep the physical target in the audit.
+ for(unsigned variant=0;variant<5;++variant){
+  ExperimentRunner r;ready19(r,6.45f,4.32f);r.event_energy=true;
+  r.energy_control_autonomous_last_peak_side_=1;
+  r.walking_energy_peaks_[0]=6.45f;r.walking_energy_peak_ms_[0]=variant==2?99:472;
+  confirmed_right_weak(r);
+  auto& cycle=r.gait_turn_run_.value.latest;
+  cycle.weak_side=variant==1?1:-1;cycle.turn_sign=1;cycle.left_swing_deg=.7f;cycle.right_swing_deg=5.9f;
+  auto& packet=r.periodic_foot_packet_;
+  packet.count=48;packet.epoch_us=1;packet.published_us=mock_us-1000;
+  packet.left.sequence=packet.right.sequence=23;
+  packet.left.image_us=packet.right.image_us=mock_us-(variant==3?90000:35000);
+  packet.left.measured=packet.left.estimated=.5f;packet.right.measured=packet.right.estimated=-.4f;
+  main19(r,1200,variant==4?-35.f:-43.37f);
+  const auto& a=r.walking_energy_active_pulse_;
+  assert(a.executed && a.side==-1 && a.ordinary_energy_zero && a.start_goal_ma>0 && a.guarded_ms>0);
+  assert(near(a.decision.target_j,lateral_energy::potential(r.lateral_energy_geometry_,8.f)));
+  if(!variant){
+   assert(a.turn_base_ms>a.guarded_ms && a.guarded_ms==a.turn_candidate_ms && a.turn_adjustment_j<0);
+   assert(a.decision.charge_supported && a.decision.predicted_work_j>0 && a.decision.unmet_j<=1.e-9f);
+   assert(near(a.decision.target_j+a.decision.peak_correction_j,lateral_energy::potential(r.lateral_energy_geometry_,6.45f)));
+  }else assert(a.turn_adjustment_j==0 && a.decision.peak_correction_j==0);
+ }
  for(unsigned variant=0;variant<4;++variant){
   ExperimentRunner r;ready19(r);r.event_energy=true;
   auto& budget=r.walking_half_cycle_budget_;

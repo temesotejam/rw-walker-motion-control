@@ -746,6 +746,10 @@ private:
   bool walking_aid_zero_seen_=false;
 #if WALKING_RECOVERY_V6
   settled_walking_restart::Detector walking_restart_;
+#if WALKING_EVENT_ENERGY
+  settled_walking_restart::InwardReentry walking_reentry_;
+  float walking_reentry_deceleration_=0;
+#endif
   uint32_t walking_restart_checked_packet_=0;
   bool serviceWalkingRestart(uint32_t ms,uint32_t sample,float before,float angle,float rate);
   void appendWalkingRestartMetadata(PsramString& json) const;

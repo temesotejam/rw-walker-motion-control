@@ -1246,31 +1246,38 @@ inline Audit applyApproach(const receiving_arc_aid::Input& arc,const Reference& 
 namespace settled_walking_restart {
 struct Plan { uint16_t width=0;float demand_j=0,predicted_j=0; };
 inline float excitationAtWidth(const lateral_energy::CurrentTable& table,int8_t direction,float rate,
-                               float initial_ma,float goal_ma,uint16_t width) {
+                               float initial_ma,float goal_ma,uint16_t width,bool returning=false) {
   if(!table.ready || !width || width>episode_ms || (direction!=-1 && direction!=1))return NAN;
-  const auto c=lateral_energy::coefficients(direction);
+  const auto c=lateral_energy::workCoefficients(direction,returning);
   const float q=lateral_energy::charge(table,width,initial_ma,goal_ma);
-  if(!(q>0 && q<=c.charge_max_mAs))return NAN;
+  if(!(q>0 && lateral_energy::chargeSupported(c,q,returning)))return NAN;
   const float work=lateral_energy::work(c,direction*rate*lateral_energy::kRadPerDeg,q);
   return std::isfinite(work) && work>0 ? work : NAN;
 }
 inline Plan plan(const lateral_energy::CurrentTable& table,int8_t direction,float reference_speed,
-                 float rate,float initial_ma,float goal_ma,uint16_t cap) {
+                 float rate,float initial_ma,float goal_ma,uint16_t cap,
+                 float remaining_deg=0,float previous_deceleration=0) {
   Plan out;
   if(!table.ready || (direction!=-1 && direction!=1) || !(reference_speed>0 && reference_speed<=95 &&
-      std::fabs(rate)<=4 && std::fabs(initial_ma)<=40 && goal_ma>40 && cap && cap<=episode_ms))return out;
-  const auto c=lateral_energy::coefficients(direction);
+      std::fabs(initial_ma)<=40 && goal_ma>40 && cap && cap<=episode_ms))return out;
+  const bool returning=remaining_deg>0;
+  const auto c=lateral_energy::workCoefficients(direction,returning);
+  const float speed=direction*rate;
+  if(returning ? !(speed>=c.rate_min_dps && speed<=c.rate_max_dps && previous_deceleration>0 &&
+                  std::isfinite(previous_deceleration)) : !(std::fabs(rate)<=4))return out;
   const float ref=reference_speed*lateral_energy::kRadPerDeg;
   // Empirical speed-energy coefficient; this extrapolation to near rest is
   // a trial prediction. The measured crossing/peak verifies its effect.
   const float aligned=direction*rate*lateral_energy::kRadPerDeg;
-  out.demand_j=c.free_omega2*(ref*ref-aligned*aligned);
+  out.demand_j=returning
+      ? coast_motion::energyShortfall(direction,remaining_deg,speed,reference_speed,previous_deceleration)
+      : c.free_omega2*(ref*ref-aligned*aligned);
   if(!(out.demand_j>0))return out;
   for(uint16_t ms=1;ms<=cap;++ms) {
     const float q=lateral_energy::charge(table,ms,initial_ma,goal_ma);
     if(!std::isfinite(q) || q>c.charge_max_mAs)break;
     const float work=lateral_energy::work(c,aligned,q);
-    if(q<=0 || !(work>out.predicted_j))continue;
+    if(q<=0 || !lateral_energy::chargeSupported(c,q,returning) || !(work>out.predicted_j))continue;
     out.predicted_j=work;out.width=ms;
     if(work>=out.demand_j)break;
   }
