@@ -1,8 +1,33 @@
 import unittest
+from importlib.util import find_spec
 
 import _project
 from score_observed_transfers import score, score_terminals
 from measure_transfer_speeds import align_video_labels, command_archive, input_evidence, led_edges, measure, video_clock
+
+
+class LinearTransferRate(unittest.TestCase):
+    def test_directional_current_and_foot_difference_at_prediction(self):
+        from replay_rate_windows import transfer_rate
+
+        self.assertAlmostEqual(transfer_rate(30, 4, 0, 150), 22.419, places=2)
+        self.assertEqual(transfer_rate(30, 4, 0, 150), transfer_rate(30, 6, 2, 150))
+        self.assertGreater(transfer_rate(30, 4, 0, -150), transfer_rate(30, 4, 0, 150))
+        with self.assertRaises(ValueError):
+            transfer_rate(30, 4, 0, float("nan"))
+
+    @unittest.skipUnless(find_spec("numpy"), "calibration requires NumPy")
+    def test_overlapping_windows_do_not_outweigh_video_events(self):
+        from replay_rate_windows import Sample, fit_linear
+
+        # Same inputs, group intercepts 2 and 8. Equal group weight gives 5.
+        inputs = [(0, 0, 0, 0), (10, 0, 0, 0), (0, 3, 1, 0), (0, 0, 0, 100)]
+        def samples(bias):
+            return [Sample(v, a, b, i, bias + 2*v + 3*(a-b) - 0.1*i) for v, a, b, i in inputs]
+
+        fitted = fit_linear(samples(2) * 20, samples(8))
+        for actual, expected in zip(fitted, (5, 2, 3, -0.1)):
+            self.assertAlmostEqual(actual, expected)
 
 
 class ObservedTransfers(unittest.TestCase):

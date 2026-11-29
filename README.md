@@ -33,7 +33,7 @@ python tools/prepare_foot_periodic40_flasher.py
 | 場所 | 使う場面 |
 | --- | --- |
 | [test/](test/README.md) | 変更後の回帰試験。PCから `python -B test/run.py` を実行します。無駆動の実機通信試験には専用ファームを使います。 |
-| [analysis/](analysis/README.md) | 実測ログの解析、支持移行・失速の再生、過去の試行との比較。[動画からの3D復元](analysis/mast3r/) |
+| [analysis/](analysis/README.md) | [支持移行後の角速度を求める線形式](analysis/README.md#左右の移行候補の速度式を評価する)、実測ログと歩行の比較、[動画からの3D復元](analysis/mast3r/)。 |
 | [docs/](docs/SUPPORT_TRANSFER_V39.md) | 歩行制御モデル、入力の判断根拠、実測との照合方法。 |
 
 ## 旧版・実験データの保管先

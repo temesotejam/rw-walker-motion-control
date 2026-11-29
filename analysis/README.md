@@ -94,7 +94,7 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 </details>
 
 <details>
-<summary>足角・計測の分析（7件）</summary>
+<summary>足角・計測の分析（8件）</summary>
 
 | ファイル | 役割 |
 | --- | --- |
@@ -104,7 +104,8 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 | [measurement/replay_periodic_foot.py](measurement/replay_periodic_foot.py) | 過去の足角が制御側に届いた時刻に合わせて定周期推定器を再生する。 |
 | [measurement/measure_transfer_speeds.py](measurement/measure_transfer_speeds.py) | 動画のLEDとRWLOGを同期し、観察した接地・離地の区間前後で胴体角速度、進入時の左右足角、通電状況を取り出す。 |
 | [measurement/replay_video_pose.py](measurement/replay_video_pose.py) | 動画と同じ時刻の左右足角・胴体姿勢を使って機体のCADを正面から再生する。 |
-| [measurement/fit_transfer_proxy.py](measurement/fit_transfer_proxy.py) | 動画で足縁が交代する前の観測から交代後の速度を予測し、後半と別試行で誤差を検証する。 |
+| [measurement/replay_rate_windows.py](measurement/replay_rate_windows.py) | 通常の固定線形式で、次の支持足へ向かう胴体角速度を求める。 |
+| [measurement/fit_transfer_proxy.py](measurement/fit_transfer_proxy.py) | 動画の足縁交代とログを同期し、学習・検証に使う実測表を作る。以前の回帰式も再現できる。 |
 
 </details>
 
@@ -135,81 +136,51 @@ python analysis/measurement/replay_video_pose.py --video clip.mp4 --decoded anal
 
 ## 左右の移行候補の速度式を評価する
 
-### PCで過去の揺れを再生して精度を上げる
-
-[replay_rate_windows.py](measurement/replay_rate_windows.py) は、歩行ログを10 ms刻みで読み、制御側がその時点で受け取っていた値と、83.33 ms後のジャイロ実測値を対にする。動画で判読した交代の50 ms前を予測時点にすると、目標は交代の約33 ms後になる。入力は胴体の左右角・角速度・進む側、両足角、直前290 msまでに観測した揺れ、ホイール回転・実電流・適用済みの指令とその経過時間。予測時点以降の通電履歴は入力に加えない。訓練に使った試行だけで各量の尺度を揃え、近い運動を探して局所的な線形回帰で残る角速度を推定する。
-
-11月29日の比較では、walk7の4記録から5,975区間、同じ±8°試験・ジャイロ校正のwalk5/6の6記録から10,174区間が得られた。隣り合う区間は重なり、独立の実機試行は計10本。各評価でwalk7の1試行を全区間まとめて取り置き、残る3試行の中で54設定を比較した。設定は説明変数6組、学習記録3通り（現行・現行と旧版・旧版のみ）、回帰3通り。内側の試行を均等に重み付けし、採点に使う試行は設定選びにも使わない。全4試行から今後のPC再生用に選んだ設定は、現行版の履歴と75近傍を使う1方式。以下の成績は毎回モデル選びもやり直した外側の予測による。
-
-**採用した式。** 入力は17個。時点 $t$ の胴体角速度・胴体角・向き（右+1、左−1）、受け足角・反対足角、25・60・110・175・290 ms前の角速度、150 ms前の胴体角、現在のホイール回転数・実電流・適用済み電流指令、35 ms前の適用済み指令、直近の指令変更からの経過時間（上限500 ms）、その変更時の符号付き指令（ゼロへ切った場合は切る前の値）。左右揺動・ホイールの符号は受け側に揃え、足は両側とも前振りが正。学習側の平均・標準偏差で標準化した現在の状態を $z$、過去の状態を $z_i$、その83.33 ms後に実測した方向角速度を $y_i$ とする。
+PCで使う式は左右共通の1本。動画で足縁が交代した時刻を $T$ とし、$T-50$ msまでに制御側へ届いた値から、$T+33$ ms付近に次の支持足へ向かう胴体角速度を予測する。足縁の交代は荷重移行の目印で、鉛直荷重そのものは計測していない。
 
 $$
-d_i=\frac{\lVert z_i-z\rVert^2}{17},\qquad
-w_i=\exp\left(\frac{-2d_i}{\max(d_{75},10^{-6})}\right),\qquad
-\hat\omega_{t+83.33\,\mathrm{ms}}=\bar y_w+g^\top(z-\bar z_w).
+\hat\omega_{後}=2.136+1.0772\,\omega_{進入}
++1.1629\,(\beta_{受け足}-\beta_{反対足})-0.11123\,I_{実測}.
 $$
 
-距離の小さい75点だけを使う。$d_{75}$ はその中で最大の距離。横線は重み $w_i$ による平均。各行が $(z_i-\bar z_w)^\top$ の行列を $A$、$W=\mathrm{diag}(w_i)$、全要素1のベクトルを $\mathbf 1$ とすると、局所的な傾きは次の1回の線形方程式で決まる。
+| 入力 | 単位と向き |
+| --- | --- |
+| $\omega_{進入}$ | 胴体の左右角速度（°/s）。次の支持足に向かう向きが正。出力も同じ符号で、負なら折り返している。 |
+| $\beta_{受け足}-\beta_{反対足}$ | 両足とも前振りを正とした機体相対角（°）。右に移るなら右足角から左足角を引く。 |
+| $I_{実測}$ | 判断時点で有効なホイール実電流（mA）。右に移るならログの符号のまま、左なら符号を反転する。 |
 
-$$
-g=\left(A^\top W A+0.25\textstyle\sum_i w_i\, I\right)^{-1}
-    A^\top W(y-\bar y_w\mathbf 1).
-$$
-
-例えば試行72996579の4.915秒を、その試行を外した75近傍で再生すると、過去75点で実際に残った速度の加重平均が24.2155°/s、現在との状態差による補正が−4.1149°/sで、予測は20.1007°/s（実測17.1330°/s）。この75近傍固定で68件を再生したMAEは6.16°/s、追加5件は9.79°/s。75の選定には元の68件全体の比較を使っているので、性能判断には下表の二重の試行分割による結果を用いる。
-
-| 評価対象 | 前の式の平均絶対誤差 | 時系列からの予測 |
-|---|---:|---:|
-| 同期した足縁の交代68件 | 8.00°/s | 6.61°/s |
-| うち実測25°/s未満の10件 | 14.03°/s | 7.13°/s |
-| 追加で判読した5件（同じ302756926の別区間） | 12.55°/s | 8.48°/s |
-
-外側4試行の68件では左35件の誤差6.24°/s、右33件は7.00°/s。4試行中3試行で改善し、105712643は8.17→8.35°/s。実測17.13°/sを45.20°/sと予測した72996579の4.915秒は20.33°/sになった。追加5件は動画のフレーム396〜442から新たに抽出。302756926全体を外して設定（旧版も使用、200近傍）と学習を固定してから評価し、5件中3件で誤差が小さくなった。撮影時刻を与えず機体信号から予告でき、同期を考慮しても交代より前に入力が揃った既存37件でも、同じ外側の各モデルで8.57→6.49°/s。37件は別の実機試行数に加算しない。
-
-実際に失速した終盤も照合した。72996579の19.182秒、最後の右向き救済が終わる時点から約83 ms後について、試行を取り置いて選んだモデルは右へ11.34°/s、75近傍固定では右へ10.92°/sと予測したが、実際は左へ13.21°/sだった。この時点には動画で確定した支持移行はなく、固定時間先のジャイロ予測として別集計。失速や逆転の判定、異なる追加通電を仮定した将来予測は確立していない。
-
-研究PCで下の手順を使う。追加映像の行を含まない元の68件は、次節の `--hold-out-runs` コマンドで生成する。旧版ログは `tools/convert_rwlog_to_csv.py` で各試行の `decoded` 相当ディレクトリに展開しておく。
+足姿勢が近い過去データを検索する必要はない。1回の予測は次のように、進入速度、受け足角、反対足角、方向をそろえた実電流を順に渡す。
 
 ```powershell
-$p = "analysis/local"
-$runs = 64352791,72996579,105712643,302756926 | ForEach-Object { "$p/$_/decoded" }
-$priorRuns = 31326458,33863489,34374950,38871004,41018458,44453706 | ForEach-Object { "$p/pc-trials/dense/older/$_" }
-$observed = "$p/transfer-estimate/grouped/heldout.csv"
-python -B analysis/measurement/replay_rate_windows.py --trials $runs --history $priorRuns --observations $observed --search --out "$p/pc-trials/search"
-python -B analysis/measurement/replay_rate_windows.py --trials $runs --history $priorRuns --observations $observed --neighbors 200 --use-history --extra "$p/pc-trials/labels/events.csv" "$p/302756926/anchors.csv" --out "$p/pc-trials/five"
+python -B analysis/measurement/replay_rate_windows.py --predict 30 4 0 150
 ```
 
-### 4試行で求めた歩行中の近似式（11月29日）
+この例では次の足へ22.42°/s残るという予測になる。両足が同じだけ前に出ても角度差は同じなので、その違いをこの式では表せない。
 
-外部動画で左右の足縁の浮き方が入れ替わる時刻を支持移行の目印とし、その50 ms前までに制御側が受け取った値から、目印の約33 ms後の胴体の左右角速度を返す。次の支持側を正とする側方傾斜を $\theta$（機械的0°基準）、同じ向きの角速度を $v$ とする。$\beta_{受}$ は次の支持足、$\beta_{他}$ は反対足の機体相対角で、どちらの足も前振りを正とする。角度は度、速度は度/秒。
+**歩行ログでの検証**　4試行を1本ずつ丸ごと取り置き、ほかの3試行で係数を求めて採点した。表は平均絶対誤差（°/s）。追加5件は同じ4試行のうち1本から別に判読した区間で、元の68件と重複しない。
 
-$$\hat v_{後}=b_s+0.4843v-3.3092\theta+0.2155\beta_{受}-3.2557\beta_{他},\qquad b_L=16.5658,\quad b_R=15.9641.$$
+| 式 | 足縁交代68件 | うち実測25°/s未満の10件 | 追加5件 |
+| --- | ---: | ---: | ---: |
+| 現行の3項 | 8.29 | 8.07 | 13.61 |
+| 初期と同じ形を再推定（進入速度、受け足角、反対足角、左右別切片） | 8.42 | 15.63 | 13.88 |
+| 以前の17変数・75近傍 | 6.16 | 6.93 | 9.79 |
 
-係数は4試行68件に合わせた。精度評価は毎回1試行を丸ごと取り置き、残る3試行だけで係数を求め直した。平均絶対誤差は左35件で6.90°/s、右33件で9.16°/s、全体8.00°/s。絶対誤差の90パーセンタイルは15.89°/s。例として302756926の3.358秒の右への交代は、同試行を取り置いた式で36.43°/s、観測42.83°/sだった。速度・胴体角だけでも全体7.62°/sで、両足角を足したことによる精度の向上は確認できていない。全68件中57件は観測窓に通電が重なった。速度の実測範囲は15.40〜63.43°/s、受け足角の範囲は左−0.07〜+3.53°、右+0.71〜+4.69°で、右足が10°を超えて戻りが失敗した局面はこの式の検証範囲外。式はこの制御で歩行中の交代を近似する。実荷重の移動時刻、無通電時の損失、入力を変えたときの速度は未同定。
+試行72996579の19.182秒、右向き補助通電終了の約83 ms後は、実測 −13.21°/s、取り置き予測 −6.55°/sだった。ここでは足縁の交代が確認できず、表とは別の固定時間先の検算とした。時系列全体では83 ms後に実際に逆向きだった1,039区間のうち、予測も逆向きだったのは303区間。これらは10 msずつずらした重複区間で、独立した停止回数ではない。電流係数は当時の制御で実測した関係を表す。電流指令を変更した効果や失速の検出能力は新たな実機試行での検証が必要。
 
-遅い交代では残る勢いを大きく見積もる例がある。72996579の4.915秒に右へ移った例は、その試行を取り置いた式で45.20°/sと予測したが、実測は17.13°/sだった。これは4試行で最大の過大予測。失速を防ぐ入力の要否をこの式だけで決める性能は確認できていない。
+<details>
+<summary>既存の研究データから係数と検証結果を再計算する</summary>
 
-研究PCで次のコマンドを実行すると、全試行の係数と試行別・左右別の誤差が `grouped.json` に、取り置き試行の予測と実測値が `heldout.csv` に出る。`within-clock.csv` は独立に照合できたLEDの範囲に収まる画像ラベル。
+現行walk7の進入中の5,947区間と、動画で交代が読めた68件から、一度だけ係数を求める。10 ms刻みの重複区間に動画イベントが埋もれないよう、時系列と動画の平均二乗誤差を等しく重み付けした。無効な電流をゼロに置換せず、該当時点を除く。採点の際は対象試行を両方の学習データから除く。追加5件は評価専用。
 
 ```powershell
 $p = "analysis/local"
 $e = "$p/72996579/speed-estimate"
-python -B analysis/measurement/fit_transfer_proxy.py "$p/72996579/decoded" "$e/optical-events.csv" "$p/72996579/anchors.csv" --hold-out-runs --external "$p/64352791/decoded" "$e/other-events.csv" "$p/64352791/anchors.csv" --external "$p/105712643/decoded" "$p/105712643/comparison/within-clock.csv" "$p/105712643/anchors.csv" --external "$p/302756926/decoded" "$p/302756926/comparison/within-clock.csv" "$p/302756926/anchors.csv" --out "$p/transfer-estimate/grouped"
+$observed = "$p/transfer-estimate/grouped"
+python -B analysis/measurement/fit_transfer_proxy.py "$p/72996579/decoded" "$e/optical-events.csv" "$p/72996579/anchors.csv" --hold-out-runs --external "$p/64352791/decoded" "$e/other-events.csv" "$p/64352791/anchors.csv" --external "$p/105712643/decoded" "$p/105712643/comparison/within-clock.csv" "$p/105712643/anchors.csv" --external "$p/302756926/decoded" "$p/302756926/comparison/within-clock.csv" "$p/302756926/anchors.csv" --out $observed
+$runs = 64352791,72996579,105712643,302756926 | ForEach-Object { "$p/$_/decoded" }
+python -B analysis/measurement/replay_rate_windows.py --trials $runs --observations "$observed/heldout.csv" --extra "$p/pc-trials/labels/events.csv" "$p/302756926/anchors.csv" --out "$p/pc-trials/linear"
 ```
 
-### 最初の試行で決めた係数の再現
+ラベルの採り方は[動画とRWLOGの同期手順](../docs/SUPPORT_TRANSFER_V39.md#動画とrwlogで支持が移る前後の角速度を測る)にある。以前の線形式、75近傍の実装と当時の再現手順は[簡素化前の版](https://github.com/temesotejam/rw-walker-motion-control/tree/b6cb10c980c773148f9656c301e8846543c629f0/analysis)に保存している。
 
-この解析では、足縁の左右交代を動画だけで特定し、どちらの足が低く見えるようになったかを記録する。力学的な荷重移行時刻は未観測。次の例は、72996579の前半で係数を決め、その後半と別試行64352791で同じ係数を検証する。
-
-```powershell
-$trial = "analysis/local/72996579"
-$other = "analysis/local/64352791"
-$data = "$trial/speed-estimate"
-python -B analysis/measurement/fit_transfer_proxy.py "$trial/decoded" "$data/optical-events.csv" "$trial/anchors.csv" --split-s 6 --external "$other/decoded" "$data/other-events.csv" "$other/anchors.csv" --out "$data"
-```
-
-動画のラベルCSVに `run_start_us,apparent_lower_side_after,frame_lo,video_lo_ms,video_hi_ms` を入れる。左右は機体基準でL/R、時刻は左右の足縁下の帯幅差が符号を変える最後の旧側・最初の新側の画像時刻。左右とも十分な差が連続2コマ見えることを求めた。72996579の差のしきい値は3画素と投影足幅の3.5%の大きい方。LEDの対応表 `anchors.csv` は [動画とRWLOGの測定手順](../docs/SUPPORT_TRANSFER_V39.md#動画とrwlogで支持が移る前後の角速度を測る) に従う。
-
-各イベント区間の中央を基準とし、50 ms前に制御側へ届いていた足角とジャイロ、約33 ms後の最初の新しいジャイロ標本を使う。足角の鮮度上限は75 ms、角速度は移行候補側へ向かう向きを正とする。左右別切片を持ち、進入速度・受け足角・反対足角の傾きは左右共通。学習データ内の各側の平均を引いて尺度を揃え、リッジ係数1で進入速度の傾きは1、足角の傾きは0に向けて正則化する。将来決まった通電は説明変数に加えず、実際の指令の重複と電流の大きさを各行に残す。
-
-`fit.json` に係数、左右別誤差、学習時の観測範囲、LED時計の許容端点と画像区間の両端・中央を組み合わせた感度を保存する。感度は同じ係数・共通に採点できるイベント間で比較し、統計的な信頼区間とは区別する。`predictions.csv` に個々の実測と予測を出す。時計を画像で与えた条件での予測であり、機体が荷重移行を事前に検出できるかは別途検証する。
+</details>
