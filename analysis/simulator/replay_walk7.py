@@ -281,8 +281,8 @@ def replay(folder, exe, after_first=False, event_allocation=False, bilateral=Fal
             p=packets[first["periodic_foot_packet"]-1]
             lines.append(wire("G",peak,post["side"],p["left_est_deg"],p["right_est_deg"],
                               first["fore_aft_angle_deg"],e["detector_angle_after_deg"]))
-        if bilateral and not .352383703 <= first["elapsed_q_pred_mas"] <= 17.34774971:
-            case["skip"] = "first actual elapsed charge outside event model"
+        if bilateral and not 0 < first["elapsed_q_pred_mas"] <= 17.34774971:
+            case["skip"] = "first actual elapsed charge nonpositive or above event model"
             continue
         if remaining <= 0:
             continue
@@ -304,10 +304,13 @@ def replay(folder, exe, after_first=False, event_allocation=False, bilateral=Fal
             # Counterfactual conditional on an older profile's observed first
             # pulse. Evaluate its observed duration with the current work law.
             first_work=.0342528834*math.radians(first["start_rate_dps"])*first["elapsed_q_pred_mas"]*.001
-        init = ["F",peak,end,epoch,first_work,first["start_rate_dps"]] if after_first else [
+        small_aid = bilateral and first["elapsed_q_pred_mas"] < .352383703
+        init = ["Z" if small_aid else "F",peak,end,epoch,first_work,first["start_rate_dps"]] if after_first else [
             "A",peak,end,epoch,first["elapsed_work_pred_j"],post["actual_elapsed_ms"],
             capture["i0_ma"] if capture else None, post["start_goal_ma"], post["start_rate_dps"], at_nominal,
             archived[post["time_ms"]]["arc_post_release_decel_dps2"]]
+        if small_aid:
+            init.append(max(0, first.get("return_deceleration_dps2") or 0))
         lines.append(wire(*init,post["target_j"],post["start_tau_s"],edge["startup_target_deg"],
                           edge["previous_peak_amplitude_deg"],same_side[-1]["peak_amplitude_deg"] if same_side else None,
                           remaining))

@@ -37,9 +37,10 @@ Input load(const RecordedSlot& s,periodic_foot::Packet& p) {
 // Two actual final rightward returns, aligned to their own measurement epochs.
 // Reusing a recent foot image cannot turn a repeated gyro read into new evidence.
 static void testEventEnergyAfterFirstAid() {
-  for (unsigned variant=0;variant<=7;++variant) {
+  for (unsigned variant=0;variant<=8;++variant) {
     PostAidObserver observer;
-    observer.arm(13815,13963,14.0008f,73.865e-6f);
+    const bool small_aid=variant==8;
+    observer.arm(13815,13963,14.0008f,small_aid?1.e-6f:73.865e-6f,small_aid?35.f:NAN);
     periodic_foot::Packet p;
     auto in=load({13979,559,47'000,-6.731153f,13.88795f,-156.471f,
                   -.0429f,13.29536f,-.0501f,13.22585f},p);
@@ -60,10 +61,18 @@ static void testEventEnergyAfterFirstAid() {
     if (variant==6) assert(!tick(13979,1388,-6.52f,12.8f).selected);
     if (variant==7) in.current_goal_ma=300;
     const auto a=tick(13992,2153,-6.52f,12.79747f);
-    assert(a.selected==(variant==0 || variant==6));
+    assert(a.selected==(variant==0 || variant==6 || small_aid));
     if (a.selected) {
-      assert(a.evidence==Evidence::ContinuationShortfall && a.loss_cap_ms>26 &&
-             a.foot_age_ms<=75 && a.request_j>0 && a.gross_work_limit_j>=a.request_j);
+      assert(a.evidence==Evidence::ContinuationShortfall);
+      if (small_aid) {
+        const float k=walking_energy_policy::passiveCoefficients(1).omega2_j*
+            lateral_energy::kRadPerDeg*lateral_energy::kRadPerDeg;
+        assert(a.deceleration_dps2>35 && a.terminal_deg>0);
+        const float expected=k*(2.f*(a.deceleration_dps2*(-in.angle_deg)+35.f*a.terminal_deg)
+            +support_transfer_plan::kCarryDps*support_transfer_plan::kCarryDps-in.rate_dps*in.rate_dps);
+        assert(std::fabs(a.request_j-std::fmin(a.gross_work_limit_j,expected))<1.e-9f);
+      }
+      assert(a.loss_cap_ms>26 && a.foot_age_ms<=75 && a.request_j>0 && a.gross_work_limit_j>=a.request_j);
       assert(!tick(13998,1000,-6.48f,9.f).selected);
     }
   }

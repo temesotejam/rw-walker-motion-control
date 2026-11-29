@@ -33,7 +33,7 @@ int main() {
   while (std::cin >> tag) {
     if (tag == 'E') {
       std::cin >> event_allocation;
-    } else if (tag == 'A' || tag == 'F') {
+    } else if (tag == 'A' || tag == 'F' || tag == 'Z') {
       uint32_t end;
       in = {}; packet = {}; observer = {};
       passages={}; wheel={};
@@ -41,7 +41,7 @@ int main() {
       in.run_id = in.foot.run_id = 1;
       std::cin >> in.peak_ms >> end >> packet.epoch_us;
       const float first_work = number();
-      first_stage = tag == 'F';
+      first_stage = tag != 'A';
       unsigned elapsed=0;
       float onset_rate, i0=NAN, goal=NAN, nominal_work=NAN, decel=NAN;
       if (first_stage) onset_rate=number();
@@ -49,6 +49,7 @@ int main() {
         std::cin >> elapsed;
         i0=number(); goal=number(); onset_rate=number(); nominal_work=number(); decel=number();
       }
+      const float first_decel = tag=='Z' ? number() : NAN;
       in.target_j = number();
       in.current_rise_tau_s = number();
       inverse = {}; inverse.side = -1;
@@ -57,7 +58,7 @@ int main() {
       if(!current_model.prepare(in.current_rise_tau_s)) return 1;
       // Walk6 accounts for the second pulse's actually observed starting
       // current. Reconstruct its modeled work for the measured elapsed time.
-      if (first_stage) observer.arm(in.peak_ms,end,onset_rate,first_work);
+      if (first_stage) observer.arm(in.peak_ms,end,onset_rate,first_work,first_decel);
       else {
         const float q=lateral_energy::charge(current_model, elapsed, i0, goal);
         const float post_work=std::isfinite(nominal_work) ? nominal_work :

@@ -141,6 +141,7 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 | [measurement/verify_video_body_motion.py](measurement/verify_video_body_motion.py) | CADの実寸4点で動画の胴体位置を復元し、LEDとIMUで検証する。 |
 | [measurement/measure_ground_contact.py](measurement/measure_ground_contact.py) | 床の方眼を較正し、足板の向き・右足縁の床に対する位置と静止時の検出誤差を測定する。 |
 | [measurement/recover_floor_body_pose.py](measurement/recover_floor_body_pose.py) | 床とCADの固定点を使って胴体位置と向きを復元し、画像単独の姿勢推定と照合する。 |
+| [measurement/replay_flat_floor_contact.py](measurement/replay_flat_floor_contact.py) | 共通の床で両足裏が貫通しないように三次元軌跡を復元し、旋回中の足の動きを動画と照合する。 |
 | [measurement/video_validation_inputs.json](measurement/video_validation_inputs.json) | 再現に使う動画のフレーム、LED時計の範囲、足縁の注釈を保存する。 |
 | [measurement/verify_terminal_video.py](measurement/verify_terminal_video.py) | 自立停止した2試行で補助通電の直前・直後の胴体を追跡する。 |
 | [measurement/analyze_foot_latency.py](measurement/analyze_foot_latency.py) | ログにあるカメラの取得・処理・制御受領の時刻から各段階の遅れを集計する。 |

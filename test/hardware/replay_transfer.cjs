@@ -9,9 +9,10 @@ const path = require('node:path');
 const { crc32 } = require('node:zlib');
 
 const origin = 'http://192.168.4.1';
-const currentBuild = 'walking-support-transfer-v39-walk8-energy6-measure-bench';
+const currentBuild = 'walking-support-transfer-v39-walk8-energy7-measure-bench';
 const build = process.env.RWLOG_BENCH_BUILD || currentBuild;
-const optimizedTransfer = [currentBuild,'walking-support-transfer-v39-walk8-energy2-measure-bench','walking-support-transfer-v39-walk8-energy1-measure-bench','walking-support-transfer-v39-walk7-logfix1-measure-bench'].includes(build);
+const energyBenchBuild = /^walking-support-transfer-v39-walk8-energy[1-7]-measure-bench$/;
+const optimizedTransfer = energyBenchBuild.test(build) || build === 'walking-support-transfer-v39-walk7-logfix1-measure-bench';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const allowedGets = new Set(['/', '/status.json', '/export/manifest', '/export/chunk']);
 const allowedPosts = new Set(['/bench/replay', '/clear', '/export/prepare', '/export/pause', '/export/complete']);
@@ -19,7 +20,7 @@ const allowedPosts = new Set(['/bench/replay', '/clear', '/export/prepare', '/ex
 async function main() {
   const [source, directory, countText = '3', ...extra] = process.argv.slice(2);
   const count = Number(countText);
-  assert.match(build, /^walking-support-transfer-v39-(?:walk7(?:-logfix[0-9]+)?|walk8-energy[123])-measure-bench$/);
+  assert.ok(energyBenchBuild.test(build) || /^walking-support-transfer-v39-walk7(?:-logfix[0-9]+)?-measure-bench$/.test(build));
   if (!source || !directory || !Number.isInteger(count) || count < 0 || count > 50 || (!count && !extra.length) ||
       new Set(extra).size !== extra.length || extra.some(s => !['--interrupt', '--reload', '--observer'].includes(s))) {
     throw Error('Usage: node replay_transfer.cjs <source.rwlog> <new-output-directory> [clean-run-count] [--interrupt] [--reload] [--observer]');

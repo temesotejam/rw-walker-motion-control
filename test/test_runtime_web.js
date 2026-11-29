@@ -271,10 +271,10 @@ vm.runInContext(code,context);
   }
   gate.diagnostic_build_id='walking-support-transfer-v39-walk7-logfix1-measure-bench';
   assert.strictEqual(vm.runInContext('singleWalkingBuild(gate)',context), false);
-  gate.diagnostic_build_id='walking-support-transfer-v39-walk8-energy6-measure-bench';
+  gate.diagnostic_build_id='walking-support-transfer-v39-walk8-energy7-measure-bench';
   assert.strictEqual(vm.runInContext('singleWalkingBuild(gate)',context), false);
   gate.foot_periodic=footPacket;
-  for(const version of ['walk6','walk6-logfix1','walk7','walk7-logfix1','walk8-energy1','walk8-energy2','walk8-energy3','walk8-energy4','walk8-energy5','walk8-energy6']) {
+  for(const version of ['walk6','walk6-logfix1','walk7','walk7-logfix1','walk8-energy1','walk8-energy2','walk8-energy3','walk8-energy4','walk8-energy5','walk8-energy6','walk8-energy7']) {
     gate.diagnostic_build_id='walking-support-transfer-v39-'+version;
     vm.runInContext('adoptStatus(gate);render(gate)',context);
     assert.match(element('work-description').textContent,/自動で揺り戻す/);

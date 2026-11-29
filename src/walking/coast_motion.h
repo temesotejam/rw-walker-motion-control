@@ -553,11 +553,12 @@ class PostAidObserver {
     ready_sample_us_=enough?sample_us:0;
     return confirmed;
   }
-  void arm(uint32_t peak,uint32_t end,float onset_speed,float delivered_work) {
+  void arm(uint32_t peak,uint32_t end,float onset_speed,float delivered_work,float first_decel_dps2=NAN) {
     *this=PostAidObserver{};
     if (peak && end>peak && std::isfinite(onset_speed) && onset_speed>0 &&
         std::isfinite(delivered_work) && delivered_work>0) {
       peak_=peak;end_=end;onset_speed_=onset_speed;first_work_=delivered_work;
+      first_decel_dps2_=first_decel_dps2;
     }
   }
   float priorWork() const { return first_work_; }
@@ -694,7 +695,16 @@ class PostAidObserver {
     out.gross_work_limit_j=.5f*in.target_j-first_work_;
     const float hinge=in.event_energy?support_transfer_plan::cadHingeDeg(receiving.measured):receiving.measured;
     const float terminal=continuation ? support_transfer_plan::arcEntryDeg(side,hinge+in.fore_aft_deg) : 0.f;
-    out.request_j=std::fmin(out.gross_work_limit_j,coast_motion::energyShortfall(side,distance+side*terminal,speed,carry,conservative));
+    float needed=coast_motion::energyShortfall(side,distance+side*terminal,speed,carry,conservative);
+    if (in.event_energy && continuation && first_decel_dps2_>=0) {
+      // A small first aid gives little evidence about the far side of ZERO.
+      // Use the fresh local loss to reach ZERO; beyond it, keep only the
+      // loss supported by both approach observations until the next main.
+      const float arc_decel=std::fmin(first_decel_dps2_,conservative);
+      needed=coast_motion::energyShortfall(side,distance,speed,carry,conservative)
+             + kinetic*2.f*arc_decel*side*terminal;
+    }
+    out.request_j=std::fmin(out.gross_work_limit_j,needed);
     if (!(out.request_j>0)) return out;
     // Keep the command inside the observed inward interval even allowing
     // the same five ms of dispatch latency as the normal freshness gate.
@@ -713,6 +723,7 @@ class PostAidObserver {
  private:
   uint32_t peak_=0,end_=0,packet_=0,ready_sample_us_=0,anchor_us_=0;
   uint64_t slot_=0,image_=0;
+  float first_decel_dps2_=NAN;
   float onset_speed_=0, first_work_=0, max_speed_=0, speed_=0, decel_=0, angle_=0, recheck_decel_=0;
 };
 #endif

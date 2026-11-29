@@ -8754,13 +8754,17 @@ void ExperimentRunner::finishWalkingEnergyPulse(uint32_t now_ms,uint8_t reason){
   walking_half_cycle_budget_.complete(in.actual_elapsed_ms);
   a.envelope_after_ms=walking_half_cycle_budget_.remaining();
 #if WALKING_RETURN_HISTORY && SUPPORT_TRANSFER_STALL_V3
+  const bool small_event_aid=in.event_energy && a.completion.q_mas>0 &&
+      a.completion.q_mas<lateral_energy::kEventMinChargeMAs;
   if ((in.event_energy || (isLeftTransferCarryProfile() && a.side==-1)) && a.return_event && reason==1 &&
-      a.completion.duration_completed && a.completion.work_valid && a.completion.charge_supported) {
+      a.completion.duration_completed && a.completion.work_valid &&
+      (a.completion.charge_supported || small_event_aid)) {
     const auto evidence=static_cast<return_observation_policy::Evidence>(a.return_evidence);
     if (!return_observation_policy::isPostAid(evidence)) {
-      walking_post_aid_.arm(a.peak_ms,a.output_end_ms,a.start_rate_dps,a.completion.work_j);
+      walking_post_aid_.arm(a.peak_ms,a.output_end_ms,a.start_rate_dps,a.completion.work_j,
+          small_event_aid ? std::fmax(0.f,a.return_deceleration_dps2) : NAN);
 #if WALKING_EVENT_ENERGY && WALKING_RECOVERY_V6
-      if (in.event_energy && !walking_aid_zero_seen_ && a.side==1) {
+      if (in.event_energy && a.completion.charge_supported && !walking_aid_zero_seen_ && a.side==1) {
         walking_reentry_.begin(a.peak_ms,a.side);
         walking_reentry_deceleration_=a.return_deceleration_dps2;
       }
@@ -9307,28 +9311,30 @@ bool ExperimentRunner::tryWalkingEnergy(
     }
   }
   if (in.event_energy && side==1 && e.event_kind==0 && kind==PulseKind::Main && a.assisted_cycle &&
-      !optional_early_event_ && !stall_rescue_event_ && !foot_support_event_ && width &&
-      fresh_turn &&
-      in.same_side_peak_deg<in.target_deg && selected.saturated && actual.work_rate_supported &&
-      actual.charge_supported && walking_half_cycle_budget_.mainCredit()) {
-    const uint16_t credit=walking_half_cycle_budget_.mainCredit();
+      !optional_early_event_ && !stall_rescue_event_ && !foot_support_event_ && fresh_turn &&
+      in.same_side_peak_deg<in.target_deg && selected.saturated && actual.valid &&
+      actual.work_rate_supported && width && actual.q_mas>0) {
+    // A real ZERO with a remaining work deficit. Bound the single pulse by
+    // the wheel, the remaining time and the calibrated charge independently.
+    // Borrow from the adjacent half only with a supported baseline. Filling
+    // local time can bring a small pulse into calibration without borrowing.
+    const uint16_t credit=actual.charge_supported ? walking_half_cycle_budget_.mainCredit() : 0;
+    const uint16_t single=tilt_priority_.timingCap(side,t,80);
+    auto next_guard=wheel_cycle_guard_;
+    const uint16_t wheel_cap=next_guard.limit(side,e.pre_input_wheel_speed_rpm,true,t,single);
+    const uint16_t time_left=walking_half_cycle_budget_.remaining(credit);
     auto expanded=calculation;
-    expanded.cap_ms=std::min(tilt_priority_.timingCap(side,t,80),walking_half_cycle_budget_.remaining(credit));
-    if (expanded.cap_ms>in.cap_ms) {
+    expanded.cap_ms=half_cycle_energy_budget::supportedMainWidth(width,actual.q_mas,
+        in.initial_current_ma,in.goal_current_ma,std::min(wheel_cap,time_left));
+    if (expanded.cap_ms>width) {
       const auto proposal=energy::decide(lateral_energy_geometry_,walking_energy_current_,expanded);
-      auto next_guard=wheel_cycle_guard_;
-      if (proposal.valid && !proposal.coast) {
-        const auto limited=next_guard.limit(side,e.pre_input_wheel_speed_rpm,true,t,proposal.width_ms);
-        const uint16_t next=half_cycle_energy_budget::supportedMainWidth(width,actual.q_mas,
-            in.initial_current_ma,in.goal_current_ma,limited);
-        const auto after=energy::evaluateWidth(lateral_energy_geometry_,walking_energy_current_,expanded,next);
-        if (next>width && after.valid && after.charge_supported && after.unmet_j<actual.unmet_j) {
-          main_credit_ms=credit;
-          a.turn_cycle_end_ms=cycle.end_ms;a.turn_base_ms=width;a.turn_candidate_ms=next;
-          a.turn_adjustment_j=after.predicted_work_j-actual.predicted_work_j;
-          in.cap_ms=expanded.cap_ms;calculation=expanded;selected=proposal;guard=next_guard;width=next;actual=after;
-          a.requested_ms=selected.width_ms;
-        }
+      if (proposal.valid && proposal.width_ms>width && proposal.charge_supported &&
+          proposal.unmet_j<actual.unmet_j) {
+        main_credit_ms=credit;
+        a.turn_cycle_end_ms=cycle.end_ms;a.turn_base_ms=width;a.turn_candidate_ms=proposal.width_ms;
+        a.turn_adjustment_j=proposal.predicted_work_j-actual.predicted_work_j;
+        in.cap_ms=expanded.cap_ms;calculation=expanded;selected=proposal;guard=next_guard;
+        width=proposal.width_ms;actual=proposal;a.requested_ms=width;
       }
     }
   }
@@ -9647,7 +9653,7 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
   json+=",\"walking_energy\":{\"revision\":\"walking_energy_admission_v19\",\"output_enabled\":true,\"branch\":24,";
   if (event_energy)
-    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":8,\"cad_hinge_deg_per_forward_camera_deg\":-1,\"optional_main_support_required\":false,";
+    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":9,\"cad_hinge_deg_per_forward_camera_deg\":-1,\"optional_main_support_required\":false,";
   else
     json+="\"selector_revision\":\"walking_energy_admission_v19\",\"control_math_revision\":2,\"optional_main_support_required\":true,";
 #if WALKING_TURN_OBSERVER
@@ -9668,8 +9674,10 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
     json+="\"arrival_feedback\":\"causal_completed_unassisted_main_only\",\"arrival_bias_limit_target_fraction\":0.25,";
     json+="\"return_budget\":\"explicit_local_rate_energy_reachability_J_only_no_nominal_U_or_passive_reservoir_credit\",\"return_budget_limit_target_fraction\":0.5,\"dropout_budget_limit_target_fraction\":0.25,";
   }
-  if (event_energy)
+  if (event_energy) {
     json+="\"combined_half_cycle_envelope_ms\":100,\"base_half_cycle_ms\":80,\"single_pulse_max_ms\":80,\"consecutive_pair_budget_ms\":160,\"left_swing_zero_max_credit_ms\":20,\"post_aid_motion_source\":\"gyro_with_latest_qualified_sole_pose\",";
+    json+="\"below_fit_first_aid_loss\":\"observed_to_zero_minimum_of_first_and_observed_beyond_zero\",\"left_swing_zero_width_limit\":\"minimum_of_wheel_time_and_supported_charge\",";
+  }
   else json+="\"combined_half_cycle_envelope_ms\":80,";
   json+="\"return_then_main\":true,\"main_at_real_zero_after_aid\":true,\"envelope_accounting\":\"accepted_reservation_replaced_by_all_actual_elapsed_software_ms\",";
   json+="\"aid_prediction_semantics\":\"available_J_zero;predicted_arrival_J_means_local_return_demand_fulfillment_not_next_peak\",\"aid_cutoff_at_fresh_mechanical_zero\":true,";

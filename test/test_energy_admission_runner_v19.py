@@ -158,6 +158,39 @@ static void ready19(ExperimentRunner& r,float same=6,float previous=8){
  r.energy_control_autonomous_pending_peak_=false;refresh19(r);
 }
 static void clock19(ExperimentRunner& r,unsigned t){clock_at(r,t);refresh19(r);}
+#if WALKING_EVENT_ENERGY
+// Feed actual current-rise integration and completion accounting through the
+// runner. A small positive, normally completed first aid may arm observation;
+// the next command still requires fresh motion and its own supported charge.
+static void smallAidCompletion(){
+ for(int side:{-1,1}){
+  auto complete=[&](bool event,float i0,unsigned planned,unsigned elapsed,unsigned reason,
+                    bool first=true){
+    ExperimentRunner r;ready19(r);r.event_energy=event;
+    r.walking_energy_completion_pending_=true;r.walking_energy_active_audit_=-1;
+    auto& a=r.walking_energy_active_pulse_;
+    a.executed=a.return_event=true;a.side=side;
+    a.return_evidence=static_cast<uint8_t>(first?return_observation_policy::Evidence::PredictedArcShortfall:
+                                                return_observation_policy::Evidence::ContinuationShortfall);
+    a.peak_ms=1000;a.output_start_ms=1200;a.guarded_ms=planned;
+    a.start_rate_dps=20;a.start_i0_ma=i0;a.start_goal_ma=345;a.start_tau_s=.04f;
+    a.decision.available_j=0;a.decision.request_j=20.e-6f;a.return_deceleration_dps2=35;
+    r.finishWalkingEnergyPulse(r.run_start_ms_+1200+elapsed,reason);
+    assert(a.completion.actual_elapsed_ms==elapsed && !r.walking_energy_completion_pending_);
+    if(event && i0==0 && elapsed==5) assert(a.completion.q_mas>0 && !a.completion.charge_supported);
+    assert(r.roller_obj.writes==0);
+    return r.walking_post_aid_.priorWork()>0;
+  };
+  assert(complete(true,0,5,5,1));
+  assert(!complete(true,0,5,5,2));   // Aborted, even if minimum duration has elapsed.
+  assert(!complete(true,0,6,5,1));   // Shorter than the planned pulse.
+  assert(!complete(true,-300,5,5,1));
+  assert(!complete(true,345,80,80,1));  // Above the event-work calibration range.
+  assert(!complete(true,0,5,5,1,false)); // A second aid cannot start another.
+  if(side==1) assert(!complete(false,0,5,5,1)); // Bilateral change is event-profile only.
+ }
+}
+#endif
 static void positive_bias(ExperimentRunner& r,float bias){
  const float target=lateral_energy::potential(r.lateral_energy_geometry_,r.tilt_priority_.target());
  r.walking_arrival_feedback_.observe(1,1000,.0007f+bias,.0007f,0,target,true);
@@ -285,6 +318,7 @@ static void turn_main_response(){
 #endif
 int main(){
 #if WALKING_EVENT_ENERGY
+ smallAidCompletion();
 #if WALKING_TURN_OBSERVER
  // At a fast negative ZERO with a verified left-swing deficit, cap projected
  // energy at the last returning negative peak; keep the physical target in the audit.
@@ -310,14 +344,17 @@ int main(){
    assert(near(a.decision.target_j+a.decision.peak_correction_j,lateral_energy::potential(r.lateral_energy_geometry_,6.45f)));
   }else assert(a.turn_adjustment_j==0 && a.decision.peak_correction_j==0);
  }
- for(unsigned variant=0;variant<4;++variant){
+ for(unsigned variant=0;variant<8;++variant){
   ExperimentRunner r;ready19(r);r.event_energy=true;
   auto& budget=r.walking_half_cycle_budget_;
   budget.reset();assert(budget.sourcePeak(400,1));
-  assert(budget.accepted(half_cycle_energy_budget::Kind::Main,60));assert(budget.complete(60));
+  const unsigned previous=variant==7?80:60;
+  assert(budget.accepted(half_cycle_energy_budget::Kind::Main,previous));assert(budget.complete(previous));
   assert(budget.sourcePeak(900,-1,variant!=3));
   r.energy_control_autonomous_last_peak_ms_=900;r.energy_control_autonomous_last_peak_side_=-1;
-  assert(budget.accepted(half_cycle_energy_budget::Kind::ReturnAid,55));assert(budget.complete(55));
+  const unsigned aid=variant==4?77:variant==5?80:variant==6?10:55;
+  assert(budget.accepted(half_cycle_energy_budget::Kind::ReturnAid,aid));assert(budget.complete(aid));
+  if(variant>=6)r.wheel_cycle_guard_.limit(-1,1500.f,true,900,60);
   r.walking_energy_peaks_[1]=2.f;r.walking_energy_peak_ms_[1]=400;
   confirmed_right_weak(r);
   auto& cycle=r.gait_turn_run_.value.latest;
@@ -328,11 +365,24 @@ int main(){
   p.left.sequence=p.right.sequence=23;p.left.image_us=p.right.image_us=mock_us-(variant==2?90000:35000);
   p.left.measured=p.left.estimated=.2f;p.right.measured=p.right.estimated=7.f;
   main19(r,1200,19.f);
+  if(variant==5){
+    assert(!r.status_.pulse_active && budget.mainUsed() && budget.remaining()==0);
+    assert(!r.walking_energy_audit_[0].executed);continue;
+  }
   const auto& a=r.walking_energy_active_pulse_;
   assert(a.executed && a.side==1 && !a.return_event && a.assisted_cycle);
   if(!variant){
     assert(a.turn_base_ms<=25 && a.guarded_ms>25 && a.guarded_ms<=45);
     assert(a.turn_adjustment_j>0 && a.decision.charge_supported && a.turn_candidate_ms==a.guarded_ms);
+  }else if(variant==4){
+    assert(a.decision.q_mas>0 && a.decision.q_mas<lateral_energy::kEventMinChargeMAs);
+    assert(a.guarded_ms<=3 && !a.turn_candidate_ms && budget.mainCredit()==20);
+  }else if(variant==6){
+    // Wheel midpoint is high: the 80 ms single-pulse envelope allows at most 60.
+    assert(a.turn_base_ms<60 && a.guarded_ms==60);
+  }else if(variant==7){
+    // There is no donation. Spend only the 25 ms actually left in this half.
+    assert(!budget.mainCredit() && a.turn_base_ms<25 && a.guarded_ms==25);
   }else assert(a.guarded_ms<=25 && a.turn_adjustment_j==0);
  }
 #endif
