@@ -21,6 +21,7 @@ class SupportTransferAudit {
     uint16_t current_after_zero_ms = UINT16_MAX;  // Last current sample minus acknowledged zero.
     uint16_t left_age_ms = UINT16_MAX, right_age_ms = UINT16_MAX, gate_mask = 0;
     uint8_t baseline_flags = 0;
+    bool camera_forward_to_cad = false;
     uint16_t raw_vbat_mv = 0, model_vbat_mv = 0;
     uint8_t model_vbat_status = 2;
   };

@@ -67,11 +67,13 @@ void SupportTransferAudit::work() {
     }
     // The feet can still establish the geometric phase during a motor pulse.
     // A stale image or IMU cannot establish a new reference angle.
-    progress_.observe(sample.peak_ms, sample.packet, sample.input,
+    // Keep camera signs in the exported sample; only the geometry consumes CAD rotations.
+    const auto geometry=sample.camera_forward_to_cad?support_transfer_plan::cadMotionFromCamera(sample.input):sample.input;
+    progress_.observe(sample.peak_ms, sample.packet, geometry,
                       !(sample.gate_mask & (StaleImu | StalePacket | InvalidFoot)));
     support_transfer_plan::Decision decision;
     // Zero remaining on-time still permits a meaningful passive-reachability prediction.
-    if (!(sample.gate_mask & ~NoBudget)) decision = support_transfer_plan::select(current_, sample.input, progress_);
+    if (!(sample.gate_mask & ~NoBudget)) decision = support_transfer_plan::select(current_, geometry, progress_);
     uint8_t coast_frames=0;
     if (!sample.gate_mask && decision.phase==support_transfer_plan::Phase::Receiving &&
         decision.reason==support_transfer_plan::Reason::Coast) {

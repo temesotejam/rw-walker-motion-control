@@ -319,6 +319,62 @@ int main(){
   assert(!r.status_.pulse_active && main.completion.valid && near(main.completion.work_j,
       lateral_energy::kEventWorkPerOmegaQ*main.start_rate_dps*lateral_energy::kRadPerDeg*main.completion.q_mas*.001f));
  }
+ // Complete the accepted first aid through the real runner and revisit it
+ // using the 79914972 terminal pair, then mirror the motion. Power stays
+ // inhibited on a stale current, wrong foot, recovered speed, or reversal.
+ for(int side:{-1,1}) for(int mode=0;mode<5;++mode){
+  ExperimentRunner r;ready19(r);r.event_energy=r.recovery_profile=true;
+  r.energy_control_autonomous_last_peak_side_=-side;
+  r.walking_return_observation_.evidence=return_observation_policy::Evidence::PredictedArcShortfall;
+  r.walking_return_observation_.deceleration_dps2=85.f;r.walking_return_observation_.loss_cap_ms=70;
+  r.walking_return_choice_.deceleration_dps2=85.f;r.walking_return_choice_.request_j=80e-6f;
+  r.walking_return_event_=r.stall_rescue_event_=true;
+  r.acceptMotionCrossing(true,1200,side*15.f,-side*2.1f,-side*2.f,1,1200);
+  r.walking_return_event_=r.stall_rescue_event_=false;
+  const auto first=r.walking_energy_active_pulse_;
+  assert(first.executed && first.guarded_ms>0);
+  const unsigned end=first.output_start_ms+first.guarded_ms;
+  clock19(r,end);r.updateEnergyControlAutonomousPulse(mock_ms);
+  assert(r.walking_energy_active_pulse_.completion.charge_supported);
+  auto& p=r.periodic_foot_packet_;
+  auto observe=[&](unsigned i,float distance,float speed,float decel){
+    const unsigned t=end+60+i*25;clock19(r,t);
+    p.count=350+i;p.epoch_us=800000;p.scheduled_us=p.epoch_us+t*1000;p.published_us=mock_us;
+    p.left.sequence=p.right.sequence=410+i;p.left.image_us=p.right.image_us=mock_us-25000;
+    const bool right=(side==1)!=(mode==2);
+    p.left.measured=p.left.estimated=right?-.12f:5.f;
+    p.right.measured=p.right.estimated=right?5.f:-.12f;
+    r.walking_return_frame_.run_id=r.status_.run_id;
+    r.transfer_packet_=p.count;r.transfer_previous_sample_us_=mock_us;
+    r.transfer_acceleration_dps2_=-side*decel;r.transfer_post_goal_ma_=323;
+    r.transfer_post_i0_ma_=i?43:58;r.transfer_post_current_us_=mock_us-(mode==1?51000:1000);
+    return r.observeInwardStallRescue(t,false,false,-side*distance,side*speed);
+  };
+  assert(!observe(0,2.401f,21.85f,95.05f));
+  if(mode==4){clock19(r,end+72);assert(!r.observeInwardStallRescue(end+72,false,false,-side*2.2f,-side*.5f));}
+  const bool selected=observe(1,1.929f,mode==3?24.f:12.0887f,389.46f);
+  assert(selected==(mode==0));
+  if (!selected) continue;
+  const auto& observation=r.walking_return_observation_;
+  assert(observation.evidence==return_observation_policy::Evidence::ContinuationShortfall && observation.loss_cap_ms==26);
+  const unsigned now=end+85;
+  r.stall_rescue_event_=true;  // Field set by the production crossing-event producer.
+  r.acceptMotionCrossing(true,now,side*12.0887f,-side*1.95f,-side*1.929f,1,now);
+  r.walking_return_event_=r.stall_rescue_event_=false;
+  const auto second=r.walking_energy_active_pulse_;
+  assert(second.return_evidence==8 && second.side==side && second.executed && second.start_i0_ma==43);
+  assert(second.guarded_ms>0 && second.guarded_ms<=26 && r.roller_obj.last_command==side*1200);
+  assert(second.post_increment_j>0 && second.post_increment_j<second.decision.predicted_work_j);
+  const unsigned stop=second.output_start_ms+3;
+  clock19(r,stop);
+  r.energy_control_autonomous_previous_detector_test_ms_=stop-2;
+  r.energy_control_autonomous_previous_detector_rate_dps_=-side*1.f;
+  r.processCrossingSample(mock_ms,mock_us,-side*1.92f,-side*1.94f,-side*2.f);
+  assert(r.walking_energy_active_pulse_.completion_reason==6 && !r.status_.pulse_active);
+  assert(r.walking_half_cycle_budget_.remaining()==80-first.guarded_ms-3);
+  assert(!r.walking_half_cycle_budget_.allowPostAid(first.peak_ms) && r.walking_half_cycle_budget_.allowMain(first.peak_ms));
+  assert(!observe(3,1.7f,15.f,100.f) && !observe(4,1.4f,8.f,200.f));
+ }
  for(int side:{-1,1}){
   ExperimentRunner r;ready19(r);r.event_energy=true;r.energy_control_autonomous_last_peak_side_=-side;
   main19(r,1200,side*25.f);
@@ -1258,7 +1314,7 @@ with tempfile.TemporaryDirectory(prefix='energy_admission_runner_v19_') as folde
         '-DSUPPORT_TRANSFER_CARRY2='+str(carry),'-DSUPPORT_TRANSFER_V39='+str(carry),'-DWALKING_TURN_OBSERVER='+str(turn),
         '-DSUPPORT_TRANSFER_ARC_FEEDBACK='+str(feedback),
         '-DSUPPORT_TRANSFER_STALL_V3='+str(stall),
-        '-DWALKING_EVENT_ENERGY='+str(stall),
+        '-DWALKING_EVENT_ENERGY='+str(stall),'-DSYMMETRIC_RESCUE_TRIAL='+str(stall),
         '-DWALKING_SMALL_STEP_AB='+str(stall),
         '-DWALKING_RIGHT_ARRIVAL='+str(stall),
         '-DWALKING_RETURN_HISTORY='+str(stall),

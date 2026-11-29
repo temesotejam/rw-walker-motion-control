@@ -591,7 +591,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
       json += "\"peak_mpc\":{\"active\":false,\"scope\":\"inactive_legacy\"},";
       if (small_step) json += "\"foot_timing\":{\"active\":false,\"policy\":\"feet_measured_for_comparison;v14_imu_phase_lead\"},";
       else if (event_energy)
-        json += "\"foot_timing\":{\"active\":true,\"policy\":\"fresh_both_feet;bidirectional_receiving_arc;observed_inward_deceleration;reserve_after_ZERO\"},";
+        json += "\"foot_timing\":{\"active\":true,\"policy\":\"fresh_both_feet;bidirectional_receiving_arc;observed_inward_deceleration;one_pre_ZERO_energy_recheck;shared80ms\"},";
       else if (transfer_recheck)
         json += "\"foot_timing\":{\"active\":true,\"policy\":\"left_return_aid;recheck_measured_deceleration_and_residual_current;estimate_work_for_next_support_and_actual_ZERO_main;combined80ms_envelope\"},";
       else if (recovery_walk)
@@ -757,7 +757,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   json += "\"side_response_correction_direction_policy_unchanged\":false,";
   json += "\"energy_control_autonomous_state_machine\":\"" + String(
 #if defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
-      event_energy ? "ENERGY_CONTROL;one_receiving_arc_aid_and_actual_ZERO_main_share80ms;stationary_restart_within_active_measurement" :
+      event_energy ? "ENERGY_CONTROL;first_aid_optional_pre_ZERO_recheck_and_actual_ZERO_main_share80ms;stationary_restart_within_active_measurement" :
       walking_energy_mode && recovery_walk ? "ENERGY_CONTROL;return_aid_continuation_recheck_and_real_ZERO_share80ms;stationary_restart_within_active_measurement" :
       walking_energy_mode && post_aid_recheck ? "IDLE->STRONG_START_KICK->WAIT_FIRST_PEAK->ENERGY_CONTROL->HOLD;first_aid_optional_post_aid_recheck_and_actual_ZERO_main_share80ms;ZERO_cuts_aid_before_fresh_main_selection;STOP_only_abnormal" :
       walking_energy_mode && !small_step ? "IDLE->STRONG_START_KICK->WAIT_FIRST_PEAK->ENERGY_CONTROL->HOLD;return_aid_preserves_WAIT_ZERO_CROSS;one_aid_and_one_actual_ZERO_main_per_peak_share80ms;ZERO_cuts_aid_before_fresh_main_selection;STOP_only_abnormal" :

@@ -4,6 +4,19 @@
 
 ## エネルギー制御と画像からの3D復元を再現する
 
+11月29日の測定 `79914972` と `196563077` は、元のRWLOGをそれぞれ `analysis/local/<試行>/decoded` に展開して次の順に実行する。動画は元の名前のままPCの「カメラ ロール」に置く。最初の2つのスクリプトは `--videos` と `--cad` で保存先を指定できる。出力はローカルに保存する。[結果と解釈](../docs/SUPPORT_TRANSFER_V39.md#walk8-energy3)
+
+```powershell
+$out = "analysis/local/20261129-ground"
+python -B analysis/measurement/measure_ground_contact.py
+python -B analysis/measurement/recover_floor_body_pose.py
+python -B analysis/simulator/replay_walk7.py --bilateral --after-first analysis/local/79914972/decoded analysis/local/196563077/decoded | Set-Content -Encoding utf8 "$out/recheck.jsonl"
+python -B analysis/simulator/contact_work_replay.py --ground "$out/ground-summary.json" --body "analysis/local/20261129-body3d/body-summary.json" --rechecks "$out/recheck.jsonl" --output "$out/simulation.json" --plot "$out/energy-and-turning.png"
+python -B analysis/simulator/steering_work_audit.py --local analysis/local --output "$out/steering-work.json"
+```
+
+最後の旋回検証には `64352791`、`72996579`、`105712643`、`302756926` の同じ形式の展開ログも使う。
+
 歩行器の入力に採用した式、実測の誤差、PCで比較した早期通電を[walk8-energy2の検証](../docs/SUPPORT_TRANSFER_V39.md#walk8-energy2)にまとめた。通常ZEROから次のピークまでは36試行、支持移行前の判定には当時受領済みの足角が得られる試行を使う。次のコマンドは研究PCの元のRWLOGからCRCを再確認して再生する。PythonにNumPy、図と写真の計測にはOpenCVとMatplotlibが必要。
 
 ```powershell
@@ -69,7 +82,7 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 </details>
 
 <details>
-<summary>実測に基づくシミュレーション（26件）</summary>
+<summary>実測に基づくシミュレーション（28件）</summary>
 
 | ファイル | 役割 |
 | --- | --- |
@@ -99,6 +112,8 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 | [simulator/right_candidates.py](simulator/right_candidates.py) | 右向きの中心通過で選ぶ通電幅を、過去に近い条件で実行した例と比較する。 |
 | [simulator/simulate.py](simulator/simulate.py) | 基準走行を読み込み、各モデルの再生や新しいRWLOGの評価をまとめて実行する。 |
 | [simulator/walk7_detectors.cpp](simulator/walk7_detectors.cpp) | walk7の本体側観測判定を、実測データでPC上から動かす。 |
+| [simulator/contact_work_replay.py](simulator/contact_work_replay.py) | 床上の実測軌道で入力を変更し、中央への到達、床で失う仕事、電流・開始時点への感度を求める。 |
+| [simulator/steering_work_audit.py](simulator/steering_work_audit.py) | 6試行について左右の仕事配分と次周期の振り幅差を検証し、再配分できる実入力を数える。 |
 
 </details>
 
@@ -118,12 +133,14 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 </details>
 
 <details>
-<summary>足角・計測の分析（11件）</summary>
+<summary>足角・計測の分析（13件）</summary>
 
 | ファイル | 役割 |
 | --- | --- |
 | [measurement/analyze_energy_neutral_v14.py](measurement/analyze_energy_neutral_v14.py) | 足角を固定して重心高さの谷と左右の接触が切り替わる角度を比較する。 |
 | [measurement/verify_video_body_motion.py](measurement/verify_video_body_motion.py) | CADの実寸4点で動画の胴体位置を復元し、LEDとIMUで検証する。 |
+| [measurement/measure_ground_contact.py](measurement/measure_ground_contact.py) | 床の方眼を較正し、足板の向き・右足縁の床に対する位置と静止時の検出誤差を測定する。 |
+| [measurement/recover_floor_body_pose.py](measurement/recover_floor_body_pose.py) | 床とCADの固定点を使って胴体位置と向きを復元し、画像単独の姿勢推定と照合する。 |
 | [measurement/video_validation_inputs.json](measurement/video_validation_inputs.json) | 再現に使う動画のフレーム、LED時計の範囲、足縁の注釈を保存する。 |
 | [measurement/verify_terminal_video.py](measurement/verify_terminal_video.py) | 自立停止した2試行で補助通電の直前・直後の胴体を追跡する。 |
 | [measurement/analyze_foot_latency.py](measurement/analyze_foot_latency.py) | ログにあるカメラの取得・処理・制御受領の時刻から各段階の遅れを集計する。 |

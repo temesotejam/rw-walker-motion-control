@@ -5,6 +5,8 @@ is proposed its subsequent motion is unknown. By default, reproduce the
 walk6 recheck and independent from-rest calculation. --after-first uses the
 earlier horizon and --event-allocation enables the walk7 actuator response
 and split between the inward aid and the centre-crossing event.
+--bilateral replays the event-energy policy for either side from the first
+completed aid until another recorded command or the end of its observation window.
 """
 import argparse
 from bisect import bisect_right
@@ -110,7 +112,10 @@ def restart_replay(exe, meta, samples, epoch, packets, frames, peaks, decisions)
                 predicted_work_uJ=round(float(predicted)*1e6,3))
 
 
-def replay(folder, exe, after_first=False, event_allocation=False):
+def replay(folder, exe, after_first=False, event_allocation=False, bilateral=False):
+    if bilateral and event_allocation:
+        raise ValueError("The bilateral event profile uses its own remaining-envelope policy")
+    after_first = after_first or bilateral
     meta = json.loads((folder / "metadata.json").read_bytes())
     epoch = measurement_epoch(meta)
     if epoch is None:
@@ -141,7 +146,7 @@ def replay(folder, exe, after_first=False, event_allocation=False):
             stamp = int(s["roller_current_sample_time_us"])
             after_ack = (stamp-int(s["roller_applied_command_time_us"])) & 0xffffffff
             if after_ack < 0x80000000:
-                current_samples[-float(s["roller_actual_current_mA"]),after_ack//1000].add(stamp)
+                current_samples[float(s["roller_actual_current_mA"]),after_ack//1000].add(stamp)
         if s["state_id"] == "3" and s["body_rate_sample_time_us"]:
             at = epoch + ((int(s["body_rate_sample_time_us"]) - epoch) & 0xffffffff)
             imu[at] = (float(s["pitch_mekf_detector_relative_deg"]),
@@ -180,7 +185,7 @@ def replay(folder, exe, after_first=False, event_allocation=False):
             p["peak_amplitude_deg"],previous["start_rate_dps"],previous["target_j"],
             previous["actual_elapsed_ms"],previous["elapsed_work_pred_j"])))
     lines, cases = [wire("E", event_allocation)], []
-    original_post = [r for r in decisions if r["executed"] and r["return_event"] and r["side"] == -1 and
+    original_post = [r for r in decisions if r["executed"] and r["return_event"] and (bilateral or r["side"] == -1) and
                      (r["return_evidence"] not in (7,8,9) if after_first else r["return_evidence"] == 8)]
     archived = {int(r["time_ms"]): r for r in rows(folder, "walking_energy")}
     for post in original_post:
@@ -188,7 +193,7 @@ def replay(folder, exe, after_first=False, event_allocation=False):
         first = post if after_first else next(r for r in decisions if r["peak_ms"] == peak and
             r["output_start_ms"] < post["output_start_ms"] and r["executed"] and r["return_event"]
             and r["return_evidence"] not in (7,8,9))
-        if not all(r["completion_reason"] == 1 and r["planned_duration_completed"] and r["charge_supported"]
+        if not all(r["completion_reason"] == 1 and r["planned_duration_completed"] and (bilateral or r["charge_supported"])
                    and r["completion_work_valid"] for r in (first, post)):
             continue
         following = [r for r in decisions if r["peak_ms"] == peak and r["time_ms"] > end and
@@ -206,9 +211,22 @@ def replay(folder, exe, after_first=False, event_allocation=False):
         next_zero = next((e["zero_cross_time_ms"] for e in meta["energy_control_autonomous_zero_cross_events"]
                           if e["event_kind"] == "energy_control_zero_cross"
                           and e["zero_cross_time_ms"] > end and e["previous_peak_time_ms"] == peak), None)
-        case = dict(peak_ms=peak, post_end_ms=end, remaining_ms=remaining,
+        case = dict(side=post["side"], peak_ms=peak, post_end_ms=end, remaining_ms=remaining,
                     recorded_next_zero_ms=next_zero, recheck=None, archived_slots=len(sample_rows))
         cases.append(case)
+        if bilateral:
+            # Check the archived first decision at its original clock against
+            # both foot-to-hinge conventions. An earlier changed decision could
+            # alter that state; this comparison is conditional on the old path.
+            e=next(e for e in meta["energy_control_autonomous_zero_cross_events"]
+                   if e["previous_peak_time_ms"] == peak and e["event_kind"] == "inward_stall_rescue"
+                   and e["physical_next_peak_side"] == post["side"] and e["zero_cross_time_ms"] == first["time_ms"])
+            p=packets[first["periodic_foot_packet"]-1]
+            lines.append(wire("G",peak,post["side"],p["left_est_deg"],p["right_est_deg"],
+                              first["fore_aft_angle_deg"],e["detector_angle_after_deg"]))
+        if bilateral and not .352383703 <= first["elapsed_q_pred_mas"] <= 17.34774971:
+            case["skip"] = "first actual elapsed charge outside event model"
+            continue
         if remaining <= 0:
             continue
         capture = next((s for s in snapshots if int(s["packet"]) == post["periodic_foot_packet"]
@@ -222,15 +240,22 @@ def replay(folder, exe, after_first=False, event_allocation=False):
             continue
         edge = next(e for e in meta["energy_control_autonomous_zero_cross_events"]
                     if e["previous_peak_time_ms"] == peak and e["event_kind"] == "inward_stall_rescue")
-        same_side = [p for p in peaks if p["physical_peak_side"] < 0 and
+        same_side = [p for p in peaks if p["physical_peak_side"] == post["side"] and
                      end-3000 <= p["peak_time_ms"] and p["peak_telemetry_capture_time_ms"] <= end]
-        init = ["F",peak,end,epoch,first["elapsed_work_pred_j"],first["start_rate_dps"]] if after_first else [
+        first_work=first["elapsed_work_pred_j"]
+        if bilateral and meta["walking_profile"] != "event_energy_v1":
+            # Counterfactual conditional on an older profile's observed first
+            # pulse. Evaluate its observed duration with the current work law.
+            first_work=.0342528834*math.radians(first["start_rate_dps"])*first["elapsed_q_pred_mas"]*.001
+        init = ["F",peak,end,epoch,first_work,first["start_rate_dps"]] if after_first else [
             "A",peak,end,epoch,first["elapsed_work_pred_j"],post["actual_elapsed_ms"],
             capture["i0_ma"] if capture else None, post["start_goal_ma"], post["start_rate_dps"], at_nominal,
             archived[post["time_ms"]]["arc_post_release_decel_dps2"]]
         lines.append(wire(*init,post["target_j"],post["start_tau_s"],edge["startup_target_deg"],
                           edge["previous_peak_amplitude_deg"],same_side[-1]["peak_amplitude_deg"] if same_side else None,
                           remaining))
+        if bilateral:
+            lines.append(wire("B",post["side"]))
         lines.extend(line for capture_ms,line in passages if capture_ms <= end)
         # Ordinary powered commands update the wheel guard. A return aid only updates
         # its half-cycle reservation. Replay the last four matched peaks for its trim.
@@ -270,9 +295,16 @@ def replay(folder, exe, after_first=False, event_allocation=False):
             # firmware freshness bound when this wheel sample is absent from the archive.
             current_age = 50000
             if aligned is not None:
-                stamps = current_samples[float(aligned),int(r["current_after_zero_ms"])]
+                stamps = current_samples[post["side"]*float(aligned),int(r["current_after_zero_ms"])]
                 ages = [(at-stamp) & 0xffffffff for stamp in stamps]
                 current_age = max((age for age in ages if age <= 50000), default=50000)
+                if bilateral:
+                    # Firmware requires the acknowledged zero command to be
+                    # newer than this pulse's start. Use the oldest possible
+                    # acknowledgement from the archived millisecond bucket.
+                    oldest_ack = at-current_age-(int(r["current_after_zero_ms"])+1)*1000
+                    if oldest_ack < epoch + first["output_start_ms"]*1000:
+                        aligned = None
             active = not (flags & (16 | 512)) and not (int(r["baseline_flags"]) & (1 | 4))
             wheel_index = bisect_right(wheel_times,at)-1
             stamp,rpm = wheel_speeds[wheel_times[wheel_index]] if wheel_index >= 0 else (0,None)
@@ -304,14 +336,22 @@ def replay(folder, exe, after_first=False, event_allocation=False):
         lines.extend(line for _, _, line in sorted(candidates))
 
     for reply in run(exe, lines):
-        tag,peak,ms,work,cap,angle,speed,pre_width,width,extra,reserve,ref_zero,ref_peak,matched = reply.split()
+        if reply.startswith("G "):
+            _,peak,previous,current,old_arc,new_arc=reply.split()
+            case, = [c for c in cases if c["peak_ms"] == int(peak)]
+            case["geometry_at_recorded_first"] = dict(old_receiving_gap_mm=float(previous),
+                corrected_receiving_gap_mm=float(current),old_arc_deg=float(old_arc),corrected_arc_deg=float(new_arc))
+            continue
+        tag,peak,ms,work,cap,angle,speed,pre_width,width,extra,reserve,ref_zero,ref_peak,matched,requested,admitted,i0,age,goal,deceleration = reply.split()
         if tag != "R":
             raise ValueError(reply)
         case, = [c for c in cases if c["peak_ms"] == int(peak)]
         if case["recheck"] is not None:
             raise ValueError("Multiple offers from one completed pair")
         case["recheck"] = dict(time_ms=int(ms),request_uJ=round(float(work)*1e6,3),
-                               loss_cap_ms=int(cap), angle_deg=float(angle), speed_dps=float(speed),
+                               requested_ms=int(requested),admitted=bool(int(admitted)),
+                               aligned_current_ma=float(i0),current_age_us=int(age),goal_current_ma=float(goal),
+                               deceleration_dps2=float(deceleration),loss_cap_ms=int(cap), angle_deg=float(angle), speed_dps=float(speed),
                                guarded_before_allocation_ms=int(pre_width),width_at_recorded_cap_ms=int(width),
                                predicted_increment_uJ=round(float(extra)*1e6,3), reserved_ms=int(reserve),
                                passage_zero_ms=int(ref_zero),passage_peak_ms=int(ref_peak),wheel_cap_matched=bool(int(matched)))
@@ -326,6 +366,7 @@ def main():
     parser.add_argument("inputs", nargs="+", type=Path, help="original RWLOG or converted folder")
     parser.add_argument("--after-first", action="store_true", help="start at the end of each first return aid")
     parser.add_argument("--event-allocation", action="store_true", help="use the updated event allocation policy")
+    parser.add_argument("--bilateral", action="store_true", help="replay the bilateral event-energy continuation after the actual first aid")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -337,7 +378,7 @@ def main():
             if source.is_file():
                 folder = tmp / source.stem
                 convert(source, folder)
-            result = replay(folder, exe, args.after_first, args.event_allocation)
+            result = replay(folder, exe, args.after_first, args.event_allocation,args.bilateral)
             result["run_start_us"] = json.loads((folder/"header.json").read_bytes())["run_start_us"]
             print(json.dumps(result, allow_nan=False))
 

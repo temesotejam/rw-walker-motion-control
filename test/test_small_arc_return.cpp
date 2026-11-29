@@ -122,24 +122,32 @@ static void testEventEnergyApproach() {
     Fixture late; sample(late,false); late.in.periodic_acceleration_dps2=source*550.f;
     assert(!late.check().selected); sample(late,true); assert(!late.check().selected);
 
-    // A real pair of approaching but still higher left-foot poses; reflect it
-    // for the right-foot case. Equality is extrapolated from the gap slope.
-    Fixture early; early.in.event_energy=true; early.in.current_rise_tau_s=.0316522f;
-    for (bool second:{false,true}) {
-      closingGap(early,second);
-      if (source<0) {
-        std::swap(early.p.left.measured,early.p.right.measured);
-        std::swap(early.in.foot.left_deg,early.in.foot.right_deg);
-        early.in.side=-1; early.in.rate_dps*=-1; early.in.angle_deg*=-1;
-        early.in.periodic_acceleration_dps2*=-1;
-      }
-      early.p.left.estimated=early.p.left.measured; early.p.right.estimated=early.p.right.measured;
-      const auto prediction=early.check();
-      assert(prediction.selected==second);
-      if (second) {
-        assert(prediction.evidence==Evidence::PredictedArcShortfall);
-        assert(prediction.predicted_transfer_ms>25 && prediction.predicted_transfer_ms<32);
-        assert(prediction.loss_cap_ms>60 && prediction.loss_cap_ms<70);
+    // With the forward-camera/CAD mapping these two archived poses already
+    // have a lower receiving sole. Shifting the body 1.4 degrees outward
+    // leaves equality just ahead; reflect both cases for the right foot.
+    for (bool further_out:{false,true}) {
+      Fixture early; early.in.event_energy=true; early.in.current_rise_tau_s=.0316522f;
+      for (bool second:{false,true}) {
+        closingGap(early,second);
+        if (source<0) {
+          std::swap(early.p.left.measured,early.p.right.measured);
+          std::swap(early.in.foot.left_deg,early.in.foot.right_deg);
+          early.in.side=-1; early.in.rate_dps*=-1; early.in.angle_deg*=-1;
+          early.in.periodic_acceleration_dps2*=-1;
+        }
+        if (further_out) early.in.angle_deg+=1.4f*source;
+        early.p.left.estimated=early.p.left.measured; early.p.right.estimated=early.p.right.measured;
+        const auto prediction=early.check();
+        assert(prediction.selected==second);
+        if (second) {
+          if (further_out) {
+            assert(prediction.evidence==Evidence::PredictedArcShortfall);
+            assert(prediction.predicted_transfer_ms>20 && prediction.predicted_transfer_ms<24);
+          } else {
+            assert(prediction.evidence==Evidence::MeasuredArcShortfall && prediction.predicted_transfer_ms==0);
+          }
+          assert(prediction.loss_cap_ms>60 && prediction.loss_cap_ms<70);
+        }
       }
     }
   }

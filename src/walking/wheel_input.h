@@ -825,23 +825,23 @@ inline walking_return_energy::Decision evaluateReturnAidWidth(
   return detail::selectReturnAid(geometry,current,in,actual_width);
 }
 #if WALKING_RETURN_HISTORY && SUPPORT_TRANSFER_STALL_V3
-// During a replan the measured starting current may still be driving left.
+// During a replan the measured starting current may still be driving the receiving side.
 // Count just the modeled gain over continuing that current's zero-command
 // tail for the same interval. Both predictions use the same observed rate.
-inline float postAidCoastWork(float speed,float initial_current,uint32_t width_ms,bool event_energy=false) {
+inline float postAidCoastWork(float speed,float initial_current,uint32_t width_ms,bool event_energy=false,int side=-1) {
   const float tau=walking_energy_policy::kCoastFallTauS;
   const float charge=-initial_current*tau*std::expm1(-.001f*width_ms/tau);
-  return lateral_energy::work(lateral_energy::workCoefficients(-1,event_energy),speed*lateral_energy::kRadPerDeg,charge);
+  return lateral_energy::work(lateral_energy::workCoefficients(side,event_energy),speed*lateral_energy::kRadPerDeg,charge);
 }
 inline walking_return_energy::Decision selectPostAid(const lateral_energy::Geometry& geometry,
     const lateral_energy::CurrentTable& current,const walking_return_energy::Input& in,
     float gross_limit,uint16_t forced=UINT16_MAX) {
   using Decision=walking_return_energy::Decision;
-  if (!(in.side==-1 && in.initial_current_ma>=0 && in.initial_current_ma<in.goal_current_ma &&
+  if (!((in.side==-1 || (in.event_energy && in.side==1)) && in.initial_current_ma>=0 && in.initial_current_ma<in.goal_current_ma &&
         gross_limit>0 && std::isfinite(gross_limit))) return Decision{};
   auto out=detail::returnAidBudget(geometry,current,in);
   if (!out.valid) return Decision{};
-  const auto c=lateral_energy::workCoefficients(-1,in.event_energy);
+  const auto c=lateral_energy::workCoefficients(in.side,in.event_energy);
   const float omega=in.rate_dps*lateral_energy::kRadPerDeg;
   const auto charge=[&](uint16_t w){return lateral_energy::charge(current,w,in.initial_current_ma,in.goal_current_ma);};
   const auto supported=[&](uint16_t w){
@@ -861,12 +861,12 @@ inline walking_return_energy::Decision selectPostAid(const lateral_energy::Geome
     lo=0;
     while (hi-lo>1) {
       const uint16_t mid=(lo+hi)/2;
-      const float gain=lateral_energy::work(c,omega,charge(mid))-postAidCoastWork(in.rate_dps,in.initial_current_ma,mid,in.event_energy);
+      const float gain=lateral_energy::work(c,omega,charge(mid))-postAidCoastWork(in.rate_dps,in.initial_current_ma,mid,in.event_energy,in.side);
       if (gain<out.request_j) lo=mid; else hi=mid;
     }
   } else hi=forced;
   out=walking_energy_policy_v15::detail::atWidth(out,current,in,hi);
-  const float extra=out.predicted_work_j-postAidCoastWork(in.rate_dps,in.initial_current_ma,hi,in.event_energy);
+  const float extra=out.predicted_work_j-postAidCoastWork(in.rate_dps,in.initial_current_ma,hi,in.event_energy,in.side);
   if (!(extra>0)) return Decision{};
   out.unmet_j=std::fmax(0.f,out.request_j-extra);
   out.saturated=out.unmet_j>walking_energy_policy_v15::kEnergyRoundoffJ;
@@ -979,7 +979,7 @@ inline MeasuredArcPriority prioritizeMeasuredArc(const lateral_energy::Geometry&
 // unmeasured current tail. The real ZERO still re-solves from its fresh state.
 inline uint16_t mainDuration(const lateral_energy::CurrentTable& current,
     const walking_return_energy::Input& in,float speed,float work,uint16_t cap) {
-  const auto c=lateral_energy::workCoefficients(-1,in.event_energy);
+  const auto c=lateral_energy::workCoefficients(in.side,in.event_energy);
   const float q=lateral_energy::requiredCharge(c,speed*lateral_energy::kRadPerDeg,work);
   const float initial=std::fmin(0.f,in.initial_current_ma);
   if (!cap || !(q>0 && q<=c.charge_max_mAs) ||

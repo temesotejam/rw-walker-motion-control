@@ -67,6 +67,15 @@ struct Input {
   uint16_t cap_ms = 0;
 };
 
+// The front crossbar lies on CAD -Y. A leg below the hip moves toward
+// -Y under negative CAD Rx, but both camera angles increase on forward swing.
+inline float cadHingeDeg(float camera_deg) {return -camera_deg;}
+inline Input cadMotionFromCamera(Input in) {
+  in.left_deg=cadHingeDeg(in.left_deg); in.right_deg=cadHingeDeg(in.right_deg);
+  in.left_rate_dps=cadHingeDeg(in.left_rate_dps); in.right_rate_dps=cadHingeDeg(in.right_rate_dps);
+  return in;
+}
+
 namespace detail {
 struct Contact {float x_mm, z_mm;};
 struct Pose {Contact left, right; float cg_x_mm, cg_z_mm;};
@@ -146,6 +155,10 @@ inline bool validGeometry(const Input& in) {
 
 inline float supportGap(float left_deg,float right_deg,float fore_aft_deg,float angle_deg) {
   return detail::gap(detail::pose(left_deg,right_deg,fore_aft_deg,angle_deg));
+}
+
+inline float cameraSupportGap(float left,float right,float fore_aft,float roll) {
+  return supportGap(cadHingeDeg(left),cadHingeDeg(right),fore_aft,roll);
 }
 
 // Pitch projects the inner edge of the 150 mm rocker by cos(pitch).

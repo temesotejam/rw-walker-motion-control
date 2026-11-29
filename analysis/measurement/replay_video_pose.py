@@ -51,6 +51,12 @@ def rotate(points, pitch, roll):
     return np.stack([np.cos(b)*x+np.sin(b)*zp,yp,-np.sin(b)*x+np.cos(b)*zp],axis=1)
 
 
+def cad_foot_pitch(body_pitch, forward_foot_deg):
+    # The camera reports forward swing as positive. On this assembly, forward
+    # is -CAD Y and a leg below the X hinge moves forward under a negative Rx.
+    return body_pitch-forward_foot_deg
+
+
 def project(p):
     # A fixed elevated front view and orthographic scale throughout the replay.
     return np.rint(np.c_[246-1.73*(.98*p[:,0]-.20*p[:,1]),
@@ -73,7 +79,8 @@ def draw_model(row, meshes):
         if idx in (4,6,10,12):
             color=(230,230,213)
         if idx==9: color=(93,111,124)
-        p=rotate(points,row["fore_aft_deg"]+(row[side+"_deg"] if side else 0),row["roll_deg"])
+        pitch=cad_foot_pitch(row["fore_aft_deg"],row[side+"_deg"]) if side else row["fore_aft_deg"]
+        p=rotate(points,pitch,row["roll_deg"])
         p[:,2]+=g
         # Draw silhouette from front-facing mesh triangles; preserve open regions.
         q=project(p)
@@ -142,7 +149,7 @@ def frame_pose(body, feet, soles, t):
                left_deg=left, right_deg=right)
     if row["valid"]:
         for side in soles:
-            row[side+"_min_z_mm"] = rotate(soles[side],pitch+row[side+"_deg"],roll)[:,2].min()
+            row[side+"_min_z_mm"] = rotate(soles[side],cad_foot_pitch(pitch,row[side+"_deg"]),roll)[:,2].min()
         row["gap_mm"] = row["left_min_z_mm"]-row["right_min_z_mm"]
     return row
 

@@ -3585,15 +3585,15 @@ __attribute__((noinline)) bool ExperimentRunner::observeInwardStallRescue(
 #endif
   walking_return_observation_=walking_return_observer_.observe(ri);
 #if WALKING_RETURN_HISTORY && SUPPORT_TRANSFER_STALL_V3
-  const bool recheck=isRecoveryWalkingProfile() && walking_half_cycle_budget_.allowRecheck(ri.peak_ms);
-  if (!ri.event_energy && isLeftTransferCarryProfile() && (walking_half_cycle_budget_.allowPostAid(ri.peak_ms) || recheck)) {
+  const bool recheck=!ri.event_energy && isRecoveryWalkingProfile() && walking_half_cycle_budget_.allowRecheck(ri.peak_ms);
+  if ((ri.event_energy || isLeftTransferCarryProfile()) && (walking_half_cycle_budget_.allowPostAid(ri.peak_ms) || recheck)) {
     ri.active=waiting && walkingForeAftAllowsOutput();
     const bool allocate=isTransferRecheckProfile();
     ri.current_goal_ma=transfer_post_goal_ma_;
     if (transfer_post_current_us_) ri.current_age_us=micros()-transfer_post_current_us_;
     const auto post=recheck
         ? walking_post_aid_.observeRecheck(ri,esp_timer_get_time(),transfer_post_i0_ma_,allocate)
-        : walking_post_aid_.observe(ri,esp_timer_get_time(),transfer_post_i0_ma_,isContinuationPriorityProfile(),allocate);
+        : walking_post_aid_.observe(ri,esp_timer_get_time(),transfer_post_i0_ma_,ri.event_energy || isContinuationPriorityProfile(),allocate);
     if (post.selected) walking_return_observation_=post;
   }
 #endif
@@ -3982,6 +3982,9 @@ void ExperimentRunner::observeSupportTransfer(uint32_t t, uint32_t sample_us, fl
        energy_control_autonomous_phase_ != EnergyControlAutonomousPhase::HOLD)) return;
 
   SupportTransferAudit::Sample s;
+#if WALKING_EVENT_ENERGY
+  s.camera_forward_to_cad=isEventEnergyProfile();
+#endif
   s.captured_us = micros();
   s.time_ms = t; s.peak_ms = energy_control_autonomous_last_peak_ms_; s.packet = packet.count;
   s.pulse_id = status_.pulse_id;
@@ -8731,7 +8734,7 @@ void ExperimentRunner::finishWalkingEnergyPulse(uint32_t now_ms,uint8_t reason){
   if (return_observation_policy::isPostAid(static_cast<return_observation_policy::Evidence>(a.return_evidence)) &&
       a.completion.work_valid) {
     a.post_elapsed_increment_j=a.completion.work_j-half_cycle_energy_budget::postAidCoastWork(
-        a.start_rate_dps,a.start_i0_ma,in.actual_elapsed_ms,in.event_energy);
+        a.start_rate_dps,a.start_i0_ma,in.actual_elapsed_ms,in.event_energy,a.side);
     a.completion.unmet_j=std::fmax(0.f,a.decision.request_j-a.post_elapsed_increment_j);
   }
 #endif
@@ -8740,12 +8743,12 @@ void ExperimentRunner::finishWalkingEnergyPulse(uint32_t now_ms,uint8_t reason){
   walking_half_cycle_budget_.complete(in.actual_elapsed_ms);
   a.envelope_after_ms=walking_half_cycle_budget_.remaining();
 #if WALKING_RETURN_HISTORY && SUPPORT_TRANSFER_STALL_V3
-  if (!in.event_energy && isLeftTransferCarryProfile() && a.return_event && a.side==-1 && reason==1 &&
+  if ((in.event_energy || (isLeftTransferCarryProfile() && a.side==-1)) && a.return_event && reason==1 &&
       a.completion.duration_completed && a.completion.work_valid && a.completion.charge_supported) {
     const auto evidence=static_cast<return_observation_policy::Evidence>(a.return_evidence);
     if (!return_observation_policy::isPostAid(evidence))
       walking_post_aid_.arm(a.peak_ms,a.output_end_ms,a.start_rate_dps,a.completion.work_j);
-    else if (isRecoveryWalkingProfile() && evidence==return_observation_policy::Evidence::ContinuationShortfall &&
+    else if (!in.event_energy && isRecoveryWalkingProfile() && evidence==return_observation_policy::Evidence::ContinuationShortfall &&
              walking_half_cycle_budget_.allowRecheck(a.peak_ms))
       walking_post_aid_.armRecheck(a.peak_ms,a.output_end_ms,walking_post_aid_.priorWork()+a.completion.work_j,
                                    a.post_release_deceleration_dps2);
@@ -8945,7 +8948,7 @@ bool ExperimentRunner::tryWalkingEnergy(
     a.post_cap_ms=in.cap_ms;
     if (!in.cap_ms || !std::isfinite(in.initial_current_ma)) {save();return true;}
   }
-  const bool reserve_for_arc_aid=return_aid && (in.event_energy ||
+  const bool reserve_for_arc_aid=return_aid && !post_aid && (in.event_energy ||
                                                 evidence==return_observation_policy::Evidence::MeasuredArcShortfall ||
                                                 evidence==return_observation_policy::Evidence::PredictedArcShortfall);
 #endif
@@ -9300,7 +9303,7 @@ bool ExperimentRunner::tryWalkingEnergy(
     save();return true;
   }
   if (post_aid) a.post_increment_j=actual.predicted_work_j-half_cycle_energy_budget::postAidCoastWork(
-      in.rate_dps,in.initial_current_ma,width,in.event_energy);
+      in.rate_dps,in.initial_current_ma,width,in.event_energy,in.side);
 #endif
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
   const auto scope=return_aid?energy_admission_v19::Scope::ExplicitReturnAid:
@@ -9566,7 +9569,7 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
   json+=",\"walking_energy\":{\"revision\":\"walking_energy_admission_v19\",\"output_enabled\":true,\"branch\":24,";
   if (event_energy)
-    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":4,\"optional_main_support_required\":false,";
+    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":5,\"cad_hinge_deg_per_forward_camera_deg\":-1,\"optional_main_support_required\":false,";
   else
     json+="\"selector_revision\":\"walking_energy_admission_v19\",\"control_math_revision\":2,\"optional_main_support_required\":true,";
 #if WALKING_TURN_OBSERVER
@@ -9669,10 +9672,12 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
   else
     json+="\"startup_exception\":\"fixed_start_kick_only_then_all_widths_energy_selected\",\"work_model\":\"inherited_empirical_pulse_Q_arrival_transfer_provisional\",\"coast_residual_modelled\":false,";
 #if WALKING_RETURN_HISTORY && SUPPORT_TRANSFER_STALL_V3
-  if (!event_energy && isLeftTransferCarryProfile()) {
+  if (event_energy || isLeftTransferCarryProfile()) {
     json+="\"post_aid_work_comparison\":\"modeled_pulse_work_minus_zero_command_tail_over_same_duration\",";
     json+="\"post_aid_coast_fall_tau_s\":"+String(walking_energy_policy::kCoastFallTauS,6)+",";
-    if (isTransferRecheckProfile())
+    if (event_energy)
+      json+="\"post_aid_policy\":\"both_sides_once_two_fresh_decelerations_insufficient_carry_at_zero\",";
+    else if (isTransferRecheckProfile())
       json+="\"post_aid_policy\":\"measured_current_to_cold_tau_level_with_age_and_dispatch_decay;reserve_main_if_both_event_work_targets_fit\",";
   }
 #endif
@@ -9787,6 +9792,7 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
     if(a.return_event && carryHistoryTrialSelected()) extra_table_bytes+=180;
     if(a.return_event && returnPredictionTrialSelected()) extra_table_bytes+=140;
     if(a.return_event && isLeftTransferCarryProfile()) extra_table_bytes+=216;
+    if(a.return_event && event_energy) extra_table_bytes+=64;
 #if SUPPORT_TRANSFER_STALL_V3
     if(a.return_event && isTransferPriorityProfile()) extra_table_bytes+=144;
 #endif
@@ -9804,7 +9810,9 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
     if (event_energy) {
       String row="{\"row_index\":"+String(i)+",\"arc_main_reserve_ms\":"+String(a.main_reserve_ms);
       row+=",\"arc_approach_cap_ms\":"+String(a.post_cap_ms)+",\"arc_response_window_ms\":"+n(a.post_response_window_ms);
-      row+=",\"arc_predicted_transfer_ms\":"+n(a.predicted_transfer_ms)+",\"arc_predicted_terminal_deg\":"+n(a.predicted_terminal_deg)+"}";
+      row+=",\"arc_predicted_transfer_ms\":"+n(a.predicted_transfer_ms)+",\"arc_predicted_terminal_deg\":"+n(a.predicted_terminal_deg);
+      row+=",\"arc_post_increment_j\":"+n(a.post_increment_j)+",\"arc_post_elapsed_increment_j\":"+n(a.post_elapsed_increment_j);
+      row+=",\"arc_post_release_decel_dps2\":"+n(a.post_release_deceleration_dps2)+"}";
       if (!arc_table.append(row)) {json.fail("walking_arc_row");return;}
       continue;
     }

@@ -225,6 +225,19 @@ int main() {
   auto in=approach();
   assert(st::select(current,in).reason==st::Reason::Invalid);
   assert(current.prepare(.030f));
+  // Front of the CAD is -Y. A forward swing must rotate its hanging
+  // leg toward -Y, while the torso's existing +4 degree pose stays fixed.
+  auto camera=approach();camera.fore_aft_deg=4;camera.angle_deg=-3;
+  camera.left_deg=0;camera.right_deg=8;camera.left_rate_dps=3;camera.right_rate_dps=20;
+  const auto cad=st::cadMotionFromCamera(camera);
+  assert(cad.left_deg==0 && cad.right_deg==-8 && cad.fore_aft_deg==4 && cad.angle_deg==-3);
+  assert(cad.left_rate_dps==-3 && cad.right_rate_dps==-20);
+  assert(std::fabs(st::cameraSupportGap(0,8,4,-3)+.72512f)<.001f);
+  assert(st::supportGap(0,8,4,-3)>1.60f); // Old mapping selects the opposite sole in this pose.
+  assert(std::fabs(st::detail::gap(st::detail::forecast(cad,25))-
+      st::cameraSupportGap(.075f,8.5f,4,-3+camera.rate_dps*.025f))<.0001f);
+  assert(std::fabs(st::arcEntryDeg(1,4+st::cadHingeDeg(8))-
+      st::arcEntryDeg(1,4))<.00001f); // cos(+/-4), not cos(12).
   boundedPivotScan();
   receivingPhase(current,1);
   receivingPhase(current,-1);

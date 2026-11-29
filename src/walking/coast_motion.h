@@ -537,7 +537,7 @@ inline bool canCoastToArc(float angle,float signed_rate,float terminal,float dec
       signed_rate*signed_rate >= coast_motion::requiredSpeedSquared(angle-terminal,carry,decel);
 }
 
-// A completed left aid is a new observation horizon. While the body is still
+// A completed aid is a new observation horizon. While the body is still
 // moving towards ZERO, check whether the measured speed gain has dissipated.
 // Each accepted aid gets at most one such decision, including a vetoed one.
 class PostAidObserver {
@@ -580,9 +580,11 @@ class PostAidObserver {
     Choice out;
     if (!peak_) return out;
     const bool recheck=recheck_decel_>0;
-    if (in.peak_ms!=peak_ || in.side!=1 || in.now<end_ ||
+    const int side=-in.side;  // receiving side
+    const float distance=-side*in.angle_deg, speed=side*in.rate_dps;
+    if (in.peak_ms!=peak_ || (side!=-1 && !(in.event_energy && side==1)) || in.now<end_ ||
         in.now-end_>support_transfer_plan::kForecastLimitMs ||
-        (in.sample_us && in.sample_age_us<=10000 && (in.angle_deg<=0 || (!recheck && in.rate_dps>=0)))) {
+        (in.sample_us && in.sample_age_us<=10000 && (distance<=0 || (!recheck && speed<=0)))) {
       peak_=0; return out;
     }
     const auto* p=in.periodic;
@@ -596,32 +598,37 @@ class PostAidObserver {
     if (!adjacent) max_speed_=0;
     const auto& l=p->left;
     const auto& r=p->right;
-    const float speed=-in.rate_dps;
+    const auto& receiving=side>0?r:l;
+    const auto& other=side>0?l:r;
+    const auto gap=in.event_energy?support_transfer_plan::cameraSupportGap:support_transfer_plan::supportGap;
     if (recheck && in.sample_us && in.sample_age_us<=10000 &&
-        (speed<=0 || (adjacent && last_image && in.angle_deg>=last_angle))) {
+        (speed<=0 || (adjacent && last_image && distance>=last_angle))) {
       peak_=0;return out;
     }
     if (!in.active || !in.sample_us || in.sample_age_us>10000 || assessFoot(in)==Evidence::RangeRejected ||
-        (recheck && (in.run_id==0 || in.foot.run_id!=in.run_id ||
+        ((recheck || in.event_energy) && (in.run_id==0 || in.foot.run_id!=in.run_id ||
                      in.now-end_<=in.sample_age_us/1000u+1)) ||
-        !(in.angle_deg>0 && in.angle_deg<=12 &&
+        (in.event_energy && !(in.current_age_us<=50000 && aligned_current_ma>=0 &&
+               aligned_current_ma<in.current_goal_ma)) ||
+        !(distance>0 && distance<=12 &&
         speed>=support_transfer_plan::kCarryDps && speed<=35 && in.target_j>0 && std::isfinite(in.target_j)) ||
         !periodic_foot::matchesPair(*p,now_us,l.sequence,l.image_us) || !l.sequence ||
         !(std::fabs(in.fore_aft_deg)<=10 && std::fabs(l.measured)<=20 && std::fabs(r.measured)<=20 &&
-          std::fabs(l.estimated)<=20 && std::fabs(r.estimated)<=20 && l.measured>r.measured && l.estimated>r.estimated) ||
-        !(support_transfer_plan::supportGap(l.measured,r.measured,in.fore_aft_deg,in.angle_deg)<0 &&
-          support_transfer_plan::supportGap(l.estimated,r.estimated,in.fore_aft_deg,in.angle_deg)<0)) {
+          std::fabs(l.estimated)<=20 && std::fabs(r.estimated)<=20 &&
+          receiving.measured>other.measured && receiving.estimated>other.estimated) ||
+        !(side*gap(l.measured,r.measured,in.fore_aft_deg,in.angle_deg)>0 &&
+          side*gap(l.estimated,r.estimated,in.fore_aft_deg,in.angle_deg)>0)) {
       max_speed_=0; return out;
     }
-    image_=l.image_us;speed_=speed;angle_=in.angle_deg;max_speed_=std::fmax(max_speed_,speed);
-    const float a=in.periodic_acceleration_dps2;
-    if (!(std::isfinite(a) && a>0 && speed*speed<2.f*a*in.angle_deg)) return out;
+    image_=l.image_us;speed_=speed;angle_=distance;max_speed_=std::fmax(max_speed_,speed);
+    const float a=-side*in.periodic_acceleration_dps2;
+    if (!(std::isfinite(a) && a>0 && (in.event_energy || speed*speed<2.f*a*distance))) return out;
     decel_=a;
-    const float kinetic=walking_energy_policy::passiveCoefficients(-1).omega2_j*
+    const float kinetic=walking_energy_policy::passiveCoefficients(side).omega2_j*
                         lateral_energy::kRadPerDeg*lateral_energy::kRadPerDeg;
     // The foot camera is slower than the IMU. For a recheck the images certify
     // geometry; two new body samples, not two new exposures, certify the loss.
-    const bool post_motion=recheck ? in.angle_deg<last_angle : image_>=p->epoch_us+uint64_t(end_)*1000;
+    const bool post_motion=recheck ? distance<last_angle : image_>=p->epoch_us+uint64_t(end_)*1000;
     if (!(last_decel>0 && speed<last_speed && last_image && image_>last_image &&
           post_motion && std::isfinite(aligned_current_ma))) return out;
     // A passed work budget describes the command model. It need not all
@@ -633,7 +640,14 @@ class PostAidObserver {
     // A newly inferred lack of momentum inside one foot-observation slot
     // may resolve at the next sample. Preserve that time for the main input.
     const float one_slot_travel=speed*(periodic_foot::period_us*1.e-6f);
-    if (!lost_first_work && (!continuation || in.angle_deg-stopping_distance<=one_slot_travel)) return out;
+    const float carry=support_transfer_plan::kCarryDps;
+    if (in.event_energy) {
+      // Two post-pulse losses agree that even the smaller deceleration would
+      // leave too little momentum at ZERO. The gyro must still be moving inward.
+      if (last_image<p->epoch_us+(uint64_t(end_)+1)*1000 || distance>=last_angle ||
+          speed*speed>=coast_motion::requiredSpeedSquared(distance,carry,conservative))
+        return out;
+    } else if (!lost_first_work && (!continuation || distance-stopping_distance<=one_slot_travel)) return out;
     const float higher_decel=std::fmax(last_decel,a);
     const float time_to_stop=speed/higher_decel;
     if (!(in.current_rise_tau_s>0 && std::isfinite(in.current_rise_tau_s))) return out;
@@ -648,12 +662,14 @@ class PostAidObserver {
       const float rise_fraction=std::fmax(0.f,1.f+std::log1p(-at_start/in.current_goal_ma));
       response_s=dispatch_s+in.current_rise_tau_s*rise_fraction;
     }
-    if (!(time_to_stop>=response_s && time_to_stop>=dispatch_s+.001f)) return out;
+    // The event model integrates the actual current rise over the available
+    // duration and rejects a nonpositive increment over the existing tail.
+    if ((!in.event_energy && time_to_stop<response_s) || !(time_to_stop>=dispatch_s+.001f)) return out;
     out.response_window_ms=1000.f*response_s;
-    const float carry=support_transfer_plan::kCarryDps;
     out.gross_work_limit_j=.5f*in.target_j-first_work_;
-    const float terminal=continuation ? support_transfer_plan::arcEntryDeg(-1,l.measured+in.fore_aft_deg) : 0.f;
-    out.request_j=std::fmin(out.gross_work_limit_j,return_crossing_work::energyShortfall(in.angle_deg,terminal,speed,carry,conservative));
+    const float hinge=in.event_energy?support_transfer_plan::cadHingeDeg(receiving.measured):receiving.measured;
+    const float terminal=continuation ? support_transfer_plan::arcEntryDeg(side,hinge+in.fore_aft_deg) : 0.f;
+    out.request_j=std::fmin(out.gross_work_limit_j,coast_motion::energyShortfall(side,distance+side*terminal,speed,carry,conservative));
     if (!(out.request_j>0)) return out;
     // Keep the command inside the observed inward interval even allowing
     // the same five ms of dispatch latency as the normal freshness gate.
@@ -775,8 +791,8 @@ class Observer {
       const int next=-in.side;
       const auto& p=*in.periodic;
       const float left=p.left.estimated,right=p.right.estimated;
-      const float gap=next*support_transfer_plan::supportGap(left,right,in.fore_aft_deg,in.angle_deg);
-      const float terminal=gap>=0 ? support_transfer_plan::arcEntryDeg(next,(next>0?right:left)+in.fore_aft_deg) : 0.f;
+      const float gap=next*support_transfer_plan::cameraSupportGap(left,right,in.fore_aft_deg,in.angle_deg);
+      const float terminal=gap>=0 ? support_transfer_plan::arcEntryDeg(next,in.fore_aft_deg+support_transfer_plan::cadHingeDeg(next>0?right:left)) : 0.f;
       out.evidence=gap>=0?Evidence::MeasuredArcShortfall:Evidence::ImuCenterShortfall;
       out.terminal_deg=terminal;
       out.predicted_transfer_ms=gap>=0?0.f:NAN;
@@ -863,7 +879,7 @@ class Observer {
     const auto& left=p->left;
     const auto& right=p->right;
     // Positive gap means the receiving sole is now lower in the CAD pose.
-    const float gap=next*support_transfer_plan::supportGap(left.estimated,right.estimated,
+    const float gap=next*support_transfer_plan::cameraSupportGap(left.estimated,right.estimated,
                                                           in.fore_aft_deg,in.angle_deg);
     const float decel=-next*in.periodic_acceleration_dps2;
     approach_={p->count,in.sample_us,p->scheduled_us,left.image_us,in.angle_deg,speed,decel,gap};
@@ -890,7 +906,7 @@ class Observer {
     } else if (gap+gap_rate*response_s<0) {
       return out;  // Geometry is already moving back to the departing side.
     }
-    const float pitch=(next>0?right.estimated:left.estimated)+in.fore_aft_deg;
+    const float pitch=in.fore_aft_deg+support_transfer_plan::cadHingeDeg(next>0?right.estimated:left.estimated);
     const float arc_travel=next*(support_transfer_plan::arcEntryDeg(next,pitch)-in.angle_deg);
     const float remaining=std::fmax(arc_travel,speed*until_equal+support_transfer_plan::kExitDeg);
     out.evidence=approaching?Evidence::PredictedArcShortfall:Evidence::MeasuredArcShortfall;

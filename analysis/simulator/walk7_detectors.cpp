@@ -64,6 +64,17 @@ int main() {
             lateral_energy::work(lateral_energy::coefficients(-1),onset_rate*lateral_energy::kRadPerDeg,q);
         observer.armRecheck(in.peak_ms, end, first_work+post_work, decel);
       }
+    } else if (tag == 'B') {
+      int receiving_side; std::cin >> receiving_side; inverse.side=receiving_side; in.side=-receiving_side; in.event_energy=true; inverse.event_energy=true;
+    } else if (tag == 'G') {
+      unsigned peak; int side;
+      std::cin >> peak >> side;
+      const float left=number(),right=number(),fore=number(),roll=number();
+      const float foot=side>0?right:left;
+      std::cout << "G " << peak << ' ' << side*support_transfer_plan::supportGap(left,right,fore,roll)
+                << ' ' << side*support_transfer_plan::cameraSupportGap(left,right,fore,roll)
+                << ' ' << support_transfer_plan::arcEntryDeg(side,fore+foot)
+                << ' ' << support_transfer_plan::arcEntryDeg(side,fore+support_transfer_plan::cadHingeDeg(foot)) << '\n';
     } else if (tag == 'H') {
       uint32_t zero,peak,elapsed;
       std::cin >> zero >> peak;
@@ -114,14 +125,14 @@ int main() {
       const auto result = first_stage ? observer.observe(in,now,current,true,event_allocation)
                                       : observer.observeRecheck(in,now,current,event_allocation);
       if (result.selected && guarded_cap > 0) {
-        inverse.body_angle_deg = in.angle_deg; inverse.rate_dps = -in.rate_dps;
+        inverse.body_angle_deg = in.angle_deg; inverse.rate_dps = inverse.side*in.rate_dps;
         inverse.initial_current_ma = current; inverse.goal_current_ma = goal;
         inverse.return_work_j=result.request_j;
         // The snapshot stores the wheel-limited complete budget. The runner
         // applies the shorter stopping horizon before the wheel limiter.
         const auto guard=[&](unsigned width){
           auto copy=wheel;
-          return copy.limit(-1,rpm,true,in.now,width);
+          return copy.limit(inverse.side,rpm,true,in.now,width);
         };
         unsigned raw=remaining;
         while (raw && guard(raw)>guarded_cap) --raw;
@@ -135,11 +146,14 @@ int main() {
         const uint16_t width=allocation.final_ms?allocation.final_ms:before;
         const auto final=half_cycle_energy_budget::selectPostAid(geometry,current_model,inverse,result.gross_work_limit_j,width);
         const float extra=final.valid ? final.predicted_work_j-half_cycle_energy_budget::postAidCoastWork(
-            inverse.rate_dps,current,width) : 0;
+            inverse.rate_dps,current,width,inverse.event_energy,inverse.side) : 0;
         std::cout << "R " << in.peak_ms << ' ' << in.now << ' ' << result.request_j << ' '
-                  << result.loss_cap_ms << ' ' << in.angle_deg << ' ' << -in.rate_dps
+                  << result.loss_cap_ms << ' ' << in.angle_deg << ' ' << inverse.rate_dps
                   << ' ' << before << ' ' << width << ' ' << extra << ' ' << allocation.passage_reserve_ms << ' '
-                  << allocation.zero_ms << ' ' << allocation.peak_ms << ' ' << matched << '\n';
+                  << allocation.zero_ms << ' ' << allocation.peak_ms << ' ' << matched << ' ' << selected.width_ms << ' '
+                  << (final.valid && final.charge_supported && extra>0) << ' '
+                  << result.aligned_current_ma << ' ' << in.current_age_us << ' '
+                  << in.current_goal_ma << ' ' << result.deceleration_dps2 << '\n';
       }
     } else if (tag == 'D') {
       settled_walking_restart::Input s;

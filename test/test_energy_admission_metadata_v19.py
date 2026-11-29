@@ -251,7 +251,8 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 [str(exe), 'mixed-first', '954133']).splitlines()
             assert first == retry and int(first_crc) == int(retry_crc) == zlib.crc32(retry)
             packed = parse(retry)
-            assert packed['walking_energy']['control_math_revision'] == 4
+            assert packed['walking_energy']['control_math_revision'] == 5
+            assert packed['walking_energy']['cad_hinge_deg_per_forward_camera_deg'] == -1
             rwlog = temp / 'event_energy_v1.rwlog'
             write_fixture(rwlog, packed)
             data = rwlog.read_bytes()
@@ -263,6 +264,7 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
             assert len(exported) == 7 and exported[0]['arc_approach_cap_ms'] == ''
             assert float(exported[1]['arc_response_window_ms']) == 21.5
             assert exported[1]['arc_main_reserve_ms'] == '50'
+            assert abs(float(exported[1]['arc_post_release_decel_dps2'])-172.43) < 1.e-4
             print(f'walk8: sealed {len(retry)} bytes, retry identical, RWLOG CRC and arc CSV fields verified')
             # Exercise the current model's production RWLOG serializer at both empty and nonempty counts.
             for mode, expected in [('', 7), ('empty', 0)]:
@@ -270,11 +272,12 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 raw, _ = map(parse, payload.splitlines())
                 model = raw['walking_energy']
                 assert raw['walking_profile'] == 'event_energy_v1'
-                assert model['control_math_revision'] == 4 and model['total'] == expected
+                assert model['control_math_revision'] == 5 and model['total'] == expected
                 assert raw['energy_model'] == raw['wheel_work_model_revision'] == model['selector_revision'] == 'event_energy_v1'
                 assert raw['early_energy_main']['active'] is False
                 assert all(e['free_model_revision'] == 'event_energy_v1' for e in raw['event_revision_checks'] if e['branch'] == 24)
                 assert 'bidirectional_receiving_arc' in raw['foot_timing']['policy']
+                assert model['post_aid_policy'] == 'both_sides_once_two_fresh_decelerations_insufficient_carry_at_zero'
                 assert raw['energy_admission']['fresh_foot_return_aid']
                 assert 'kappa*abs(omega_rad)*Q_As' in raw['lateral_energy_formula']
                 assert 'fixed_coast_plus_rate_charge' in raw['energy_control_autonomous_free_model']
@@ -282,7 +285,8 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 assert len(expanded['records']) == expected
                 for aid in expanded['arc_aids']:
                     assert set(aid) == {'row_index', 'arc_main_reserve_ms', 'arc_approach_cap_ms', 'arc_response_window_ms',
-                                        'arc_predicted_transfer_ms', 'arc_predicted_terminal_deg'}
+                                        'arc_predicted_transfer_ms', 'arc_predicted_terminal_deg', 'arc_post_increment_j',
+                                        'arc_post_elapsed_increment_j', 'arc_post_release_decel_dps2'}
             continue
         if arrival:
             # Prior firmware failed at exactly byte 967452 with these synthetic
