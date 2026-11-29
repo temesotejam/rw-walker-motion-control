@@ -44,7 +44,7 @@ class Trial:
             previous_hi = float(e["video_hi_ms"])
         self.camera = CausalFootFeatures(meta)
         origin = self.camera.epoch_us
-        self.ts, self.rate, _ = gyro_samples(meta, samples, origin)
+        self.ts, self.rate, self.body = gyro_samples(meta, samples, origin)
         ticks = {}
         for row in samples:
             if row["state_id"] == "3" and row["body_rate_sample_time_us"]:
@@ -86,6 +86,7 @@ class Trial:
                                entry_cutoff_ms=cutoff, entry_imu_ms=self.ts[pre], entry_receipt_ms=self.ready[pre],
                                foot_age_ms=foot["foot_age_ms"], receiving_deg=right if side=="R" else left,
                                other_deg=left if side=="R" else right, entry_dps=direction*self.rate[pre],
+                               body_deg=direction*self.body[pre] if self.body[pre] is not None else None,
                                post_ms=self.ts[post], post_dps=direction*self.rate[post],
                                command_overlap=overlap, max_abs_current_ma=max(current, default=None)))
         return result
@@ -149,16 +150,56 @@ def sensitivity(trial, central, models):
                                   for f in sorted(common)})
 
 
+def validate_runs(trials, out):
+    """Fit on all other runs for each prediction. Fit final coefficients separately."""
+    fields = dict(MODELS, speed_body=("entry_dps", "body_deg"),
+                  speed_body_feet=("entry_dps", "body_deg", "receiving_deg", "other_deg"))
+    groups = {trial.run: [r for r in trial.rows() if r["body_deg"] is not None] for trial in trials}
+    if len(groups) != len(trials) or len(groups) < 2 or not all(groups.values()):
+        raise ValueError("Supply distinct trials with usable synchronized events in each")
+    rows = [r for group in groups.values() for r in group]
+    def error_report(group, name):
+        errors = [abs(r[name]-r["post_dps"]) for r in group]
+        return {"n":len(group), "mae_dps":float(np.mean(errors)),
+                "p90_absolute_error_dps":float(np.percentile(errors, 90))}
+
+    results = {}
+    for name, inputs in fields.items():
+        for run, group in groups.items():
+            training = [r for r in rows if r["run"] != run]
+            model = fit(training, inputs)
+            for r in group:
+                r[name] = predict(model, r)
+        results[name] = {"full_fit":fit(rows, inputs), "held_out":error_report(rows, name),
+                         "by_run":{run:error_report(group, name) for run,group in groups.items()},
+                         "by_side":{side:error_report([r for r in rows if r["side"]==side], name)
+                                    for side in ("L","R")}}
+    out.mkdir(parents=True, exist_ok=True)
+    (out/"grouped.json").write_text(json.dumps(results,indent=2)+"\n",encoding="utf8")
+    with (out/"heldout.csv").open("w",newline="",encoding="utf8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("decoded",type=Path)
     parser.add_argument("events",type=Path,help="run_start_us, apparent_lower_side_after, frame_lo, video_lo_ms, video_hi_ms")
     parser.add_argument("anchors",type=Path)
-    parser.add_argument("--split-s",type=float,required=True)
-    parser.add_argument("--external",nargs=3,type=Path,metavar=("DECODED","EVENTS","ANCHORS"))
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--split-s",type=float)
+    mode.add_argument("--hold-out-runs",action="store_true",help="Hold out each complete run in turn")
+    parser.add_argument("--external",nargs=3,action="append",type=Path,default=[],
+                        metavar=("DECODED","EVENTS","ANCHORS"))
     parser.add_argument("--out",type=Path,required=True)
     args = parser.parse_args()
     primary = Trial(args.decoded,args.events,args.anchors)
+    if args.hold_out_runs:
+        validate_runs([primary, *(Trial(*paths) for paths in args.external)], args.out)
+        return
+    if len(args.external)>1:
+        parser.error("For multiple additional runs use --hold-out-runs")
     rows = primary.rows()
     train = [r for r in rows if r["post_ms"] < args.split_s*1000]
     held = [r for r in rows if r["entry_cutoff_ms"] >= args.split_s*1000]
@@ -167,7 +208,7 @@ def main():
     models = {name:fit(train,fields) for name,fields in MODELS.items()}
     partitions = [("train",primary,train),("heldout",primary,held)]
     if args.external:
-        other = Trial(*args.external)
+        other = Trial(*args.external[0])
         if other.run == primary.run:
             parser.error("External validation requires another run")
         partitions.append(("external",other,other.rows()))
