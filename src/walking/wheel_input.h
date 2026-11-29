@@ -1245,18 +1245,33 @@ inline Audit applyApproach(const receiving_arc_aid::Input& arc,const Reference& 
 
 namespace settled_walking_restart {
 struct Plan { uint16_t width=0;float demand_j=0,predicted_j=0; };
+// Near rest use angular impulse: delta omega = G Q, Q in mA*s. Match
+// K*(delta omega)^2 to the existing side's rest energy scale b*(Q/1000)^2.
+// This inherits a calibration from moving trials and extrapolates it to rest.
+inline float restImpulseGain(const lateral_energy::Coefficients& c) {
+  return .001f*std::sqrt(c.work_q2/c.free_omega2);
+}
 inline float excitationAtWidth(const lateral_energy::CurrentTable& table,int8_t direction,float rate,
-                               float initial_ma,float goal_ma,uint16_t width,bool returning=false) {
+                               float initial_ma,float goal_ma,uint16_t width,bool returning=false,bool event_energy=false) {
   if(!table.ready || !width || width>episode_ms || (direction!=-1 && direction!=1))return NAN;
   const auto c=lateral_energy::workCoefficients(direction,returning);
   const float q=lateral_energy::charge(table,width,initial_ma,goal_ma);
   if(!(q>0 && lateral_energy::chargeSupported(c,q,returning)))return NAN;
-  const float work=lateral_energy::work(c,direction*rate*lateral_energy::kRadPerDeg,q);
+  const float aligned=direction*rate*lateral_energy::kRadPerDeg;
+  float work;
+  if(event_energy && !returning) {
+    const float delta=restImpulseGain(c)*q;
+    // K*(omega_end^2-omega_entry^2). An opposing initial motion has to be
+    // reversed *and* its kinetic energy recovered after wheel shortening.
+    work=c.free_omega2*delta*(2.f*aligned+delta);
+  } else {
+    work=lateral_energy::work(c,aligned,q);
+  }
   return std::isfinite(work) && work>0 ? work : NAN;
 }
 inline Plan plan(const lateral_energy::CurrentTable& table,int8_t direction,float reference_speed,
                  float rate,float initial_ma,float goal_ma,uint16_t cap,
-                 float remaining_deg=0,float previous_deceleration=0) {
+                 float remaining_deg=0,float previous_deceleration=0,bool event_energy=false) {
   Plan out;
   if(!table.ready || (direction!=-1 && direction!=1) || !(reference_speed>0 && reference_speed<=95 &&
       std::fabs(initial_ma)<=40 && goal_ma>40 && cap && cap<=episode_ms))return out;
@@ -1273,6 +1288,21 @@ inline Plan plan(const lateral_energy::CurrentTable& table,int8_t direction,floa
       ? coast_motion::energyShortfall(direction,remaining_deg,speed,reference_speed,previous_deceleration)
       : c.free_omega2*(ref*ref-aligned*aligned);
   if(!(out.demand_j>0))return out;
+  if(event_energy && !returning) {
+    const float target_q=std::min((ref-aligned)/restImpulseGain(c),c.charge_max_mAs);
+    // Look up the first integral-millisecond duration that supplies the target
+    // charge. Use the largest admissible width if a charge or timing cap binds.
+    uint16_t low=0,high=cap;
+    while(high-low>1) {
+      const uint16_t mid=(low+high)/2;
+      if(lateral_energy::charge(table,mid,initial_ma,goal_ma)<target_q) low=mid;
+      else high=mid;
+    }
+    const uint16_t width=lateral_energy::charge(table,high,initial_ma,goal_ma)>c.charge_max_mAs ? low : high;
+    const float work=excitationAtWidth(table,direction,rate,initial_ma,goal_ma,width,false,true);
+    if(std::isfinite(work)) { out.width=width;out.predicted_j=work; }
+    return out;
+  }
   for(uint16_t ms=1;ms<=cap;++ms) {
     const float q=lateral_energy::charge(table,ms,initial_ma,goal_ma);
     if(!std::isfinite(q) || q>c.charge_max_mAs)break;

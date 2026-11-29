@@ -9647,7 +9647,7 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
   json+=",\"walking_energy\":{\"revision\":\"walking_energy_admission_v19\",\"output_enabled\":true,\"branch\":24,";
   if (event_energy)
-    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":7,\"cad_hinge_deg_per_forward_camera_deg\":-1,\"optional_main_support_required\":false,";
+    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":8,\"cad_hinge_deg_per_forward_camera_deg\":-1,\"optional_main_support_required\":false,";
   else
     json+="\"selector_revision\":\"walking_energy_admission_v19\",\"control_math_revision\":2,\"optional_main_support_required\":true,";
 #if WALKING_TURN_OBSERVER
@@ -10039,11 +10039,11 @@ bool ExperimentRunner::serviceWalkingRestart(uint32_t t,uint32_t sample,float be
   const uint16_t available=walking_restart_.remaining();
   const uint16_t timing=tilt_priority_.timingCap(side,t,available);
   const auto proposal=plan(walking_energy_current_,side,reference,rate,initial,goal,std::min(available,timing),
-      moving?std::fabs(angle):0.f,deceleration);
+      moving?std::fabs(angle):0.f,deceleration,isEventEnergyProfile());
   if(!proposal.width)return pending!=0;
   auto wheel=wheel_cycle_guard_;
   const uint16_t width=wheel.limit(side,tel.speed_rpm,true,t,proposal.width);
-  const float applied_work=excitationAtWidth(walking_energy_current_,side,rate,initial,goal,width,moving);
+  const float applied_work=excitationAtWidth(walking_energy_current_,side,rate,initial,goal,width,moving,isEventEnergyProfile());
   if(!width || width>proposal.width || !walkingForeAftAllowsOutput() ||
      !std::isfinite(applied_work) || uint32_t(micros()-sample)>10000)return pending!=0;
   // A settled episode can begin in either detector wait state. Authorize the

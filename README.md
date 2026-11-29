@@ -1,12 +1,12 @@
 # RW Walker Motion Control
 
-リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。現在の配布版は **`walking-support-transfer-v39-walk8-energy5`** です。
+リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。現在の配布版は **`walking-support-transfer-v39-walk8-energy6`** です。
 
-通常歩行の制御則は `src/walking/` にあります。足角と胴体速度から不足仕事を求めます。左足の振りが小さく右旋回が続いたときは、左右の中央通過で加える仕事を調整します。中央手前で折り返してもう一度中央へ戻るときも、足とジャイロの観測から不足仕事を求めます。[現在の制御と実測再生](docs/SUPPORT_TRANSFER_V39.md#walk8-energy5) · [通常通過の制御式](docs/SUPPORT_TRANSFER_V39.md#walk8-energy2) · [5つの計算と入出力](src/README.md#walking-control) · [通信・認識など本体120ファイルの内訳](src/README.md#ファイル別の役割) · [全ファイルの案内](#ファイル別の役割)
+通常歩行の制御則は `src/walking/` にあります。足角と胴体速度から不足仕事を求めます。左足の振りが小さく右旋回が続いたときは、左右の中央通過で加える仕事を調整します。中央手前で折り返してもう一度中央へ戻るときも、足とジャイロの観測から不足仕事を求めます。[現在の制御と実測再生](docs/SUPPORT_TRANSFER_V39.md#walk8-energy6) · [通常通過の制御式](docs/SUPPORT_TRANSFER_V39.md#walk8-energy2) · [5つの計算と入出力](src/README.md#walking-control) · [通信・認識など本体120ファイルの内訳](src/README.md#ファイル別の役割) · [全ファイルの案内](#ファイル別の役割)
 
 ## 歩行実験で使うもの
 
-1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk8-energy5)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
+1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk8-energy6)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
 2. **測定とログ保存**　USBを外してバッテリー給電に切り替え、機体のWi-Fiに接続します。[測定画面](http://192.168.4.1/)で「歩行を開始（±8°・30秒）」を押し、終了後は同じ画面の「RWLOGを取得・再開」で保存します。
 
 保存したログをCSVに展開するときは `python tools/convert_rwlog_to_csv.py run.rwlog --out analysis/local/my-run` を実行します。直近で実機確認した版・結果・未確認点は[研究の引き継ぎ](CURRENT_STATUS_20261109.md)にあります。
@@ -44,7 +44,7 @@ python tools/prepare_foot_periodic40_flasher.py
 
 ## ファイル別の役割
 
-一覧は通常歩行版 `walk8-energy5` の現行ソースに対応します。Git管理する296件のうち、実機の自作コードは120件です。ビルド生成物と各自の測定データは集計の対象外です。
+一覧は通常歩行版 `walk8-energy6` の現行ソースに対応します。Git管理する296件のうち、実機の自作コードは120件です。ビルド生成物と各自の測定データは集計の対象外です。
 
 | 場所 | 件数 | どこで使うか |
 | --- | ---: | --- |

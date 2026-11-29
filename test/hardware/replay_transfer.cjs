@@ -9,7 +9,7 @@ const path = require('node:path');
 const { crc32 } = require('node:zlib');
 
 const origin = 'http://192.168.4.1';
-const currentBuild = 'walking-support-transfer-v39-walk8-energy5-measure-bench';
+const currentBuild = 'walking-support-transfer-v39-walk8-energy6-measure-bench';
 const build = process.env.RWLOG_BENCH_BUILD || currentBuild;
 const optimizedTransfer = [currentBuild,'walking-support-transfer-v39-walk8-energy2-measure-bench','walking-support-transfer-v39-walk8-energy1-measure-bench','walking-support-transfer-v39-walk7-logfix1-measure-bench'].includes(build);
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');

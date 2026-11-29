@@ -108,6 +108,39 @@ int main(){
  CHECK(!std::isfinite(settled_walking_restart::excitationAtWidth(table,1,-2,-40,325,2))); // shortened below current reversal
  CHECK(!std::isfinite(settled_walking_restart::excitationAtWidth(table,-1,0,0,500,80))); // above fitted charge
  CHECK(std::isfinite(settled_walking_restart::excitationAtWidth(table,-1,0,0,325,30)));
+ for(int side:{-1,1}) {
+   using namespace settled_walking_restart;
+   const auto c=lateral_energy::coefficients(side);
+   const float gain=.001f*std::sqrt(c.work_q2/c.free_omega2);
+   const float ref=8.f*lateral_energy::kRadPerDeg;
+   for(float entry:{-3.f,0.f,3.f}) {
+     const float omega=entry*lateral_energy::kRadPerDeg;
+     const auto p=plan(table,side,8.f,side*entry,-8.f,325.f,80,0,0,true);
+     CHECK(p.width && p.width<80);
+     const float q=lateral_energy::charge(table,p.width,-8.f,325.f);
+     const float prior=lateral_energy::charge(table,p.width-1,-8.f,325.f);
+     CHECK(omega+gain*prior<ref && omega+gain*q>=ref);
+     CHECK(std::fabs(p.demand_j-c.free_omega2*(ref*ref-omega*omega))<1.e-10f);
+     const float end=omega+gain*q;
+     CHECK(std::fabs(p.predicted_j-c.free_omega2*(end*end-omega*omega))<1.e-10f);
+     CHECK(p.predicted_j==excitationAtWidth(table,side,side*entry,-8.f,325.f,p.width,false,true));
+     if(entry==0) {
+       const auto legacy=plan(table,side,8.f,0,-8.f,325.f,80);
+       CHECK(p.width==legacy.width && std::fabs(p.predicted_j-legacy.predicted_j)<1.e-10f);
+     }
+   }
+   const auto capped=plan(table,side,95,0,0,325,80,0,0,true);
+   CHECK(capped.width>0 && capped.width<80 && capped.predicted_j<capped.demand_j);
+   CHECK(lateral_energy::charge(table,capped.width,0,325)<=c.charge_max_mAs);
+   CHECK(lateral_energy::charge(table,capped.width+1,0,325)>c.charge_max_mAs);
+   CHECK(!std::isfinite(excitationAtWidth(table,side,-side*3.f,0,325,15,false,true))); // positive Q, net kinetic energy loss
+   CHECK(!plan(table,side,8,-side*3.f,0,325,15,0,0,true).width);
+   CHECK(!std::isfinite(excitationAtWidth(table,side,0,-40,325,2,false,true))); // residual opposite current
+   CHECK(!std::isfinite(excitationAtWidth(table,side,0,0,500,80,false,true)));
+   const auto moving=plan(table,side,5,side*22.f,0,325,80,5.1f,105,true);
+   const auto previous=plan(table,side,5,side*22.f,0,325,80,5.1f,105,false);
+   CHECK(moving.width==previous.width && moving.predicted_j==previous.predicted_j);
+ }
  ExperimentRunner history;history.seed(-1);
  history.tick(1010,-1,1,20);history.tick(1015,1,-1,-24);history.tick(1020,-1,1,20);
  history.tick(1025,1,-.1f,-9);history.tick(1030,-.1f,.1f,8);history.tick(1035,.1f,-.1f,-7);
