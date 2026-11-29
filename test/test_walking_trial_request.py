@@ -83,9 +83,17 @@ int main(){
     const auto measured=r.logger.walkingTrialProfile();
     if(target==8 && WALKING_SMALL_STEP_AB) {
 #if WALKING_RETURN_HISTORY
+#if WALKING_EVENT_ENERGY
+      assert(!std::strcmp(walking_trial::name(measured),"event_energy_v1") && r.isEventEnergyProfile());
+      assert(r.isRecoveryWalkingProfile());
+      assert(!r.isTransferRecheckProfile() && !r.isContinuationPriorityProfile() && !r.isTransferPriorityProfile());
+      assert(!r.isLeftTransferCarryProfile() && !r.carryHistoryTrialSelected() && !r.returnPredictionTrialSelected());
+#else
+      assert(!r.isEventEnergyProfile());
       assert(!std::strcmp(walking_trial::name(measured),"left_transfer_carry_v7"));
       assert(r.isTransferRecheckProfile());
       assert(r.isRecoveryWalkingProfile() && r.isContinuationPriorityProfile() && r.isTransferPriorityProfile() && r.isLeftTransferCarryProfile() && r.carryHistoryTrialSelected() && r.returnPredictionTrialSelected());
+#endif
 #elif WALKING_RIGHT_ARRIVAL
       assert(measured==Profile::RightArrival);
 #else
@@ -114,10 +122,10 @@ with tempfile.TemporaryDirectory(prefix='walking_trial_request_') as directory:
     temp = Path(directory)
     source = temp / 'queue.cpp'
     source.write_text(fixture, encoding='utf8')
-    for walking, arrival, history in ((0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1)):
+    for walking, arrival, history, event in ((0,0,0,0), (1,0,0,0), (1,1,0,0), (1,1,1,0), (1,1,1,1)):
         exe = temp / 'queue.exe'
         subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                        f'-DWALKING_SMALL_STEP_AB={walking}', f'-DWALKING_RIGHT_ARRIVAL={arrival}',
+                        f'-DWALKING_EVENT_ENERGY={event}', f'-DWALKING_SMALL_STEP_AB={walking}', f'-DWALKING_RIGHT_ARRIVAL={arrival}',
                         f'-DWALKING_RETURN_HISTORY={history}', f'-DWALKING_RECOVERY_V6={history}', '-I' + str(root / 'test/fixtures/arduino'),
                         '-I' + str(root / 'src'), str(source), '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)

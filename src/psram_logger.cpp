@@ -517,9 +517,10 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   const bool inverse_mode = energy_bridge_enabled_ && !negative_probe_mode_ &&
       autonomous_brake_max_ms_ == 25;
   const bool small_step = walking_profile_ == walking_trial::Profile::SmallStep;
+  const bool event_energy = walking_profile_ == walking_trial::Profile::EventEnergyV1;
   const bool transfer_recheck = walking_profile_ == walking_trial::Profile::LeftTransferCarryV7;
   const bool recovery_walk = walking_trial::hasRecovery(walking_profile_);
-  const bool continuation_recheck = walking_profile_ == walking_trial::Profile::LeftTransferCarryV5 || recovery_walk;
+  const bool continuation_recheck = walking_trial::hasPostAidContinuation(walking_profile_);
   const bool post_aid_recheck = walking_profile_ == walking_trial::Profile::LeftTransferCarryV3 ||
                                 walking_profile_ == walking_trial::Profile::LeftTransferCarryV4 ||
                                 continuation_recheck;
@@ -546,7 +547,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
 #if defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
   const char* walking_energy_revision=
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
-      small_step ? walking_energy_policy::kRevision : "walking_energy_admission_v19";
+      event_energy ? "event_energy_v1" : small_step ? walking_energy_policy::kRevision : "walking_energy_admission_v19";
 #else
       "walking_energy_transfer_v18";
 #endif
@@ -569,7 +570,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
 #endif
 #if defined(EARLY_ENERGY_MAIN) && EARLY_ENERGY_MAIN
       const bool early_budget_mode=!small_step;
-      const char* active_walking_revision=small_step ? walking_energy_policy::kRevision : walking_admission_mode ? "walking_energy_admission_v19" : walking_transfer_mode ? "walking_energy_transfer_v18" : return_energy_mode ? "walking_return_energy_v17" : walking_energy_policy_v15::kRevision;
+      const char* active_walking_revision=event_energy ? "event_energy_v1" : small_step ? walking_energy_policy::kRevision : walking_admission_mode ? "walking_energy_admission_v19" : walking_transfer_mode ? "walking_energy_transfer_v18" : return_energy_mode ? "walking_return_energy_v17" : walking_energy_policy_v15::kRevision;
 #else
       const bool early_budget_mode=false;
       const char* active_walking_revision=walking_energy_policy::kRevision;
@@ -581,13 +582,16 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
 #endif
       json += "\"work_target_deg\":8.0,\"work_target_experimental\":true,";
       json += "\"wheel_work_model_revision\":\"" + String(active_walking_revision) + "\",";
-      json += "\"wheel_work_model_scope\":\"walking_target8;nominal_zero_CG_U;paired_successive_peak_common_and_differential_energy_feedback;empirical_passive_rate_plus_provisional_pulse_Q_arrival_work\",";
+      if (event_energy) json += "\"wheel_work_model_scope\":\"fixed_no_new_pulse_arrival_plus_common_rate_times_charge;support_arc_before_ZERO_and_peak_at_ZERO\",";
+      else json += "\"wheel_work_model_scope\":\"walking_target8;nominal_zero_CG_U;paired_successive_peak_common_and_differential_energy_feedback;empirical_passive_rate_plus_provisional_pulse_Q_arrival_work\",";
       json += "\"gradual_start\":{\"active\":true,\"scope\":\"stage_target_and_timing_protection_only\",\"policy\":\"initial4p5deg;paired_peak_schedule_to8deg;fixed_bootstrap_kick;post_bootstrap_widths_selected_in_joules\",\"width_heuristic_active\":false},";
       for(const char* name:{"tilt_priority","positive_left_boost","foot_span_high_current","foot_observation_timeout","paired_sway_rollback","tapered_amplitude_recovery","positive_sway_probe","negative_cap_recovery","wheel_speed_balance","walking_energy_loss","low_peak_energy_feedback","foot_span_control","weak_side_assist","foot_phase_cap"}){
         json += "\"" + String(name) + "\":{\"active\":false,\"scope\":\"inactive_legacy_v13_or_earlier\",\"width_sizing_active\":false},";
       }
       json += "\"peak_mpc\":{\"active\":false,\"scope\":\"inactive_legacy\"},";
       if (small_step) json += "\"foot_timing\":{\"active\":false,\"policy\":\"feet_measured_for_comparison;v14_imu_phase_lead\"},";
+      else if (event_energy)
+        json += "\"foot_timing\":{\"active\":true,\"policy\":\"fresh_both_feet;bidirectional_receiving_arc;observed_inward_deceleration;reserve_after_ZERO\"},";
       else if (transfer_recheck)
         json += "\"foot_timing\":{\"active\":true,\"policy\":\"left_return_aid;recheck_measured_deceleration_and_residual_current;estimate_work_for_next_support_and_actual_ZERO_main;combined80ms_envelope\"},";
       else if (recovery_walk)
@@ -597,13 +601,18 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
       else json += "\"foot_timing\":{\"active\":true,\"policy\":\"" + String(walking_transfer_mode ? "fresh_raw_foot_shape_or_bounded_recognition_dropout_IMU_return_aid;two_strong_deceleration_windows_for_dropout;timestamp_zero_frame_and_5deg_range_allowance_required;no_stale_angle_substitution;one_aid_per_peak;actual_ZERO_main_recomputed;combined80ms_envelope" : return_energy_mode ? "fresh_foot_amount_gates_local_return_work_budget;centre_not_required;all_rescue_energy_inverse_with_main80ms_envelope;no_ms_addition" : early_budget_mode ? "foot_pose_and_generic_early_timing;no_additive_width;generic_early_and_foot_use_same_existing_experimental80ms_ceiling;postguard_full_predicted_budget_required;infeasible_early_defers_without_consuming_normal_opportunity;stall_rescue15ms_is_separate_legacy_trial;no_reversal_cutoff" : "foot_pose_timing_only;no_additive_width_or_forced_input;normal_and_foot_energy_cap80ms;nonfoot_early_and_stall_rescue_cap15ms;guards_can_shorten") + "\"},";
       json += "\"work_control_branch_codes\":" + String(walking_admission_mode ? "{\"0\":\"bootstrap_or_not_selected\",\"19\":\"walking_peak_rate_energy_v14\",\"20\":\"walking_early_energy_main_v15\",\"21\":\"energy_pulse_lifecycle_v16\",\"22\":\"walking_return_energy_v17\",\"23\":\"walking_energy_transfer_v18\",\"24\":\"walking_energy_admission_v19\"}" : walking_transfer_mode ? "{\"0\":\"bootstrap_or_not_selected\",\"19\":\"walking_peak_rate_energy_v14\",\"20\":\"walking_early_energy_main_v15\",\"21\":\"energy_pulse_lifecycle_v16\",\"22\":\"walking_return_energy_v17\",\"23\":\"walking_energy_transfer_v18\"}" : pulse_lifecycle_mode ? "{\"0\":\"bootstrap_or_not_selected\",\"19\":\"walking_peak_rate_energy_v14\",\"20\":\"walking_early_energy_main_v15\",\"21\":\"energy_pulse_lifecycle_v16\",\"22\":\"walking_return_energy_v17\"}" : early_budget_mode ? "{\"0\":\"bootstrap_or_not_selected\",\"19\":\"walking_peak_rate_energy_v14\",\"20\":\"walking_early_energy_main_v15\"}" : "{\"0\":\"bootstrap_or_not_selected\",\"19\":\"walking_peak_rate_energy_v14\"}") + ",";
       json += "\"pulse_lifecycle\":{\"active\":" + String(pulse_lifecycle_mode ? "true" : "false") + ",\"revision\":\"energy_pulse_lifecycle_v16\",\"selector_revision\":\"" + String(active_walking_revision) + "\",\"energy_model_changed\":" + String(return_energy_mode ? "true" : "false") + ",\"clock\":\"fresh_millis_at_update;queue_acceptance_start_to_stop_request\",\"setCurrentMa_success\":\"desired_current_queued_or_already_requested_not_bus_ACK_or_physical_current_edge\",\"completion\":\"analytic_signed_Q_and_provisional_work_from_actual_software_elapsed_no_duration_clamp\",\"physical_delivery_measured\":false},";
-      json += "\"early_energy_main\":{\"active\":" + String(early_budget_mode ? "true" : "false") + ",\"revision\":\"" + String(active_walking_revision) + "\",\"selection\":\"" + String(early_budget_mode ? "least_integer_width_with_predicted_work_at_least_request;cap_limited_retains_unmet;surplus_only_coasts" : "v14_nearest_energy_error") + "\",\"postguard_budget_required\":" + String(early_budget_mode ? "true" : "false") + ",\"experimental_ceiling_ms\":80,\"ceiling_physics_derived\":false,\"reversal_cutoff_active\":false,\"mechanical_zero_cutoff_active\":" + String(walking_transfer_mode ? "true" : "false") + ",\"physical_zero_deficit_guaranteed\":false},";
+      if (event_energy) json += "\"early_energy_main\":{\"active\":false,\"selection\":\"fresh_foot_return_aid_only_before_ZERO\"},";
+      else json += "\"early_energy_main\":{\"active\":" + String(early_budget_mode ? "true" : "false") + ",\"revision\":\"" + String(active_walking_revision) + "\",\"selection\":\"" + String(early_budget_mode ? "least_integer_width_with_predicted_work_at_least_request;cap_limited_retains_unmet;surplus_only_coasts" : "v14_nearest_energy_error") + "\",\"postguard_budget_required\":" + String(early_budget_mode ? "true" : "false") + ",\"experimental_ceiling_ms\":80,\"ceiling_physics_derived\":false,\"reversal_cutoff_active\":false,\"mechanical_zero_cutoff_active\":" + String(walking_transfer_mode ? "true" : "false") + ",\"physical_zero_deficit_guaranteed\":false},";
 #if defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
       if (small_step) json += "\"walking_transfer\":{\"active\":false,\"branch\":19},";
+      else if (event_energy)
+        json += "\"walking_transfer\":{\"active\":true,\"revision\":\"event_energy_v1\",\"branch\":24,\"return_aid_request\":\"receiving_arc_speed_deficit\",\"zero_main\":\"fixed_coast_next_peak_energy_deficit\",\"combined_halfcycle_ceiling_ms\":80,\"assisted_halfcycle_used_for_arrival_bias_learning\":false,\"missing_angles_forward_filled\":false,\"physical_recovery_validated\":false},";
       else json += "\"walking_transfer\":{\"active\":true,\"revision\":\"" + String(active_walking_revision) + "\",\"branch\":" + String(walking_admission_mode ? 24 : 23) + ",\"return_aid_request\":\"local_return_demand_only;minimum_integer_predicted_work_reaches_request;nominal_potential_not_credited\",\"return_aid_fulfillment\":\"local_return_demand_prediction_not_next_peak_arrival_energy\",\"zero_main\":\"recompute_full_arrival_deficit_at_actual_ZERO_using_fresh_rate_and_predicted_actual_elapsed_residual_current\",\"combined_halfcycle_ceiling_ms\":80,\"ceiling_physics_derived\":false,\"assisted_halfcycle_used_for_arrival_bias_learning\":false,\"dropout_budget_limit_target_fraction\":0.25,\"observed_shape_budget_limit_target_fraction\":0.5,\"dropout_evidence\":\"fresh_same_run_raw_frame;valid_timestamp_frame_zero;missing_marker;no_known_range_reject;two_20ms_deceleration_windows_at_least60dps2;speed_loss_at_least4dps;12ms_stopping_deficit\",\"missing_angles_forward_filled\":false,\"mechanical_zero_cutoff_reason\":5,\"cutoff_semantics\":\"software_queue_stop_request_at_mechanical_zero_not_measured_physical_current_edge\",\"physical_recovery_validated\":false},";
 #endif
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
       if (small_step) json += "\"energy_admission\":{\"active\":true,\"revision\":\"small_step_v14_current_guards\",\"branch\":19,\"early_cap_ms\":15,\"ordinary_cap_ms\":80,\"early_positive_work_required\":true,\"early_charge_support_required\":true,\"rejected_optional_consumes_ZERO\":false,\"reason_names\":[\"allowed\",\"ordinary_zero_exempt\",\"explicit_return_aid_exempt\",\"invalid_scope\",\"invalid_decision\",\"no_positive_covered_budget\",\"passive_rate_unsupported\",\"work_rate_unsupported\",\"charge_unsupported\",\"no_positive_small_step_work\"]},";
+      else if (event_energy)
+        json += "\"energy_admission\":{\"active\":true,\"generic_early_main\":false,\"fresh_foot_return_aid\":true,\"actual_ZERO_main\":true,\"fore_aft_and_wheel_guards\":true},";
       else json += "\"energy_admission\":{\"active\":true,\"revision\":\"optional_main_empirical_support_v19\",\"optional_only\":true,\"passive_rate_support_required\":true,\"work_rate_support_required\":true,\"charge_support_required\":true,\"ordinary_zero_and_aid_exempt\":true,\"exemption_semantics\":\"no_additional_optional_gate_veto;existing_energy_return_evidence_health_freshness_wheel_and_shared_envelope_gates_remain\",\"request_j_changed\":false,\"selected_width_changed\":false,\"selected_current_changed\":false,\"negative_no_joint_support\":true,\"negative_policy\":\"no_overlap_of_existing_negative_passive_and_work_rate_support;optional_main_defers_to_real_ZERO;ordinary_ZERO_and_explicit_return_aid_keep_their_own_gates\",\"rejected_optional_consumes_ZERO\":false,\"unsupported_mask_bits\":{\"1\":\"passive_rate\",\"2\":\"work_rate\",\"4\":\"charge\"},\"reason_names\":[\"allowed\",\"ordinary_zero_exempt\",\"explicit_return_aid_exempt\",\"invalid_scope\",\"invalid_decision\",\"no_positive_covered_budget\",\"passive_rate_unsupported\",\"work_rate_unsupported\",\"charge_unsupported\"],\"coverage_semantics\":\"inherited_empirical_marginal_ranges_not_joint_validation_or_prediction_accuracy_guarantee\"},";
       json += "\"fore_aft_motion_guard\":{\"active\":true,\"revision\":\"fore_aft_motion_guard_v19\",\"interpretation\":\"provisional_motion_envelope_not_identified_energy_stability_or_contact_limit\",\"angle_reference\":\"run_start_relative_fore_aft_gravity_projection\",\"rate\":\"bias_corrected_projected_gravity_angle_derivative\",\"policy\":\"outward_candidate_veto;sustained_outward_gain_stop;invalid_or_stale_sample_stop;independent_absolute_tilt_stop_retained\",\"few_degree_static_pose_rejected\":false,\"physical_limit_identified\":false,\"inertia_identified\":false,\"energy_model_identified\":false,\"corrective_work_commanded\":false,\"fall_prevention_guaranteed\":false,\"numeric_limits\":\"see_walking_energy_fore_aft_motion_guard_detail\"},";
 #endif
@@ -664,6 +673,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   json += "\"energy_control_autonomous_policy\":\"" + String(
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
       small_step ? "MEKF_events;v14_nearest_energy_error;pre_ZERO_15ms_cap;fresh_motion_and_positive_work_with_supported_charge;accepted_early_uses_one_main;v19_fore_aft_guards" :
+      event_energy ? "MEKF_events;measured_return_deceleration_and_foot_geometry_schedule_aid;actual_ZERO_sizes_next_peak_deficit;shared_halfcycle80ms;fore_aft_guard" :
       walking_energy_mode && !small_step ? "MEKF_events;v19_optional_main_requires_passive_rate_work_rate_and_charge_support;unsupported_optional_sends_nothing_and_preserves_real_ZERO;ordinary_ZERO_and_explicit_return_aid_exempt_from_optional_gate;selected_J_width_current_unchanged;v18_aid_only_no_potential_credit_and_fresh_ZERO_recompute_retained;combined_halfcycle80ms_experimental;assisted_arrivals_excluded_from_bias_learning;fore_aft_provisional_motion_envelope_veto_and_sustained_stop;physical_zero_deficit_not_guaranteed" :
 #elif defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
       walking_energy_mode && !small_step ? "MEKF_events;v18_local_return_aid_only_no_nominal_potential_credit;fresh_raw_shape_or_bounded_IMU_recognition_dropout;actual_ZERO_recomputes_full_arrival_request_with_fresh_rate_and_elapsed_current;aid_preserves_normal_ZERO_opportunity;combined_halfcycle80ms_experimental;assisted_arrivals_excluded_from_bias_learning;mechanical_zero_software_queue_cutoff;physical_zero_deficit_not_guaranteed" :
@@ -687,6 +697,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
       : "omega_rad_per_s;effective_energy_J;Q_log_mA_s;Q_fit_A_s;time_ms") + "\",";
   json += "\"lateral_energy_formula\":\"" + String(
 #if defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
+      event_energy ? "E_free=U(theta)+b_side*omega_rad^2+a_side*min(1,rate_dps/20)^2;W=kappa*abs(omega_rad)*Q_As;peak_request=max(0,Utarget-E_free);arc_request=K_side*max(0,2*d*distance+v_required^2-v^2);see_walking_energy_for_bounds" :
       walking_energy_mode && !small_step ? "aid_available=0;aid_request=bounded_local_return_demand;nominal_U_diagnostic_not_aid_credit;aid_width=min_integer_W_ge_aid_request_else_remaining_cap;actual_ZERO_Eavailable=max(0,U_at_fresh_ZERO_sample+effective_rate_energy+offset+clamped_side_bias);ZERO_request=max(0,Utarget+C+R-Eavailable);ZERO_width=min_integer_W_ge_request_else_remaining_cap;combined_software_elapsed_envelope80ms;no_physical_U_or_inertia_identification" :
 #endif
       return_energy_mode ? "Eavailable=max(0,U_nominal+effective_rate_energy+offset+clamped_side_bias);request=max(0,Utarget+C+R-Eavailable,clamped_return_work);return_work=b_side*rad_per_deg^2*max(0,2*local_deceleration*distance-rate_dps^2);width=min_integer_W_ge_request_else_cap;no_physical_U_or_inertia_identification" : early_energy_mode
@@ -698,7 +709,9 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
       : energy_bridge_enabled_
       ? "A_free=max(0,a_side+b_side*(abs_rate_dps-65));E_free=U(A_free);E_target=U(target_deg);E_arrival(Q)=U(A_free+g_side*Q_mAs);Q_positive=inverse_U(E_target+integral-bias);width=inverse_current_rise(Q);negative_request=coast"
       : "E_free=max(0,c_omega2*omega^2+c_offset);E_target=U(target_deg);DeltaE=E_target-E_free+I_side-bias;DeltaE=alpha_side*abs(omega)*Q+beta_side*Q^2;signed_Q=inverse(DeltaE)") + "\",";
-  json += "\"lateral_energy_coefficient_status\":\"" + String(walking_energy_mode
+  json += "\"lateral_energy_coefficient_status\":\"" + String(event_energy
+      ? "fixed_no_new_pulse_coast;common_work_fit_103_ordinary_ZERO_events_in_4_runs;transfer_gain_before_ZERO_provisional;see_walking_energy"
+      : walking_energy_mode
       ? "passive_train137267573_267557373_141282685_611622951;heldout97855607_241508524;no_new_pulse_coast_arrival_fit;powered_Q_coefficients_inherited_provisional;separate_rate_and_charge_support;below20_intercept_rolloff_and_nonzero_theta_transfer_unvalidated;not_physical_body_inertia"
       : inverse_mode
       ? "negative_fixed_leg_fourteen_run_fit;measured_widths_0_10_15_20_25ms;25_to_30ms_extrapolated_closed_loop_validation_pending"
@@ -718,7 +731,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
       ? "unclamped_energy_request=target-free+integral-bias;Q=potential_inverse_then_historical_positive_inverse_or_null;max_input_work=null;max_arrival_increment=U(max_angle)-U(free);unapplied=request-selected_arrival_increment;loss_and_work_coefficients=null"
       : "unclamped_energy_request=target-free+integral-bias;Q=quadratic_inverse_or_null;max_input_work=quadratic_model;unapplied=request-selected_response") + "\",";
   json += "\"peak_telemetry_semantics\":\"snapshot_at_peak_confirmation_time_not_at_geometric_peak;ages_in_us;valid_does_not_imply_fresh;no_additional_hardware_read\",";
-  json += "\"peak_error_adaptation_policy\":\"" + String(walking_energy_mode ? "inactive_legacy_bias;paired_cycle_J_correction_is_active" : "within_run_from_5s;physical_side_mode_signed_wheel_speed_bin;four_same_sign_residuals;max_bias_0.000070J;stale_invalid_or_coast_zero_bias;half_request_guard;mode_change_unadapted") + "\",";
+  json += "\"peak_error_adaptation_policy\":\"" + String(event_energy ? "fixed_coast_no_online_peak_correction" : walking_energy_mode ? "inactive_legacy_bias;paired_cycle_J_correction_is_active" : "within_run_from_5s;physical_side_mode_signed_wheel_speed_bin;four_same_sign_residuals;max_bias_0.000070J;stale_invalid_or_coast_zero_bias;half_request_guard;mode_change_unadapted") + "\",";
   json += "\"peak_error_adaptation_speed_bins_rpm\":\"less_than_-100;-100_to_less_than_100;100_to_less_than_300;300_or_more\",";
   json += "\"peak_error_adaptation_residual_definition\":\"measured_peak_energy_minus_uncorrected_model_energy_for_matched_zero_cross\",";
   json += "\"energy_control_autonomous_base_revision\":\"V7_hardware_and_MEKF_event_path\",";
@@ -744,6 +757,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   json += "\"side_response_correction_direction_policy_unchanged\":false,";
   json += "\"energy_control_autonomous_state_machine\":\"" + String(
 #if defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
+      event_energy ? "ENERGY_CONTROL;one_receiving_arc_aid_and_actual_ZERO_main_share80ms;stationary_restart_within_active_measurement" :
       walking_energy_mode && recovery_walk ? "ENERGY_CONTROL;return_aid_continuation_recheck_and_real_ZERO_share80ms;stationary_restart_within_active_measurement" :
       walking_energy_mode && post_aid_recheck ? "IDLE->STRONG_START_KICK->WAIT_FIRST_PEAK->ENERGY_CONTROL->HOLD;first_aid_optional_post_aid_recheck_and_actual_ZERO_main_share80ms;ZERO_cuts_aid_before_fresh_main_selection;STOP_only_abnormal" :
       walking_energy_mode && !small_step ? "IDLE->STRONG_START_KICK->WAIT_FIRST_PEAK->ENERGY_CONTROL->HOLD;return_aid_preserves_WAIT_ZERO_CROSS;one_aid_and_one_actual_ZERO_main_per_peak_share80ms;ZERO_cuts_aid_before_fresh_main_selection;STOP_only_abnormal" :
@@ -763,6 +777,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
       negative_probe_batch::kDurationMs : work_mode ? Config::WHEEL_WORK_CONTROL_DURATION_MS : Config::ENERGY_CONTROL_AUTONOMOUS_DURATION_MS) + ",";
   json += "\"energy_control_autonomous_free_model\":\"" + String(
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
+      event_energy ? "fixed_coast_plus_rate_charge;actual_ZERO_no_arrival_bias_or_paired_peak_correction;before_ZERO_local_receiving_arc_deficit" :
       walking_energy_mode && !small_step ? "walking_energy_admission_v19:unchanged_v18_J_and_width;aid_available_zero;nominal_U_diagnostic_only_for_aid;ZERO_effective_rate_energy+offset+causal_side_bias;optional_main_empirical_support_gate;fore_aft_guard_is_motion_envelope_not_energy_identification" :
 #elif defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
       walking_energy_mode && !small_step ? "walking_energy_transfer_v18:aid_available_zero;nominal_U_diagnostic_only_for_aid;ZERO_effective_rate_energy+offset+causal_side_bias;local_return_demand_is_not_identified_potential_or_next_peak_energy" :
@@ -795,9 +810,9 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
       : "fixed_foot_3run_MEKF_refit;new_closed_loop_hardware_validation_pending") + "\",";
   if(walking_energy_mode){
     json += "\"rate_baseline_revision\":\"" + String(walking_energy_revision) + "\",";
-    json += "\"rate_baseline_policy\":\"passive_rate_energy_fit_plus_paired_completed_peak_energy_corrections;legacy_angle_baseline_inactive\",";
+    json += "\"rate_baseline_policy\":\"" + String(event_energy ? "fixed_no_new_pulse_coast" : "passive_rate_energy_fit_plus_paired_completed_peak_energy_corrections;legacy_angle_baseline_inactive") + "\",";
     json += "\"rate_baseline_fit_source\":\"no_new_pulse_coast_train137267573_267557373_141282685_611622951;heldout97855607_241508524;see_walking_passive_fit\",";
-    json += "\"rate_baseline_previous_peak_used\":true,\"previous_peak_residual_enabled\":false,";
+    json += "\"rate_baseline_previous_peak_used\":" + String(event_energy ? "false" : "true") + ",\"previous_peak_residual_enabled\":false,";
   }else{
   json += "\"rate_baseline_revision\":\"fixed_foot_mekf_rate_refit_04731_20260929\",";
   json += "\"rate_baseline_policy\":\"" + String(energy_bridge_enabled_
@@ -816,7 +831,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   }
   json += "\"energy_control_autonomous_zero_cross_detector\":\"posterior_measurement_relative_last_peak_percentage_inward_threshold;no_timing_projection;one_consumed_cross_per_accepted_peak\",";
   json += "\"energy_control_autonomous_side_policy\":\"next_side_from_interpolated_rate;peak_side_mismatch_logged_diagnostic_only\",";
-  json += "\"energy_control_autonomous_integral_enable_rule\":\"" + String(walking_energy_mode ? "legacy_integral_inactive;bounded_paired_common_and_redistribution_energy_feedback" : "matched_command_peak_only;per_physical_peak_side;energy_J;antiwindup") + "\",";
+  json += "\"energy_control_autonomous_integral_enable_rule\":\"" + String(event_energy ? "off" : walking_energy_mode ? "legacy_integral_inactive;bounded_paired_common_and_redistribution_energy_feedback" : "matched_command_peak_only;per_physical_peak_side;energy_J;antiwindup") + "\",";
   json += "\"energy_control_autonomous_integral_Ki_J_per_J\":";
   json += energy_bridge_enabled_ ? "null," : "0.1,";
   json += "\"energy_control_autonomous_integral_Ki_plus_J_per_J\":" + String(work_mode ? 0.f : energy_bridge_enabled_ ? .1f*lateral_energy::bridgeCoefficients(1).gain_deg_per_mAs : lateral_energy::kIntegralGain, 6) + ",";
@@ -861,7 +876,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
     json += "],";
   }
   json += "\"autonomous_uses_q_ident_limits\":false,";
-  json += "\"energy_control_autonomous_q_policy\":\"" + String(return_energy_mode ? "signed_initial_current;1200mA_model;Q_pulse_only;least_integer_energy_width;main_and_rescue_cap80_experimental;postguard_early_budget_required;remaining_deficit_logged;no_physical_zero_deficit_guarantee" : early_energy_mode
+  json += "\"energy_control_autonomous_q_policy\":\"" + String(event_energy ? "signed_charge_in_requested_direction;Q_As_from_current_rise;omega_rad_per_s_at_start;remaining_energy_deficit_at_guarded_width" : return_energy_mode ? "signed_initial_current;1200mA_model;Q_pulse_only;least_integer_energy_width;main_and_rescue_cap80_experimental;postguard_early_budget_required;remaining_deficit_logged;no_physical_zero_deficit_guarantee" : early_energy_mode
       ? "signed_initial_current_aligned;1200mA_current_rise_model;Q_pulse_only;least_integer_energy_ceiling_width;negative_netQ_invalid;generic_and_foot_early_same_experimental80ms_ceiling;rescue15ms_separate;postguard_early_budget_admission;cap_unmet_explicit;no_physical_zero_deficit_claim"
       : walking_energy_mode
       ? "signed_initial_current_aligned_with_intended_side;1200mA_command_current_rise_model;Q_pulse_only;integer_width_min_energy_error;cap80ms_or15ms_early_rescue_then_guards;no_abs_negative_residual_Q;zero_width_has_zero_new_work_and_unmodelled_residual_tail"
@@ -1856,11 +1871,11 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
     const bool work_event = e.work_control_branch != 0;
     const bool inverse_event = energy_bridge_enabled_ && !negative_probe_mode_ &&
         autonomous_brake_max_ms_ == 25 && e.physical_next_peak_side < 0;
-    detail += ",\"free_model_revision\":\"" + String(e.work_control_branch==24 ? "walking_energy_admission_v19" : e.work_control_branch==23 ? "walking_energy_transfer_v18" : e.work_control_branch==22 ? "walking_return_energy_v17" : (e.work_control_branch==20 || e.work_control_branch==21) ? walking_energy_policy_v15::kRevision : e.work_control_branch==19 ? walking_energy_policy::kRevision : e.work_control_branch==18 ? "foot_support_amount_unmodeled_v13" : e.work_control_branch==17 ? "foot_support_local_unmodeled_v12" : e.work_control_branch==16 ? "foot_support_transfer_unmodeled_v11" : e.work_control_branch==15 ? "gradual_sway_unmodeled_trial_or_coast" : e.work_control_branch==14 ? "positive_asymmetry_unmodeled_trial" : e.work_control_branch==13 ? "weak_side_assist_v1_unmodeled" : (e.work_control_branch==10 || e.work_control_branch==11) ? walking_energy_loss::kRevision : (e.work_control_branch>=4) ? wheel_work_energy_control::kRevision :
+    detail += ",\"free_model_revision\":\"" + String(e.work_control_branch==24 ? (event_energy ? "event_energy_v1" : "walking_energy_admission_v19") : e.work_control_branch==23 ? "walking_energy_transfer_v18" : e.work_control_branch==22 ? "walking_return_energy_v17" : (e.work_control_branch==20 || e.work_control_branch==21) ? walking_energy_policy_v15::kRevision : e.work_control_branch==19 ? walking_energy_policy::kRevision : e.work_control_branch==18 ? "foot_support_amount_unmodeled_v13" : e.work_control_branch==17 ? "foot_support_local_unmodeled_v12" : e.work_control_branch==16 ? "foot_support_transfer_unmodeled_v11" : e.work_control_branch==15 ? "gradual_sway_unmodeled_trial_or_coast" : e.work_control_branch==14 ? "positive_asymmetry_unmodeled_trial" : e.work_control_branch==13 ? "weak_side_assist_v1_unmodeled" : (e.work_control_branch==10 || e.work_control_branch==11) ? walking_energy_loss::kRevision : (e.work_control_branch>=4) ? wheel_work_energy_control::kRevision :
         inverse_event ? one_peak_energy_inverse::kRevision :
         energy_bridge_enabled_ ? lateral_energy::kRevision : lateral_energy::kQuadraticRevision) + "\"";
     if (work_event && e.work_control_branch!=13 && e.work_control_branch!=14 && e.work_control_branch!=15 && e.work_control_branch!=16 && e.work_control_branch!=17 && e.work_control_branch!=18)
-      detail += ",\"arrival_energy_model_revision\":\"" + String(e.work_control_branch==24 ? "walking_energy_admission_v19" : e.work_control_branch==23 ? "walking_energy_transfer_v18" : e.work_control_branch==22 ? "walking_return_energy_v17" : (e.work_control_branch==20 || e.work_control_branch==21) ? walking_energy_policy_v15::kRevision : e.work_control_branch==19 ? walking_energy_policy::kRevision : (e.work_control_branch==10 || e.work_control_branch==11) ? walking_energy_loss::kRevision : control_target_cdeg_==1200 ? "target12_state_work_20261027" : wheel_work_energy_control::kRevision) + "\"";
+      detail += ",\"arrival_energy_model_revision\":\"" + String(e.work_control_branch==24 ? (event_energy ? "event_energy_v1" : "walking_energy_admission_v19") : e.work_control_branch==23 ? "walking_energy_transfer_v18" : e.work_control_branch==22 ? "walking_return_energy_v17" : (e.work_control_branch==20 || e.work_control_branch==21) ? walking_energy_policy_v15::kRevision : e.work_control_branch==19 ? walking_energy_policy::kRevision : (e.work_control_branch==10 || e.work_control_branch==11) ? walking_energy_loss::kRevision : control_target_cdeg_==1200 ? "target12_state_work_20261027" : wheel_work_energy_control::kRevision) + "\"";
     else
       // The compact table stores one shared field list for every row. Startup
       // and fallback events must keep the work-model column, with a null value.

@@ -12,7 +12,7 @@ namespace wheel_input {
 // request, its residual is reported by the caller after evaluating this width.
 inline uint16_t widthForWork(const lateral_energy::CurrentTable& current,
     const walking_energy_policy::Input& in, float requested_j, uint16_t& evaluations) {
-  const auto coefficients = lateral_energy::coefficients(in.side);
+  const auto coefficients = lateral_energy::workCoefficients(in.side,in.event_energy);
   const float omega = in.rate_dps * lateral_energy::kRadPerDeg;
   uint16_t low = 0, high = in.cap_ms;
   while (high - low > 1) {
@@ -55,6 +55,7 @@ struct Input {
   float available_j=NAN,request_j=NAN;
   uint32_t actual_elapsed_ms=0;
   uint16_t planned_ms=0;
+  bool event_energy=false; // Must match the model that issued this pulse.
 };
 struct Result {
   // valid covers inputs and finite current/charge arithmetic. A negative net
@@ -77,7 +78,7 @@ inline Result evaluate(const Input& in){
       !std::isfinite(in.initial_current_ma) || !std::isfinite(in.goal_current_ma) || in.goal_current_ma<=0 ||
       !std::isfinite(in.tau_s) || in.tau_s<=0 || !std::isfinite(in.available_j) || in.available_j<0 ||
       !std::isfinite(in.request_j) || in.request_j<0)return out;
-  const auto c=lateral_energy::coefficients(in.side);
+  const auto c=lateral_energy::workCoefficients(in.side,in.event_energy);
   out.rate_supported=in.rate_dps>=c.rate_min_dps && in.rate_dps<=c.rate_max_dps;
   const double seconds=static_cast<double>(in.actual_elapsed_ms)*.001;
   const double tail=std::exp(-seconds/in.tau_s);
@@ -90,7 +91,7 @@ inline Result evaluate(const Input& in){
       (static_cast<double>(in.initial_current_ma)-in.goal_current_ma)*tail):in.initial_current_ma;
   if(!std::isfinite(out.q_mas) || !std::isfinite(out.current_end_ma))return out;
   out.valid=true;
-  out.charge_supported=out.q_mas>=0 && out.q_mas<=c.charge_max_mAs;
+  out.charge_supported=lateral_energy::chargeSupported(c,out.q_mas,in.event_energy);
   out.extrapolated=!out.width_supported || !out.rate_supported || !out.charge_supported;
   if(out.q_mas<0){out.extrapolated=true;return out;}
   out.work_j=in.actual_elapsed_ms?
@@ -412,7 +413,7 @@ inline Decision peakBudget(const lateral_energy::Geometry& geometry,
     const lateral_energy::CurrentTable& current,const Input& in){
   Decision out;
   if (!computePeakWork(geometry, current, in, out)) return out;
-  const auto c=lateral_energy::coefficients(in.side);
+  const auto c=lateral_energy::workCoefficients(in.side,in.event_energy);
   const float omega=in.rate_dps*lateral_energy::kRadPerDeg;
   const float maximum_q=lateral_energy::charge(current,in.cap_ms,in.initial_current_ma,in.goal_current_ma);
   if(!std::isfinite(out.available_j) || !std::isfinite(out.request_j) || !std::isfinite(maximum_q))return out;
@@ -427,7 +428,7 @@ inline Decision decide(const lateral_energy::Geometry& geometry,
     const lateral_energy::CurrentTable& current,const Input& in){
   auto out=peakBudget(geometry,current,in);
   if(!out.valid)return out;
-  const auto c=lateral_energy::coefficients(in.side);
+  const auto c=lateral_energy::workCoefficients(in.side,in.event_energy);
   const float omega=in.rate_dps*lateral_energy::kRadPerDeg;
   float error=out.request_j; // The zero-width candidate: no new pulse work.
   // W(Q) is monotone for Q>=0. Find the crossing then compare nearby integer
@@ -451,7 +452,7 @@ inline Decision decide(const lateral_energy::Geometry& geometry,
   }
   out.unmet_j=std::fmax(0.f,out.request_j-out.predicted_work_j);
   out.saturated=out.request_j>out.maximum_work_j+1e-9f;
-  out.charge_supported=out.q_mas>=0 && out.q_mas<=c.charge_max_mAs;
+  out.charge_supported=lateral_energy::chargeSupported(c,out.q_mas,in.event_energy);
   out.extrapolated=!out.rate_supported || !out.charge_supported || out.early_state_transfer || out.extra_energy_j>0;
   out.valid=out.selected=true;out.coast=out.width_ms==0;
   out.reason=out.coast?Reason::Coast:out.saturated?Reason::CapLimited:Reason::Drive;
@@ -463,7 +464,7 @@ inline Decision evaluateWidth(const lateral_energy::Geometry& geometry,
     const lateral_energy::CurrentTable& current,const Input& in,uint16_t actual_width_ms){
   auto out=decide(geometry,current,in);
   if(!out.valid || actual_width_ms>in.cap_ms){out.valid=out.selected=false;out.reason=Reason::Invalid;return out;}
-  const auto c=lateral_energy::coefficients(in.side);
+  const auto c=lateral_energy::workCoefficients(in.side,in.event_energy);
   const float omega=in.rate_dps*lateral_energy::kRadPerDeg;
   const float q=actual_width_ms?lateral_energy::charge(current,actual_width_ms,in.initial_current_ma,in.goal_current_ma):0.f;
   const float work=actual_width_ms?lateral_energy::work(c,omega,q):0.f;
@@ -474,7 +475,7 @@ inline Decision evaluateWidth(const lateral_energy::Geometry& geometry,
   out.predicted_arrival_j=out.available_j+work;
   out.unmet_j=std::fmax(0.f,out.request_j-work);
   out.saturated=out.unmet_j>1e-9f;out.coast=actual_width_ms==0;
-  out.charge_supported=q<=c.charge_max_mAs;
+  out.charge_supported=lateral_energy::chargeSupported(c,q,in.event_energy);
   out.extrapolated=!out.rate_supported || !out.charge_supported || out.early_state_transfer || out.extra_energy_j>0;
   out.reason=out.coast?Reason::Coast:out.saturated?Reason::CapLimited:Reason::Drive;
   return out;
@@ -498,7 +499,7 @@ inline Decision atWidth(Decision out,const lateral_energy::CurrentTable& current
   out.predicted_arrival_j=out.available_j;out.unmet_j=out.request_j;
   out.coast=out.request_j==0.f;
   if(width){
-    const auto c=lateral_energy::coefficients(in.side);
+    const auto c=lateral_energy::workCoefficients(in.side,in.event_energy);
     out.q_mas=lateral_energy::charge(current,width,in.initial_current_ma,in.goal_current_ma);
     // Never count reverse residual charge as positive added work via abs(Q)
     // or via the quadratic term outside its identified excitation branch.
@@ -514,8 +515,8 @@ inline Decision atWidth(Decision out,const lateral_energy::CurrentTable& current
     out.unmet_j=std::fmax(0.f,out.request_j-out.predicted_work_j);
   }
   out.saturated=out.unmet_j>kEnergyRoundoffJ;
-  const auto c=lateral_energy::coefficients(in.side);
-  out.charge_supported=out.q_mas>=0 && out.q_mas<=c.charge_max_mAs;
+  const auto c=lateral_energy::workCoefficients(in.side,in.event_energy);
+  out.charge_supported=lateral_energy::chargeSupported(c,out.q_mas,in.event_energy);
   out.extrapolated=!out.rate_supported || !out.charge_supported || out.early_state_transfer || out.extra_energy_j>0;
   out.reason=out.coast?Reason::Coast:out.saturated?Reason::CapLimited:Reason::Drive;
   // A guard blocking all input while energy is missing is not surplus coast
@@ -546,7 +547,7 @@ inline Decision selectWidth(Decision out,const lateral_energy::CurrentTable& cur
     if(!longer && forced>1 && out.maximum_work_j>=out.request_j) {
       const float q=lateral_energy::charge(current,forced-1,in.initial_current_ma,in.goal_current_ma);
       ++out.evaluations;
-      longer=!std::isfinite(q) || (q>=0 && lateral_energy::work(lateral_energy::coefficients(in.side),
+      longer=!std::isfinite(q) || (q>=0 && lateral_energy::work(lateral_energy::workCoefficients(in.side,in.event_energy),
           in.rate_dps*lateral_energy::kRadPerDeg,q)>=out.request_j);
     }
     if(longer){out.valid=out.selected=false;out.reason=Reason::Invalid;return out;}
@@ -738,7 +739,8 @@ namespace detail {
 inline walking_return_energy::Decision returnAidBudget(
     const lateral_energy::Geometry& geometry,const lateral_energy::CurrentTable& current,
     const walking_return_energy::Input& in){
-  // The aid pays the local return deficit, up to half the target energy.
+  // The local event demand is independent of the later peak target. Keep
+  // its full value so a time-limited pulse reports the remaining shortfall.
   auto out=walking_energy_policy_v15::peakBudget(geometry,current,in);
   if(!out.valid || !std::isfinite(in.return_work_j) || in.return_work_j<=0){
     out.valid=out.selected=false;return out;
@@ -746,7 +748,7 @@ inline walking_return_energy::Decision returnAidBudget(
   out.available_j=0;out.effective_kinetic_j=0;out.fitted_offset_j=0;
   out.common_correction_j=out.redistribution_j=out.peak_correction_j=0;
   out.extra_energy_j=0;out.inbound_loss_proxy_j=0;
-  out.request_j=std::fmin(.5f*out.target_j,in.return_work_j);
+  out.request_j=in.event_energy?in.return_work_j:std::fmin(.5f*out.target_j,in.return_work_j);
   out.deficit_j=out.request_j;
   out.extrapolated=true;return out;
 }
@@ -764,6 +766,51 @@ inline walking_return_energy::Decision decideReturnAid(
     const walking_return_energy::Input& in){
   return detail::selectReturnAid(geometry,current,in,UINT16_MAX);
 }
+struct EventAidAllocation {
+  uint16_t aid_cap_ms=0,main_reserve_ms=0;
+};
+
+// Reserve for the later main even on the first approach, before any recorded
+// successful passage is available. The real main uses fresh state at ZERO.
+inline EventAidAllocation eventAidAllocation(const lateral_energy::Geometry& geometry,
+    const lateral_energy::CurrentTable& current,const walking_return_energy::Input& in,
+    float deceleration_dps2,uint16_t before_reversal_ms=kEnvelopeMs) {
+  EventAidAllocation out;
+  if (!in.event_energy || !before_reversal_ms || !(in.side*in.body_angle_deg<0.f) ||
+      !(deceleration_dps2>0) || !std::isfinite(deceleration_dps2)) return out;
+  const auto aid=decideReturnAid(geometry,current,in);
+  if (!aid.valid || !aid.width_ms) return out;
+  auto at_zero=in;
+  const float carry=support_transfer_plan::kCarryDps;
+  const float zero_speed_squared=in.rate_dps*in.rate_dps-2.f*deceleration_dps2*std::fabs(in.body_angle_deg);
+  at_zero.rate_dps=std::sqrt(std::fmax(carry*carry,zero_speed_squared));
+  at_zero.body_angle_deg=0;
+  at_zero.initial_current_ma=0; // No credit for an unobserved residual current.
+  const auto main=walking_return_energy::decide(geometry,current,at_zero);
+  if (!main.valid) return out;
+  const uint16_t wanted=aid.width_ms+main.width_ms;
+  if (wanted<=in.cap_ms) {
+    out.aid_cap_ms=aid.width_ms;
+  } else {
+    out.aid_cap_ms=static_cast<uint16_t>(in.cap_ms*aid.width_ms/wanted);
+    if (zero_speed_squared<0.f) {
+      // A later pulse cannot help reach its own trigger. Give the approach
+      // the work needed to reach ZERO first, up to its original event demand.
+      auto to_zero=in;
+      const float deficit=coast_motion::energyShortfall(in.side,std::fabs(in.body_angle_deg),
+                                                        in.rate_dps,0.f,deceleration_dps2);
+      to_zero.return_work_j=std::fmin(in.return_work_j,deficit);
+      const auto crossing=decideReturnAid(geometry,current,to_zero);
+      if (!crossing.valid) return {};
+      out.aid_cap_ms=std::max(out.aid_cap_ms,crossing.width_ms);
+    }
+    // When both events request time the later event retains at least one ms.
+    out.aid_cap_ms=std::min<uint16_t>(out.aid_cap_ms,in.cap_ms-1);
+  }
+  out.aid_cap_ms=std::min(out.aid_cap_ms,before_reversal_ms);
+  out.main_reserve_ms=std::min<uint16_t>(main.width_ms,in.cap_ms-out.aid_cap_ms);
+  return out;
+}
 inline walking_return_energy::Decision evaluateReturnAidWidth(
     const lateral_energy::Geometry& geometry,const lateral_energy::CurrentTable& current,
     const walking_return_energy::Input& in,uint16_t actual_width){
@@ -777,10 +824,10 @@ inline walking_return_energy::Decision evaluateReturnAidWidth(
 // During a replan the measured starting current may still be driving left.
 // Count just the modeled gain over continuing that current's zero-command
 // tail for the same interval. Both predictions use the same observed rate.
-inline float postAidCoastWork(float speed,float initial_current,uint32_t width_ms) {
+inline float postAidCoastWork(float speed,float initial_current,uint32_t width_ms,bool event_energy=false) {
   const float tau=walking_energy_policy::kCoastFallTauS;
   const float charge=-initial_current*tau*std::expm1(-.001f*width_ms/tau);
-  return lateral_energy::work(lateral_energy::coefficients(-1),speed*lateral_energy::kRadPerDeg,charge);
+  return lateral_energy::work(lateral_energy::workCoefficients(-1,event_energy),speed*lateral_energy::kRadPerDeg,charge);
 }
 inline walking_return_energy::Decision selectPostAid(const lateral_energy::Geometry& geometry,
     const lateral_energy::CurrentTable& current,const walking_return_energy::Input& in,
@@ -790,7 +837,7 @@ inline walking_return_energy::Decision selectPostAid(const lateral_energy::Geome
         gross_limit>0 && std::isfinite(gross_limit))) return Decision{};
   auto out=detail::returnAidBudget(geometry,current,in);
   if (!out.valid) return Decision{};
-  const auto c=lateral_energy::coefficients(-1);
+  const auto c=lateral_energy::workCoefficients(-1,in.event_energy);
   const float omega=in.rate_dps*lateral_energy::kRadPerDeg;
   const auto charge=[&](uint16_t w){return lateral_energy::charge(current,w,in.initial_current_ma,in.goal_current_ma);};
   const auto supported=[&](uint16_t w){
@@ -810,12 +857,12 @@ inline walking_return_energy::Decision selectPostAid(const lateral_energy::Geome
     lo=0;
     while (hi-lo>1) {
       const uint16_t mid=(lo+hi)/2;
-      const float gain=lateral_energy::work(c,omega,charge(mid))-postAidCoastWork(in.rate_dps,in.initial_current_ma,mid);
+      const float gain=lateral_energy::work(c,omega,charge(mid))-postAidCoastWork(in.rate_dps,in.initial_current_ma,mid,in.event_energy);
       if (gain<out.request_j) lo=mid; else hi=mid;
     }
   } else hi=forced;
   out=walking_energy_policy_v15::detail::atWidth(out,current,in,hi);
-  const float extra=out.predicted_work_j-postAidCoastWork(in.rate_dps,in.initial_current_ma,hi);
+  const float extra=out.predicted_work_j-postAidCoastWork(in.rate_dps,in.initial_current_ma,hi,in.event_energy);
   if (!(extra>0)) return Decision{};
   out.unmet_j=std::fmax(0.f,out.request_j-extra);
   out.saturated=out.unmet_j>walking_energy_policy_v15::kEnergyRoundoffJ;
@@ -905,7 +952,7 @@ inline MeasuredArcPriority prioritizeMeasuredArc(const lateral_energy::Geometry&
   const uint16_t available=in.cap_ms>main_reserve ? in.cap_ms-main_reserve : 0;
   auto guard=wheel;
   audit.base_ms=guard.limit(-1,rpm,true,now,available<demand.width_ms ? available : demand.width_ms);
-  const auto coeff=lateral_energy::coefficients(-1);
+  const auto coeff=lateral_energy::workCoefficients(-1,in.event_energy);
   const float omega=in.rate_dps*lateral_energy::kRadPerDeg;
   const float base_q=lateral_energy::charge(current,audit.base_ms,in.initial_current_ma,in.goal_current_ma);
   audit.base_work_j=lateral_energy::work(coeff,omega,base_q);
@@ -928,7 +975,7 @@ inline MeasuredArcPriority prioritizeMeasuredArc(const lateral_energy::Geometry&
 // unmeasured current tail. The real ZERO still re-solves from its fresh state.
 inline uint16_t mainDuration(const lateral_energy::CurrentTable& current,
     const walking_return_energy::Input& in,float speed,float work,uint16_t cap) {
-  const auto c=lateral_energy::coefficients(-1);
+  const auto c=lateral_energy::workCoefficients(-1,in.event_energy);
   const float q=lateral_energy::requiredCharge(c,speed*lateral_energy::kRadPerDeg,work);
   const float initial=std::fmin(0.f,in.initial_current_ma);
   if (!cap || !(q>0 && q<=c.charge_max_mAs) ||
@@ -958,12 +1005,12 @@ inline Audit planPostAidPassage(const MainPassages& passages,uint32_t departure,
         std::isfinite(in.goal_current_ma) && guarded_width>1 && guarded_width<=in.cap_ms &&
         guarded_width<=envelope && envelope<=half_cycle_energy_budget::kEnvelopeMs)) return best;
 
-  const auto coeff=lateral_energy::coefficients(-1);
+  const auto coeff=lateral_energy::workCoefficients(-1,in.event_energy);
   const float omega=in.rate_dps*lateral_energy::kRadPerDeg;
   const auto net_work=[&](uint16_t ms) {
     const float q=lateral_energy::charge(current,ms,in.initial_current_ma,in.goal_current_ma);
     return lateral_energy::work(coeff,omega,q)-
-        half_cycle_energy_budget::postAidCoastWork(in.rate_dps,in.initial_current_ma,ms);
+        half_cycle_energy_budget::postAidCoastWork(in.rate_dps,in.initial_current_ma,ms,in.event_energy);
   };
   const float q=lateral_energy::charge(current,guarded_width,in.initial_current_ma,in.goal_current_ma);
   if (!(q>0 && q<=coeff.charge_max_mAs && lateral_energy::work(coeff,omega,q)<=gross_limit_j)) return best;

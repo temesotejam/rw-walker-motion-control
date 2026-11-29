@@ -24,6 +24,8 @@ fixture = '#include "export_protocol.h"\n#include "foot_fast_policy.h"\n#if WALK
 marker = 'class ExperimentRunner {public:\n'
 assert fixture.count(marker) == 1
 fixture = fixture.replace(marker, marker + r'''
+  bool event_profile=false;
+  bool isEventEnergyProfile() const { return event_profile; }
 #if WALKING_SMALL_STEP_AB
   bool baseline=false;
   bool smallStepBaselineSelected() const { return baseline; }
@@ -36,7 +38,7 @@ fixture = fixture.replace(marker, marker + r'''
   bool transfer_recheck=false;
   bool isLeftTransferCarryProfile() const { return transfer_carry; }
   bool isTransferPriorityProfile() const { return transfer_carry; }
-  bool isRecoveryWalkingProfile() const { return transfer_carry; }
+  bool isRecoveryWalkingProfile() const { return event_profile || transfer_carry; }
   bool isTransferRecheckProfile() const { return transfer_recheck; }
   bool isContinuationPriorityProfile() const { return transfer_carry; }
   bool returnPredictionTrialSelected() const { return prediction_trial || transfer_carry; }
@@ -204,41 +206,84 @@ fixture = fixture.replace('const bool small_step=false;', '''
   runner.prediction_trial=argc>1 && std::string(argv[1])=="prediction";
   runner.transfer_carry=!runner.baseline && !runner.history_trial && !runner.prediction_trial;
   runner.transfer_recheck=runner.transfer_carry && !(argc>1 && std::string(argv[1])=="post-aid-v6");
+#if WALKING_EVENT_ENERGY
+  runner.event_profile=runner.transfer_recheck;
+  if (runner.event_profile) runner.transfer_carry=runner.transfer_recheck=false;
+#endif
 #endif
 #endif
   const bool small_step=argc>1 && std::string(argv[1])=="small-step";''')
 fixture = fixture.replace('const bool return_energy_mode=true;', 'const bool return_energy_mode=!small_step;')
 fixture = fixture.replace('early_energy_mode=EARLY_ENERGY_MAIN;', 'early_energy_mode=EARLY_ENERGY_MAIN && !small_step;')
 profile_line = next(line for line in logger.splitlines() if 'String(walking_trial::name(walking_profile_))' in line)
-profile_flags = logger.split('  const bool transfer_recheck =', 1)[1].split('#if WALKING_SMALL_STEP_AB', 1)[0]
+profile_flags = logger.split('  const bool event_energy =', 1)[1].split('#if WALKING_SMALL_STEP_AB', 1)[0]
 fixture = fixture.replace('json+="{";', 'json+="{";\n#if WALKING_SMALL_STEP_AB\n'
                           '  auto walking_profile_=small_step ? walking_trial::Profile::SmallStep : walking_trial::forRun(true,8.f,0.f);\n'
                           '#if WALKING_RETURN_HISTORY\n  if(runner.history_trial) walking_profile_=walking_trial::Profile::CarryHistory;\n#endif\n'
                           '#if WALKING_RETURN_HISTORY\n  if(runner.prediction_trial) walking_profile_=walking_trial::Profile::ReturnPrediction;\n#endif\n'
                           '  if(argc>1 && std::string(argv[1])=="post-aid-v6") walking_profile_=walking_trial::Profile::LeftTransferCarryV6;\n'
                           + profile_line + '\n#endif\n'
-                          '#if WALKING_SMALL_STEP_AB\n  const bool transfer_recheck =' + profile_flags +
-                          '#else\n  const bool post_aid_recheck=false, continuation_recheck=false, recovery_walk=false, transfer_recheck=false;\n#endif\n')
+                          '#if WALKING_SMALL_STEP_AB\n  const bool event_energy =' + profile_flags +
+                          '#else\n  const bool post_aid_recheck=false, continuation_recheck=false, recovery_walk=false, transfer_recheck=false, event_energy=false;\n#endif\n')
 with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
     temp = Path(folder)
     (temp / 'test.cpp').write_text(fixture, encoding='utf8')
     previous_rows = {}
-    for admission, carry, turn, arrival in [(False,False,False,False), (True,False,False,False),
-                                           (True,True,False,False), (True,True,True,False),
-                                           (True,True,True,True)]:
+    for admission, carry, turn, arrival, event in [(False,False,False,False,False), (True,False,False,False,False),
+                                                  (True,True,False,False,False), (True,True,True,False,False),
+                                                  (True,True,True,True,False), (True,True,True,True,True)]:
         exe = temp / ('v19.exe' if admission else 'v18.exe')
         subprocess.run(['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror'] + flags +
                        ['-DWALKING_ADMISSION_V19=' + str(int(admission)), '-DSUPPORT_TRANSFER_CARRY2=' + str(int(carry)),
                         '-DWALKING_TURN_OBSERVER=' + str(int(turn)), '-DSUPPORT_TRANSFER_ARC_FEEDBACK=' + str(int(turn)),
                         '-DSUPPORT_TRANSFER_STALL_V3=' + str(int(turn)),
                         '-DWALKING_SMALL_STEP_AB=' + str(int(turn)),
-                        '-DWALKING_RIGHT_ARRIVAL=' + str(int(arrival)),
+                        '-DWALKING_RIGHT_ARRIVAL=' + str(int(arrival)), '-DWALKING_EVENT_ENERGY=' + str(int(event)),
                         '-DSUPPORT_TRANSFER_V39=' + str(int(arrival)),
                         '-DFOOT_LOW_LATENCY_V20=' + str(int(arrival)),
                         '-DFOOT_STABLE40_V36=' + str(int(arrival)),
                         '-DWALKING_RETURN_HISTORY=' + str(int(arrival)), '-DWALKING_RECOVERY_V6=' + str(int(arrival)),
                         '-I' + str(ROOT / 'test/fixtures/arduino'),
                         '-I' + str(ROOT / 'src'), str(temp / 'test.cpp'), '-o', str(exe)], check=True)
+        if event:
+            # Exercise walk8 at comparable PSRAM occupancy to a large recorded run.
+            first_crc, first, retry_crc, retry = subprocess.check_output(
+                [str(exe), 'mixed-first', '954133']).splitlines()
+            assert first == retry and int(first_crc) == int(retry_crc) == zlib.crc32(retry)
+            packed = parse(retry)
+            assert packed['walking_energy']['control_math_revision'] == 3
+            rwlog = temp / 'event_energy_v1.rwlog'
+            write_fixture(rwlog, packed)
+            data = rwlog.read_bytes()
+            assert converter.verify_crc(data, converter.parse_header(data))
+            decoded = temp / 'walk8'
+            converter.convert(rwlog, decoded)
+            with (decoded / 'walking_energy.csv').open(newline='', encoding='utf8') as stream:
+                exported = list(csv.DictReader(stream))
+            assert len(exported) == 7 and exported[0]['arc_approach_cap_ms'] == ''
+            assert float(exported[1]['arc_response_window_ms']) == 21.5
+            assert exported[1]['arc_main_reserve_ms'] == '50'
+            print(f'walk8: sealed {len(retry)} bytes, retry identical, RWLOG CRC and arc CSV fields verified')
+            # Exercise the current model's production RWLOG serializer at both empty and nonempty counts.
+            for mode, expected in [('', 7), ('empty', 0)]:
+                payload = subprocess.check_output([str(exe)] + ([mode] if mode else []))
+                raw, _ = map(parse, payload.splitlines())
+                model = raw['walking_energy']
+                assert raw['walking_profile'] == 'event_energy_v1'
+                assert model['control_math_revision'] == 3 and model['total'] == expected
+                assert raw['energy_model'] == raw['wheel_work_model_revision'] == model['selector_revision'] == 'event_energy_v1'
+                assert raw['early_energy_main']['active'] is False
+                assert all(e['free_model_revision'] == 'event_energy_v1' for e in raw['event_revision_checks'] if e['branch'] == 24)
+                assert 'bidirectional_receiving_arc' in raw['foot_timing']['policy']
+                assert raw['energy_admission']['fresh_foot_return_aid']
+                assert 'kappa*abs(omega_rad)*Q_As' in raw['lateral_energy_formula']
+                assert 'fixed_coast_plus_rate_charge' in raw['energy_control_autonomous_free_model']
+                expanded = converter.expand_tables(raw)['walking_energy']
+                assert len(expanded['records']) == expected
+                for aid in expanded['arc_aids']:
+                    assert set(aid) == {'row_index', 'arc_main_reserve_ms', 'arc_approach_cap_ms', 'arc_response_window_ms',
+                                        'arc_predicted_transfer_ms', 'arc_predicted_terminal_deg'}
+            continue
         if arrival:
             # Prior firmware failed at exactly byte 967452 with these synthetic
             # prefixes. Their size represents preceding sensor metadata.

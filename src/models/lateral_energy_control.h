@@ -24,6 +24,18 @@ static inline RW_SPEED_CODE Coefficients coefficients(int8_t side) {
     ? Coefficients{-.0002019364753f,.0007317420955f,.01259279858f,.5522071518f,17.9508f,92.2064f,13.27138f}
     : Coefficients{-.0002180822115f,.0009189896078f,.03889674250f,.2578004825f,35.7375f,91.4938f,12.83679f};
 }
+// Walking ZERO-to-peak fit with the independently measured coast baseline held
+// fixed. k converts body rate times excitation charge to incremental arrival J.
+// Its rate and charge bounds describe the observed pulses, not motor limits.
+constexpr float kEventWorkPerOmegaQ = .0342528834f;
+constexpr float kEventMinChargeMAs = .352383703f;
+static inline RW_SPEED_CODE Coefficients workCoefficients(int8_t side,bool event_energy) {
+  if (!event_energy) return coefficients(side);
+  return {0.f,0.f,kEventWorkPerOmegaQ,0.f,7.822225571f,44.548332214f,17.34774971f};
+}
+static inline RW_SPEED_CODE bool chargeSupported(const Coefficients& c,float q,bool event_energy) {
+  return (q==0 || q>=(event_energy?kEventMinChargeMAs:0.f)) && q<=c.charge_max_mAs;
+}
 static inline RW_SPEED_CODE float freeEnergy(const Coefficients& c,float omega) {
   return std::fmax(0.f,c.free_omega2*omega*omega+c.free_offset_j);
 }
@@ -38,6 +50,7 @@ static inline RW_SPEED_CODE float requiredCharge(const Coefficients& c,float ome
       c.work_omega_q<0 || c.work_q2<0) return NAN;
   if (energy<=0) return 0;
   const float a=c.work_omega_q*omega;
+  if (c.work_q2==0.f) return a>0.f ? 1000.f*energy/a : NAN;
   const float root=std::sqrt(a*a+4.f*c.work_q2*energy);
   const float denominator=a+root;
   return denominator>0 ? 2000.f*energy/denominator : NAN;

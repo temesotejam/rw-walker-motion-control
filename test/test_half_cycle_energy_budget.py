@@ -105,7 +105,101 @@ int main(){
   const auto c=energy_pulse_completion::evaluate(x);
   assert(c.valid && c.q_mas<0 && !c.work_valid && std::isnan(c.work_j));
   assert(c.current_end_ma>0);}
- std::cout<<"v18 half-cycle budget: one aid/main, reservations/actual elapsed, late/short stops, explicit-J inverse, signed current PASS\n";
+ // Single walking work scale on both sides, for ordinary pulses, guarded
+ // widths, approach aid and its actual-duration completion.
+ for(int side:{-1,1}) {
+  auto x=in;x.event_energy=true;x.side=side;x.body_angle_deg=0;x.rate_dps=25;
+  x.initial_current_ma=0;x.target_deg=8;
+  x.previous_peak_deg=NAN;x.same_side_peak_deg=20;x.arrival_bias_j=.01f;x.extra_energy_j=.01f;
+  const auto main=walking_return_energy::decide(g,table,x);
+  assert(main.valid && main.peak_correction_j==0 && main.extra_energy_j==0);
+  const auto fit=lateral_energy::workCoefficients(side,true);
+  for(float rate:{7.822225571f,44.548332214f}) {
+   auto edge=x;edge.rate_dps=rate;
+   assert(walking_return_energy::decide(g,table,edge).work_rate_supported);
+   edge.rate_dps=std::nextafter(rate,rate<10.f?0.f:INFINITY);
+   assert(!walking_return_energy::decide(g,table,edge).work_rate_supported);
+  }
+  for(float q:{.352383703f,17.34774971f}) {
+   assert(lateral_energy::chargeSupported(fit,q,true));
+   assert(!lateral_energy::chargeSupported(fit,std::nextafter(q,q<1.f?0.f:INFINITY),true));
+  }
+  assert(close(main.available_j,main.potential_j+main.effective_kinetic_j+main.fitted_offset_j));
+  assert(close(main.request_j,std::fmax(0.f,main.target_j-main.available_j)));
+  for(unsigned width=1;width<=main.width_ms;++width) {
+   const auto guarded=walking_return_energy::evaluateWidth(g,table,x,width);
+   const float q=lateral_energy::charge(table,width,0,x.goal_current_ma);
+   const float w=.0342528834f*x.rate_dps*lateral_energy::kRadPerDeg*q*.001f;
+   assert(guarded.valid && close(guarded.predicted_work_j,w));
+   assert(close(guarded.predicted_arrival_j,guarded.available_j+w));
+   assert(close(guarded.unmet_j,std::fmax(0.f,guarded.request_j-w)));
+   if (width<main.width_ms) assert(w<main.request_j);
+   energy_pulse_completion::Input e;e.side=side;e.rate_dps=x.rate_dps;
+   e.event_energy=true;e.initial_current_ma=0;e.goal_current_ma=x.goal_current_ma;
+   e.tau_s=table.tau;e.available_j=guarded.available_j;e.request_j=guarded.request_j;
+   e.planned_ms=width;e.actual_elapsed_ms=width;
+   const auto done=energy_pulse_completion::evaluate(e);
+   assert(done.work_valid && close(done.work_j,w) && close(done.unmet_j,guarded.unmet_j));
+  }
+  x.body_angle_deg=-side*1.f;x.return_work_j=.0001f;
+  const auto a=b::decideReturnAid(g,table,x);
+  assert(a.valid && close(a.request_j,x.return_work_j));
+  assert(close(a.predicted_work_j,.0342528834f*x.rate_dps*lateral_energy::kRadPerDeg*a.q_mas*.001f));
+  // A cold-start approach with no history receives a share of the time; the
+  // later main also keeps a positive share when the envelope is too small.
+  x.cap_ms=20;
+  const auto shared=b::eventAidAllocation(g,table,x,40);
+  assert(shared.aid_cap_ms==10 && shared.main_reserve_ms==10); // coast reaches ZERO
+  assert(shared.aid_cap_ms+shared.main_reserve_ms==x.cap_ms);
+  x.cap_ms=1;
+  const auto tiny=b::eventAidAllocation(g,table,x,40);
+  assert(tiny.aid_cap_ms==0 && tiny.main_reserve_ms==1);
+  x.cap_ms=20;x.return_work_j=main.target_j;
+  const auto limited=b::evaluateReturnAidWidth(g,table,x,10);
+  assert(limited.valid && limited.saturated && close(limited.request_j,x.return_work_j));
+  assert(close(limited.unmet_j,x.return_work_j-limited.predicted_work_j));
+  energy_pulse_completion::Input actual;actual.side=side;actual.rate_dps=x.rate_dps;
+  actual.initial_current_ma=0;actual.goal_current_ma=x.goal_current_ma;actual.tau_s=table.tau;
+  actual.available_j=0;actual.request_j=x.return_work_j;actual.planned_ms=10;actual.actual_elapsed_ms=8;
+  actual.event_energy=true;
+  const auto short_stop=energy_pulse_completion::evaluate(actual);
+  assert(short_stop.work_valid && short_stop.unmet_j>limited.unmet_j);
+  assert(close(short_stop.unmet_j,x.return_work_j-short_stop.work_j));
+  x.target_deg=2;x.rate_dps=32;x.return_work_j=.00001f;x.cap_ms=80;
+  const auto ample=b::eventAidAllocation(g,table,x,15);
+  assert(ample.aid_cap_ms==b::decideReturnAid(g,table,x).width_ms && ample.main_reserve_ms==0);
+  assert(ample.aid_cap_ms+ample.main_reserve_ms<x.cap_ms);
+  // Terminal approach snapshots from runs 64352791 and 72996579.
+  // Both were rightward. Also exercise the mirrored sign and its own J scale.
+  for(int run:{0,1}) {
+   auto terminal=x;
+   terminal.cap_ms=80;terminal.body_angle_deg=-side*(run?8.510f:7.430f);
+   terminal.rate_dps=run?20.232f:15.570f;
+   terminal.goal_current_ma=run?339.51f:342.72f;
+   terminal.initial_current_ma=run?-7.714083f:-10.136116f;
+   terminal.target_deg=lateral_energy::angle(g,.000733424f);
+   terminal.return_work_j=run?.000378733f:.000379538f;
+   const float distance=run?1.03f:.57f;
+   const float loss=terminal.rate_dps*terminal.rate_dps/(2.f*distance);
+   const uint16_t live_cap=run?80:68;
+   const auto moment=b::eventAidAllocation(g,table,terminal,loss,live_cap);
+   const uint16_t expected_aid=run?(side>0?79:78):68;
+   assert(moment.aid_cap_ms==expected_aid && moment.main_reserve_ms==80-expected_aid);
+   auto with_cap=terminal;with_cap.cap_ms=moment.aid_cap_ms;
+   const auto sent=b::decideReturnAid(g,table,with_cap);
+   const auto proportional=b::evaluateReturnAidWidth(g,table,terminal,40);
+   assert(sent.valid && proportional.valid && sent.predicted_work_j>proportional.predicted_work_j && sent.unmet_j>0);
+   assert(b::eventAidAllocation(g,table,terminal,loss,0).aid_cap_ms==0);
+   terminal.cap_ms=1;terminal.initial_current_ma=0;
+   const auto last=b::eventAidAllocation(g,table,terminal,loss,live_cap);
+   assert(last.aid_cap_ms==0 && last.main_reserve_ms==1);
+   terminal.rate_dps=0;
+   assert(b::eventAidAllocation(g,table,terminal,loss,live_cap).aid_cap_ms==0);
+   terminal.rate_dps=1;terminal.goal_current_ma=0;
+   assert(!b::decideReturnAid(g,table,terminal).valid);
+  }
+ }
+ std::cout<<"half-cycle budget, signed pulse work, event allocation and actual completion PASS\n";
 }
 '''
 

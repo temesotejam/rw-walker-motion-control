@@ -9,8 +9,9 @@ const path = require('node:path');
 const { crc32 } = require('node:zlib');
 
 const origin = 'http://192.168.4.1';
-const optimizedBuild = 'walking-support-transfer-v39-walk7-logfix1-measure-bench';
-const build = process.env.RWLOG_BENCH_BUILD || optimizedBuild;
+const currentBuild = 'walking-support-transfer-v39-walk8-energy1-measure-bench';
+const build = process.env.RWLOG_BENCH_BUILD || currentBuild;
+const optimizedTransfer = build === currentBuild || build === 'walking-support-transfer-v39-walk7-logfix1-measure-bench';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const allowedGets = new Set(['/', '/status.json', '/export/manifest', '/export/chunk']);
 const allowedPosts = new Set(['/bench/replay', '/clear', '/export/prepare', '/export/pause', '/export/complete']);
@@ -18,7 +19,7 @@ const allowedPosts = new Set(['/bench/replay', '/clear', '/export/prepare', '/ex
 async function main() {
   const [source, directory, countText = '3', ...extra] = process.argv.slice(2);
   const count = Number(countText);
-  assert.match(build, /^walking-support-transfer-v39-walk7(?:-logfix[0-9]+)?-measure-bench$/);
+  assert.match(build, /^walking-support-transfer-v39-(?:walk7(?:-logfix[0-9]+)?|walk8-energy1)-measure-bench$/);
   if (!source || !directory || !Number.isInteger(count) || count < 0 || count > 50 || (!count && !extra.length) ||
       new Set(extra).size !== extra.length || extra.some(s => !['--interrupt', '--reload', '--observer'].includes(s))) {
     throw Error('Usage: node replay_transfer.cjs <source.rwlog> <new-output-directory> [clean-run-count] [--interrupt] [--reload] [--observer]');
@@ -109,7 +110,7 @@ async function main() {
           return route.continue();
         }
         if (url.origin === origin && req.method() === 'POST' && p === '/clear' &&
-            allowObserverClear && identified && build === optimizedBuild && readingChunks) {
+            allowObserverClear && identified && optimizedTransfer && readingChunks) {
           allowObserverClear = false;
           return route.continue();
         }
@@ -165,7 +166,7 @@ async function main() {
       resumingReload = false;
       run = { cycle: n + 1, scenario, interrupt: scenario === 'interrupt',
         httpFailures: [], statusRoutesBetweenChunks: [], before: await states() };
-      const firstBootRun = build === optimizedBuild && run.before.run === 0;
+      const firstBootRun = optimizedTransfer && run.before.run === 0;
       if (firstBootRun) assert.equal(run.before.hotScratchInternal, true, 'Expected internal scratch before the first run');
       if (scenario === 'observer') {
         run.observerStatusRequests = 0;
@@ -236,7 +237,7 @@ async function main() {
         { build, boot: initial.boot, id: expectedId }, { timeout: 35000 });
         run.finishedPage.statusReadySeconds = (Date.now() - started) / 1000;
         run.finishedPage.state = await states(observer);
-        if (build === optimizedBuild) {
+        if (optimizedTransfer) {
           assert.equal(run.finishedPage.state.rowCacheReady, true);
           assert.equal(run.finishedPage.state.rowCacheInternal, false);
           assert.equal(run.finishedPage.state.hotScratchInternal, false);
@@ -252,7 +253,7 @@ async function main() {
       await page.locator('#download').click();
       run.stage = 'downloading';
       save();
-      if (scenario === 'observer' && build === optimizedBuild) {
+      if (scenario === 'observer' && optimizedTransfer) {
         // Protect a live log only on the patched, motor-free fixture. Baseline
         // firmware would accept Clear and destroy the unfinished trial.
         await page.waitForFunction(bytes => transferDiagnostic?.confirmed_bytes >= bytes / 4,

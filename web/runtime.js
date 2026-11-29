@@ -107,6 +107,7 @@ function supportTransferTrial(s) {
   return /^walking-support-transfer-v39(?:-|$)/.test(s?.diagnostic_build_id || '');
 }
 function walkingRelease(s) {
+  if (s?.diagnostic_build_id === 'walking-support-transfer-v39-walk8-energy1') return 8;
   const match = /^walking-support-transfer-v39-walk([1-7])(?:-logfix[1-9][0-9]*)?$/.exec(s?.diagnostic_build_id || '');
   return match ? Number(match[1]) : 0;
 }
@@ -255,6 +256,7 @@ function renderOffline() {
       : `開始要求：負側ブレーキ上限 ${requestedBrakeMaxMs} ms`;
   $('run-model').textContent = requestedEnergyModel === 'bridge'
     ? '開始要求：旧到達角予測をエネルギーに換算（逆入力なし）'
+    : walking && walkingRelease(latest) === 8 ? '開始要求：左右とも次の支持までに不足する仕事を見積もります。'
     : walking ? '開始要求：左支持に移った後も揺れが続くよう、補助する仕事を見積もります。'
     : requestedEnergyModel === 'work_control' && requestedTargetDeg === 8 && walkingTransferTrial()
       ? walkingAdmissionTrial() ? '開始要求：前倒し候補のモデル支持を確認し、範囲外はZEROで再評価。前後の持続逸脱では入力停止'
@@ -359,7 +361,9 @@ function render(s) {
   renderGaitTurn(s.gait_turn);
   if (singleWalkingBuild(s)) {
     $('work-title').textContent = '歩行のエネルギー制御';
-    $('work-description').textContent = walkingRelease(s) >= 6
+    $('work-description').textContent = walkingRelease(s) === 8
+      ? '左右それぞれで足角度と胴体の減速から次の支持までに必要な仕事を見積もります。測定は30秒です。片側に傾いて静止すると、自動で揺り戻す場合があります。'
+      : walkingRelease(s) >= 6
       ? '足角度と胴体の減速から左足に支持が移るための入力を選びます。30秒の測定中、片側に傾いて静止すると、自動で揺り戻す場合があります。'
       : '足角度と胴体の減速を使い、左足に支持が移った後に必要な仕事を見積もって、戻りを補助します。';
   } else if (walkingAdmissionTrial(s)) {
@@ -541,7 +545,7 @@ async function refreshStatus(force) {
       setOffline(0);
       $('connection').textContent = '接続中 · 測定状態を自動更新';
       $('state').textContent = s.state;
-      $('work-start-status').textContent = ['left_transfer_carry_v1', 'left_transfer_carry_v2', 'left_transfer_carry_v3', 'left_transfer_carry_v4', 'left_transfer_carry_v5', 'left_transfer_carry_v6', 'left_transfer_carry_v7'].includes(s.walking_profile) ? '歩行測定中です。' : '測定中です。';
+      $('work-start-status').textContent = ['left_transfer_carry_v1', 'left_transfer_carry_v2', 'left_transfer_carry_v3', 'left_transfer_carry_v4', 'left_transfer_carry_v5', 'left_transfer_carry_v6', 'left_transfer_carry_v7', 'event_energy_v1'].includes(s.walking_profile) ? '歩行測定中です。' : '測定中です。';
       renderWalkingProfile(s.walking_profile);
       $('remaining').textContent = format(s.remaining_ms / 1000, 1) + ' s';
       $('pitch').textContent = format(s.pitch_deg) + '°';
@@ -620,6 +624,9 @@ function renderWalkingProfile(profile) {
     $('run-model').textContent = '次のピークに必要な仕事から通電幅を選びます。';
     $('run-brake').textContent = '前倒し入力は最長15 msです。';
     $('run-adaptation').textContent = '左右のピークをエネルギー計算に使います。';
+  } else if (profile === 'event_energy_v1') {
+    $('run-model').textContent = '左右それぞれで、次の支持までに不足する仕事から通電時間を決めます。';
+    $('run-percent').textContent = '足角度と胴体の減速を使い、中心通過時に残りの仕事を計算します。';
   } else if (profile === 'left_transfer_carry_v6' || profile === 'left_transfer_carry_v7') {
     $('run-model').textContent = profile === 'left_transfer_carry_v7'
       ? '追加通電は観測した減速と残留電流から決め、次の支持へ移るための通電時間も見積もります。'

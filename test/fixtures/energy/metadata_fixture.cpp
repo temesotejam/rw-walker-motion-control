@@ -9,7 +9,7 @@ namespace active_energy=walking_energy_policy_v15;
 namespace active_energy=walking_energy_policy;
 #endif
 
-String eventRevisions(unsigned branch,bool coast){
+String eventRevisions(unsigned branch,bool coast,bool event_energy){
   struct Event {unsigned work_control_branch;float maximum_input_work_j;} e{branch,.000045678f};
   const bool work_event=branch!=0,inverse_event=false,energy_bridge_enabled_=true;
   const unsigned control_target_cdeg_=800;
@@ -96,7 +96,7 @@ int main(int argc,char** argv){
 
   for(unsigned branch:{0u,15u,19u,20u,21u,22u,23u})for(bool coast:{false,true}){
     if(branch!=0 || coast)json+=",";
-    json+=eventRevisions(branch,coast);
+    json+=eventRevisions(branch,coast,event_energy);
   }
   json+="],";
   json+="\"sentinel\":0";

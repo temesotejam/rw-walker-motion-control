@@ -455,7 +455,7 @@ namespace return_observation_policy {
 enum class Evidence : uint8_t {
   Unavailable=0, ObservedShape=1, RecognitionDropout=2, RangeRejected=3,
   ObservedUnseparated=4, MeasuredArcShortfall=5, PredictedArcShortfall=6, PostAidShortfall=7,
-  ContinuationShortfall=8, RecheckedShortfall=9
+  ContinuationShortfall=8, RecheckedShortfall=9, ImuCenterShortfall=10
 };
 inline bool targetsReceivingArc(Evidence reason) {
   return reason==Evidence::ContinuationShortfall || reason==Evidence::RecheckedShortfall;
@@ -488,6 +488,7 @@ struct Input {
   const periodic_foot::Packet* periodic=nullptr;
   float fore_aft_deg=NAN, periodic_acceleration_dps2=NAN;
   bool predict_left_return=false;
+  bool event_energy=false;
   float current_rise_tau_s=NAN;
   float current_goal_ma=NAN;
   uint32_t current_age_us=UINT32_MAX;
@@ -693,6 +694,7 @@ class Observer {
 #if SUPPORT_TRANSFER_STALL_V3
       arc_confirming_=false;
       approaching_gap_=NAN;
+      approach_={};
 #endif
       clearMotion();return out;
     }
@@ -703,7 +705,9 @@ class Observer {
     else if(out.evidence==Evidence::ObservedShape || out.evidence==Evidence::ObservedUnseparated)range_rejected_=false;
     out.range_veto=range_rejected_;
 #if SUPPORT_TRANSFER_STALL_V3
-    const auto arc=observeSmallArc(in,out.evidence);
+    if (in.event_energy && in.sample_us && in.sample_us==event_sample_us_) return out;
+    if (in.event_energy) event_sample_us_=in.sample_us;
+    const auto arc=in.event_energy?observeReceivingArc(in,out):observeSmallArc(in,out.evidence);
     if (arc.selected) return arc;
 #endif
 
@@ -717,12 +721,22 @@ class Observer {
     }
     // Unique fresh IMU samples only. Both delivery and acquisition gaps reset
     // the derivative; a camera dropout alone does not reset this history.
-    if(!anchor_sample_us_ || in.now<=last_ms_ || in.now-last_ms_>10u ||
-       in.sample_us<=last_sample_us_ || in.sample_us-last_sample_us_>10000u) {
+    bool same_delivery=in.now==last_ms_;
+#if SUPPORT_TRANSFER_STALL_V3
+    if (in.event_energy) same_delivery=false; // Distinct acquisitions may have the same millisecond stamp.
+#endif
+    if(!anchor_sample_us_ || in.now<last_ms_ || same_delivery || in.now-last_ms_>10u ||
+       in.sample_us==last_sample_us_ || in.sample_us-last_sample_us_>10000u) {
       clearMotion();anchor_sample_us_=last_sample_us_=in.sample_us;
       last_ms_=in.now;anchor_speed_=speed;return out;
     }
     last_ms_=in.now;last_sample_us_=in.sample_us;
+#if SUPPORT_TRANSFER_STALL_V3
+    if (in.event_energy) {
+      acceleration_=rollingDeceleration(in.sample_us,speed,out.deceleration_span_ms);
+      if (!eventFootAge(in,out)) {clearPending();return out;}
+    } else
+#endif
     if(in.sample_us-anchor_sample_us_>=20000u) {
       const uint32_t span=in.sample_us-anchor_sample_us_;
       const float loss=anchor_speed_-speed;
@@ -734,9 +748,16 @@ class Observer {
       }else {strong_span_us_=0;strong_speed_loss_=0;strong_windows_=0;}
     }
     out.deceleration_dps2=acceleration_;
-    out.deceleration_span_ms=strong_span_us_/1000u;
+#if SUPPORT_TRANSFER_STALL_V3
+    if (!in.event_energy)
+#endif
+      out.deceleration_span_ms=strong_span_us_/1000u;
     const bool dropout=out.evidence==Evidence::RecognitionDropout;
-    const bool observed=out.evidence==Evidence::ObservedShape;
+    const bool observed=out.evidence==Evidence::ObservedShape
+#if SUPPORT_TRANSFER_STALL_V3
+        || (in.event_energy && out.evidence==Evidence::ObservedUnseparated)
+#endif
+        ;
     if((!dropout && !observed) || (dropout && range_rejected_) ||
        acceleration_<(dropout?60.f:40.f)) {clearPending();return out;}
     out.stopping_distance_deg=coast_motion::stoppingDistanceDeg(speed,acceleration_);
@@ -744,16 +765,142 @@ class Observer {
        (dropout && (strong_windows_<2 || strong_span_us_<40000u || strong_speed_loss_<4.f))) {
       clearPending();return out;
     }
-    if(pending_evidence_!=out.evidence || !pending_ms_) {
-      pending_evidence_=out.evidence;pending_ms_=in.now;
+#if SUPPORT_TRANSFER_STALL_V3
+    if (in.event_energy) {
+      // The IMU can resolve a new slowdown between two 40 Hz foot packets.
+      // A persistent projected stall before ZERO is a necessary waypoint
+      // failure even when the receiving foot is still higher.
+      if (!pending_start_) pending_start_=in.sample_us;
+      if (in.sample_us-pending_start_<6000) return out;
+      const int next=-in.side;
+      const auto& p=*in.periodic;
+      const float left=p.left.estimated,right=p.right.estimated;
+      const float gap=next*support_transfer_plan::supportGap(left,right,in.fore_aft_deg,in.angle_deg);
+      const float terminal=gap>=0 ? support_transfer_plan::arcEntryDeg(next,(next>0?right:left)+in.fore_aft_deg) : 0.f;
+      out.evidence=gap>=0?Evidence::MeasuredArcShortfall:Evidence::ImuCenterShortfall;
+      out.terminal_deg=terminal;
+      out.predicted_transfer_ms=gap>=0?0.f:NAN;
+      return eventShortfall(in,out,speed,acceleration_,acceleration_);
+    }
+#endif
+    if(pending_evidence_!=out.evidence || !pending_start_) {
+      pending_evidence_=out.evidence;pending_start_=in.now;
     }
     const float requested=coast_motion::energyShortfall(-in.side,distance,speed,0.f,acceleration_);
     out.request_j=std::fmin((dropout?.25f:.5f)*in.target_j,std::fmax(0.f,requested));
-    out.selected=out.request_j>0 && in.now-pending_ms_>=(dropout?12u:6u);
+    out.selected=out.request_j>0 && in.now-pending_start_>=(dropout?12u:6u);
     return out;
   }
  private:
 #if SUPPORT_TRANSFER_STALL_V3
+  struct ApproachSample {
+    uint32_t packet,imu_us;
+    uint64_t slot_us,image_us;
+    float angle,speed,deceleration,gap_mm;
+  } approach_{};
+  uint32_t event_sample_us_=0;
+
+  // Re-evaluate a roughly 20 ms gyro slope on every control tick. Keeping
+  // one sample per 4 ms covers 25 ms in seven slots, independent of camera
+  // cadence or the phase of the old nonoverlapping derivative windows.
+  struct GyroSample {uint32_t us;float speed;} gyro_[7]{};
+  uint8_t head_=0,count_=0;
+  float rollingDeceleration(uint32_t us,float speed,uint32_t& span_ms) {
+    while (count_ && us-gyro_[head_].us>25000) {head_=(head_+1)%7;--count_;}
+    const uint32_t span=count_?us-gyro_[head_].us:0;
+    span_ms=span/1000;
+    const float decel=span>=18000?(gyro_[head_].speed-speed)/(span*1.e-6f):0.f;
+    if (!count_ || us-gyro_[(head_+count_-1)%7].us>=4000) {
+      gyro_[(head_+count_)%7]={us,speed};++count_;
+    }
+    return decel;
+  }
+
+  static bool eventFootAge(const Input& in,Choice& out) {
+    const auto* p=in.periodic;
+    if (!p || (out.evidence!=Evidence::ObservedShape && out.evidence!=Evidence::ObservedUnseparated) ||
+        !(std::fabs(in.fore_aft_deg)<=10 && std::fabs(p->left.estimated)<=20 && std::fabs(p->right.estimated)<=20) ||
+        !p->left.sequence || !p->left.image_us || in.foot.image_us<p->left.image_us) return false;
+    const uint32_t since_publish=in.sample_us+in.sample_age_us-static_cast<uint32_t>(p->published_us);
+    const uint64_t now=p->published_us+since_publish;
+    if (!periodic_foot::matchesPair(*p,now,p->left.sequence,p->left.image_us)) return false;
+    out.foot_age_ms=static_cast<uint32_t>((now-p->left.image_us)/1000);
+    return true;
+  }
+
+  static Choice eventShortfall(const Input& in,Choice out,float speed,float loss,float stop_decel) {
+    constexpr float dispatch_s=.005f;
+    const float until_stop=speed/stop_decel;
+    const float response=dispatch_s+in.current_rise_tau_s;
+    if (!(in.current_rise_tau_s>0 && until_stop>response)) return out;
+    const float remaining=-in.side*(out.terminal_deg-in.angle_deg);
+    out.request_j=coast_motion::energyShortfall(-in.side,remaining,speed,support_transfer_plan::kCarryDps,loss);
+    out.selected=out.request_j>0;
+    out.deceleration_dps2=loss;
+    out.stopping_distance_deg=coast_motion::stoppingDistanceDeg(speed,loss);
+    out.response_window_ms=1000.f*response;
+    out.loss_cap_ms=static_cast<uint16_t>(std::fmin(1000.f*(until_stop-dispatch_s),walking_energy_policy::kMaxPulseMs));
+    return out;
+  }
+
+  Choice observeReceivingArc(const Input& in,Choice out) {
+    const int next=-in.side;
+    const float speed=next*in.rate_dps;
+    const float from_zero=in.side*in.angle_deg;
+    const auto* p=in.periodic;
+    if (consumed_ || !in.active || (next!=1 && next!=-1) || !p ||
+        !in.sample_us || in.sample_age_us>10000 || in.now<in.peak_ms ||
+        in.now-in.peak_ms<60 || in.now-in.peak_ms>800 ||
+        !(from_zero>=.35f && from_zero<=12 && in.peak_deg-from_zero>=.5f &&
+          speed>=3 && speed<=35 && in.target_j>0 && std::isfinite(in.target_j) &&
+          in.current_rise_tau_s>0 && std::isfinite(in.current_rise_tau_s)) || !eventFootAge(in,out)) {
+      approach_={};
+      return out;
+    }
+    if (p->count==approach_.packet) return out;
+    const auto prev=approach_;
+    approach_={};
+    const auto& left=p->left;
+    const auto& right=p->right;
+    // Positive gap means the receiving sole is now lower in the CAD pose.
+    const float gap=next*support_transfer_plan::supportGap(left.estimated,right.estimated,
+                                                          in.fore_aft_deg,in.angle_deg);
+    const float decel=-next*in.periodic_acceleration_dps2;
+    approach_={p->count,in.sample_us,p->scheduled_us,left.image_us,in.angle_deg,speed,decel,gap};
+    const uint32_t dt_us=in.sample_us-prev.imu_us;
+    if (!prev.packet || p->count-prev.packet!=1 || p->scheduled_us-prev.slot_us!=periodic_foot::period_us ||
+        left.image_us<=prev.image_us || dt_us<15000 || dt_us>50000 ||
+        !(next*(in.angle_deg-prev.angle)>0 && speed<prev.speed && decel>0 && prev.deceleration>0)) return out;
+
+    // Use the smaller of two observed losses to qualify a deficit; use the
+    // larger to keep the command inside the still inward-moving interval.
+    const float loss=std::fmin(decel,prev.deceleration);
+    const float stop_decel=std::fmax(decel,prev.deceleration);
+    const float until_stop=speed/stop_decel;
+    const float response_s=.005f+in.current_rise_tau_s;
+    const float gap_rate=(gap-prev.gap_mm)/(dt_us*1.e-6f);
+    const bool approaching=gap<0;
+    float until_equal=0;
+    if (approaching) {
+      if (!(gap_rate>0)) return out;
+      until_equal=-gap/gap_rate;
+      const float next_chance=response_s+periodic_foot::period_us*1.e-6f;
+      if (until_equal>support_transfer_plan::kForecastLimitMs*.001f ||
+          std::fmin(until_equal,until_stop)>next_chance) return out;
+    } else if (gap+gap_rate*response_s<0) {
+      return out;  // Geometry is already moving back to the departing side.
+    }
+    const float pitch=(next>0?right.estimated:left.estimated)+in.fore_aft_deg;
+    const float arc_travel=next*(support_transfer_plan::arcEntryDeg(next,pitch)-in.angle_deg);
+    const float remaining=std::fmax(arc_travel,speed*until_equal+support_transfer_plan::kExitDeg);
+    out.evidence=approaching?Evidence::PredictedArcShortfall:Evidence::MeasuredArcShortfall;
+    out.terminal_deg=in.angle_deg+next*remaining;
+    out.predicted_transfer_ms=1000.f*until_equal;
+    out.previous_arc_deceleration_dps2=prev.deceleration;
+    out.deceleration_span_ms=dt_us/1000;
+    return eventShortfall(in,out,speed,loss,stop_decel);
+  }
+
   // A 25 ms pair must show the same receiving sole, decreasing inward speed,
   // and a projected stop on the departing side of mechanical ZERO twice.
   Choice observeSmallArc(const Input& in, Evidence evidence) {
@@ -847,13 +994,16 @@ class Observer {
   uint64_t approaching_image_=0;
   bool approach_reversed_=false;
 #endif
-  void clearPending(){pending_ms_=0;pending_evidence_=Evidence::Unavailable;}
+  void clearPending(){pending_start_=0;pending_evidence_=Evidence::Unavailable;}
   void clearMotion() {
     anchor_sample_us_=last_sample_us_=last_ms_=0;anchor_speed_=acceleration_=0;
+#if SUPPORT_TRANSFER_STALL_V3
+    head_=count_=0;
+#endif
     strong_span_us_=0;strong_windows_=0;strong_speed_loss_=0;clearPending();
   }
   uint16_t run_=0;
-  uint32_t peak_=0,anchor_sample_us_=0,last_sample_us_=0,last_ms_=0,pending_ms_=0,strong_span_us_=0;
+  uint32_t peak_=0,anchor_sample_us_=0,last_sample_us_=0,last_ms_=0,pending_start_=0,strong_span_us_=0;
   float anchor_speed_=0,acceleration_=0,strong_speed_loss_=0;
   uint8_t strong_windows_=0;
   Evidence pending_evidence_=Evidence::Unavailable;

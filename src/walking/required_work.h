@@ -24,6 +24,7 @@ struct Input {
   float initial_current_ma=NAN,goal_current_ma=NAN;
   float extra_energy_j=0;
   uint16_t cap_ms=kMaxPulseMs;
+  bool event_energy=false; // Fixed coast baseline plus work from the current pulse.
 };
 struct Decision {
   bool valid=false,selected=false,coast=false,saturated=false,extrapolated=false;
@@ -60,18 +61,18 @@ inline bool computePeakWork(const lateral_energy::Geometry& geometry,
   if((in.side!=1 && in.side!=-1) || !current.ready || !in.cap_ms || in.cap_ms>kMaxPulseMs ||
      !std::isfinite(in.rate_dps) || in.rate_dps<=0 || !std::isfinite(in.body_angle_deg) ||
      !std::isfinite(in.target_deg) || in.target_deg<=0 ||
-     !std::isfinite(in.previous_peak_deg) || in.previous_peak_deg<0 ||
-     (!std::isnan(in.same_side_peak_deg) && (!std::isfinite(in.same_side_peak_deg) || in.same_side_peak_deg<0)) ||
+     (!in.event_energy && (!std::isfinite(in.previous_peak_deg) || in.previous_peak_deg<0 ||
+       (!std::isnan(in.same_side_peak_deg) && (!std::isfinite(in.same_side_peak_deg) || in.same_side_peak_deg<0)))) ||
      !std::isfinite(in.initial_current_ma) || !std::isfinite(in.goal_current_ma) || in.goal_current_ma<=0 ||
-     !std::isfinite(in.extra_energy_j) || in.extra_energy_j<0)return false;
-  const auto c=lateral_energy::coefficients(in.side);
+     (!in.event_energy && (!std::isfinite(in.extra_energy_j) || in.extra_energy_j<0)))return false;
+  const auto c=lateral_energy::workCoefficients(in.side,in.event_energy);
   const auto passive=passiveCoefficients(in.side);
   const float omega=in.rate_dps*lateral_energy::kRadPerDeg;
   out.target_j=lateral_energy::potential(geometry,in.target_deg);
   out.potential_j=lateral_energy::potential(geometry,in.body_angle_deg);
   out.peak_energy_j=lateral_energy::potential(geometry,in.previous_peak_deg);
   if(!std::isfinite(out.target_j) || out.target_j<=0 || !std::isfinite(out.potential_j) ||
-     !std::isfinite(out.peak_energy_j))return false;
+     (!in.event_energy && !std::isfinite(out.peak_energy_j)))return false;
   // Positive-rate callers include slow stall-rescue proposals; their detector
   // floors belong to the caller. Low-speed predictions remain extrapolations.
   // Low-rate walking fit throughout the current range, with out-of-domain
@@ -83,14 +84,15 @@ inline bool computePeakWork(const lateral_energy::Geometry& geometry,
   out.fitted_offset_j=passive.offset_j*scale*scale;
   out.passive_intercept_rolloff=in.rate_dps<20.f; // Unvalidated static-end rolloff.
   out.available_j=out.potential_j+out.effective_kinetic_j+out.fitted_offset_j;
-  out.inbound_loss_proxy_j=std::fmax(0.f,out.peak_energy_j-out.available_j);
+  if (std::isfinite(out.peak_energy_j))
+    out.inbound_loss_proxy_j=std::fmax(0.f,out.peak_energy_j-out.available_j);
   // This is an incoming-to-predicted-arrival discrepancy, not observed
   // mechanical dissipation. Do not subtract it again from the same surrogate.
   // Paired completed peaks describe cycle mean and side imbalance. They are
   // successive observations, not simultaneous independent energy reservoirs.
   // Common correction changes total excitation; redistribution changes sign
   // when the two side observations are exchanged and therefore sums to zero.
-  if(std::isfinite(in.same_side_peak_deg)){
+  if(!in.event_energy && std::isfinite(in.same_side_peak_deg)){
     out.same_side_peak_energy_j=lateral_energy::potential(geometry,in.same_side_peak_deg);
     if(!std::isfinite(out.same_side_peak_energy_j))return false;
     out.mean_peak_energy_j=.5f*(out.same_side_peak_energy_j+out.peak_energy_j);
@@ -102,8 +104,10 @@ inline bool computePeakWork(const lateral_energy::Geometry& geometry,
     out.redistribution_j=std::fmax(-limit,std::fmin(limit,redistribution));
     out.peak_correction_j=out.common_correction_j+out.redistribution_j;
   }
-  out.extra_energy_j=std::fmin(in.extra_energy_j,.5f*out.target_j);
-  out.extra_energy_clamped=out.extra_energy_j!=in.extra_energy_j;
+  if (!in.event_energy) {
+    out.extra_energy_j=std::fmin(in.extra_energy_j,.5f*out.target_j);
+    out.extra_energy_clamped=out.extra_energy_j!=in.extra_energy_j;
+  }
   out.requestWork();
   out.coast_residual_q_mas=in.initial_current_ma*kCoastFallTauS;
   // The inherited response was fitted to pulse-only Q, with pulse/coast effects
@@ -130,6 +134,7 @@ struct Input : walking_energy_policy::Input {
 using Decision=walking_energy_policy::Decision;
 
 inline bool updateWorkRequest(Decision& out, const Input& in) {
+  if (in.event_energy) return out.valid && out.requestWork();
 #if WALKING_TURN_OBSERVER
   const float turn_j=in.turn_adjustment_j;
 #else
@@ -418,7 +423,7 @@ inline float adjustment(const gait_turn::Status& state, int side, uint32_t now,
                         const lateral_energy::Geometry& geometry,
                         const lateral_energy::CurrentTable& current) {
   const auto& cycle = state.latest;
-  if (!state.enabled || cycle.reason != gait_turn::Reason::Confirmed || cycle.weak_side != 1 ||
+  if (in.event_energy || !state.enabled || cycle.reason != gait_turn::Reason::Confirmed || cycle.weak_side != 1 ||
       cycle.turn_sign != -1 || cycle.end_ms <= cycle.start_ms || now < cycle.end_ms ||
       now-cycle.end_ms > cycle.end_ms-cycle.start_ms || (side != -1 && side != 1) ||
       in.side != side || !base.valid || !base.selected || base.coast || !base.width_ms ||

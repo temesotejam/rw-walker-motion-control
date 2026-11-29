@@ -1,12 +1,12 @@
 # RW Walker Motion Control
 
-リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。現在の通常歩行版は **`walking-support-transfer-v39-walk7-logfix1`** です。
+リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。現在の通常歩行版は **`walking-support-transfer-v39-walk8-energy1`** です。
 
-通常歩行の制御則は `src/walking/` の5ファイルにあります。[5つの計算と入出力](src/README.md#walking-control) · [通信・認識など本体120ファイルの内訳](src/README.md#ファイル別の役割) · [全284ファイルの案内](#ファイル別の役割)
+通常歩行の制御則は `src/walking/` にあります。左右の接近判定は同じ計算を使います。[5つの計算と入出力](src/README.md#walking-control) · [通信・認識など本体120ファイルの内訳](src/README.md#ファイル別の役割) · [全284ファイルの案内](#ファイル別の役割)
 
 ## 歩行実験で使うもの
 
-1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk7-logfix1)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
+1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk8-energy1)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
 2. **測定とログ保存**　USBを外してバッテリー給電に切り替え、機体のWi-Fiに接続します。[測定画面](http://192.168.4.1/)で「歩行を開始（±8°・30秒）」を押し、終了後は同じ画面の「RWLOGを取得・再開」で保存します。
 
 保存したログをCSVに展開するときは `python tools/convert_rwlog_to_csv.py run.rwlog --out analysis/local/my-run` を実行します。直近で実機確認した版・結果・未確認点は[研究の引き継ぎ](CURRENT_STATUS_20261109.md)にあります。
@@ -44,7 +44,7 @@ python tools/prepare_foot_periodic40_flasher.py
 
 ## ファイル別の役割
 
-一覧は通常歩行版 `walk7-logfix1` の現行ソースに対応します。全284件を、ファイル名から実装や試験に直接移動できるようにまとめました。ビルド生成物と各自の測定データは集計の対象外です。
+一覧は通常歩行版 `walk8-energy1` の現行ソースに対応します。全284件を、ファイル名から実装や試験に直接移動できるようにまとめました。ビルド生成物と各自の測定データは集計の対象外です。
 
 | 場所 | 件数 | どこで使うか |
 | --- | ---: | --- |

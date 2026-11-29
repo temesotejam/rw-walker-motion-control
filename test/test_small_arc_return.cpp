@@ -84,6 +84,166 @@ static void testPredictedReturn() {
   closingGap(consumed,true); assert(!consumed.check().selected);
 }
 
+static void testEventEnergyApproach() {
+  // The coast can reach mechanical zero in both cases. It cannot clear the
+  // receiving inner arc at 5 deg/s. Reflect the whole motion to test polarity.
+  for (int source:{-1,1}) {
+    const auto sample=[&](Fixture& f,bool second,float final_speed=15.f) {
+      f.frame(second?13:12,second?326:301);
+      f.in.event_energy=true; f.in.current_rise_tau_s=.0316522f; f.in.side=source;
+      f.in.angle_deg=source*(second?1.25f:1.65f);
+      f.in.rate_dps=-source*(final_speed+(second?0.f:2.f));
+      f.in.periodic_acceleration_dps2=source*80.f;
+      f.p.left.measured=f.in.foot.left_deg=f.p.left.estimated=source>0?4.f:0.f;
+      f.p.right.measured=f.in.foot.right_deg=f.p.right.estimated=source>0?0.f:4.f;
+    };
+    Fixture loss; sample(loss,false); assert(!loss.check().selected); sample(loss,true);
+    const auto out=loss.check();
+    assert(out.selected && out.evidence==Evidence::MeasuredArcShortfall);
+    assert(out.stopping_distance_deg>1.25f && -source*out.terminal_deg>1.8f && out.loss_cap_ms==80);
+    const float distance=-source*(out.terminal_deg-loss.in.angle_deg);
+    const float expected=coast_motion::energyShortfall(-source,distance,15.f,5.f,80.f);
+    assert(std::fabs(out.request_j-expected)<1.e-10f && out.foot_age_ms==35);
+    assert(!loss.check().selected); loss.observer.consume(1,140);
+    sample(loss,false); sample(loss,true); assert(!loss.check().selected);
+    Fixture coast; sample(coast,false,29.f); assert(!coast.check().selected);
+    sample(coast,true,29.f); assert(!coast.check().selected);
+    Fixture stale; sample(stale,false); assert(!stale.check().selected); sample(stale,true);
+    stale.p.left.image_us=stale.p.right.image_us=stale.in.foot.image_us=stale.in.sample_us-75001;
+    assert(!stale.check().selected);
+    Fixture held; sample(held,false); assert(!held.check().selected);
+    const auto image=held.p.left.image_us;
+    sample(held,true); held.p.left.image_us=held.p.right.image_us=held.in.foot.image_us=image;
+    assert(!held.check().selected);
+    Fixture missing; sample(missing,false); assert(!missing.check().selected); sample(missing,true);
+    missing.in.foot.left_detected=false; assert(!missing.check().selected);
+    Fixture wrong; sample(wrong,false); assert(!wrong.check().selected); sample(wrong,true);
+    wrong.in.rate_dps=-wrong.in.rate_dps; assert(!wrong.check().selected);
+    Fixture late; sample(late,false); late.in.periodic_acceleration_dps2=source*550.f;
+    assert(!late.check().selected); sample(late,true); assert(!late.check().selected);
+
+    // A real pair of approaching but still higher left-foot poses; reflect it
+    // for the right-foot case. Equality is extrapolated from the gap slope.
+    Fixture early; early.in.event_energy=true; early.in.current_rise_tau_s=.0316522f;
+    for (bool second:{false,true}) {
+      closingGap(early,second);
+      if (source<0) {
+        std::swap(early.p.left.measured,early.p.right.measured);
+        std::swap(early.in.foot.left_deg,early.in.foot.right_deg);
+        early.in.side=-1; early.in.rate_dps*=-1; early.in.angle_deg*=-1;
+        early.in.periodic_acceleration_dps2*=-1;
+      }
+      early.p.left.estimated=early.p.left.measured; early.p.right.estimated=early.p.right.measured;
+      const auto prediction=early.check();
+      assert(prediction.selected==second);
+      if (second) {
+        assert(prediction.evidence==Evidence::PredictedArcShortfall);
+        assert(prediction.predicted_transfer_ms>25 && prediction.predicted_transfer_ms<32);
+        assert(prediction.loss_cap_ms>60 && prediction.loss_cap_ms<70);
+      }
+    }
+  }
+}
+
+static void testEventEnergyBetweenFootUpdates() {
+  for (int source:{-1,1}) {
+    for (int mode=0;mode<5;++mode) {
+      Fixture f;
+      f.in.event_energy=true; f.in.side=source; f.in.current_rise_tau_s=.0316522f;
+      f.in.peak_deg=9.f;
+      Choice result;
+      for (unsigned ms=300;ms<=334;ms+=2) {
+        if (ms==300 || ms==326) {
+          f.frame(ms==300?12:13,ms);
+          f.p.scheduled_us=f.p.epoch_us+(ms==300?300000:325000);
+          const bool receiving_lower=mode==1;
+          f.p.left.estimated=f.in.foot.left_deg=source>0 && receiving_lower?12.f:0.f;
+          f.p.right.estimated=f.in.foot.right_deg=source<0 && receiving_lower?12.f:0.f;
+        }
+        f.in.now=ms; f.in.sample_us=f.p.epoch_us+1000u*ms;
+        const float dt=(ms-300)*.001f;
+        f.in.rate_dps=-source*(20.f-(mode==2?1.f:100.f)*dt);
+        f.in.angle_deg=source*(4.f-20.f*dt+50.f*dt*dt);
+        f.in.periodic_acceleration_dps2=NAN; // gyro evidence accumulates between camera packets
+        if (mode==3) f.in.foot.right_detected=false;
+        if (mode==4) f.in.current_rise_tau_s=.2f;
+        result=f.check();
+        if (result.selected) break;
+        assert(!f.check().selected); // A repeated acquisition contributes no time.
+        f.in.sample_us+=350;
+        result=f.check(); // Another legitimate acquisition in the same millisecond.
+        if (result.selected) break;
+      }
+      if (mode<2) {
+        // 18 ms minimum slope plus 6 ms of persistent deficit, independent of
+        // when the next 25 ms foot slot happens to arrive.
+        assert(result.selected && f.in.now>=324 && f.in.now<=332);
+        const auto expected=mode==1?Evidence::MeasuredArcShortfall:Evidence::ImuCenterShortfall;
+        assert(result.evidence==expected);
+        assert(mode==1?result.terminal_deg*source<0:result.terminal_deg==0);
+        assert(result.request_j>0 && result.loss_cap_ms && result.response_window_ms>35);
+        f.observer.consume(f.in.run_id,f.in.peak_ms);
+        assert(!f.check().selected);
+      } else assert(!result.selected);
+    }
+  }
+}
+
+// Last unpowered gyro observations before two stopped rightward transfers.
+// Use their actual camera packets and clocks; omit the 40 Hz derivative to
+// exercise the independent gyro route. The measurements end before the
+// original outputs were accepted at 11135 and 19099 ms respectively.
+static void testRecordedRightApproaches() {
+  struct Tick {uint32_t ms,us,age;float angle,speed,fore;};
+  struct Foot {uint32_t published,image,sequence,ready_ms;float left,right;};
+  const auto replay=[](uint32_t epoch,uint32_t peak,float peak_deg,const Tick* ticks,unsigned n,
+                       const Foot* packets,unsigned count) {
+    Fixture f; f.p.epoch_us=epoch; f.in.event_energy=true; f.in.current_rise_tau_s=.0316522f;
+    f.in.side=-1; f.in.peak_ms=peak; f.in.peak_deg=peak_deg; f.in.periodic_acceleration_dps2=NAN;
+    f.in.target_j=.000733424f;
+    unsigned j=0;
+    for (unsigned i=0;i<n;++i) {
+      const auto& s=ticks[i];
+      while (j+1<count && packets[j+1].published<=s.us+s.age) ++j;
+      const auto& p=packets[j];
+      f.in.now=s.ms; f.in.sample_us=s.us; f.in.sample_age_us=s.age;
+      f.in.angle_deg=s.angle; f.in.rate_dps=s.speed; f.in.fore_aft_deg=s.fore;
+      f.p.count=j+1; f.p.scheduled_us=epoch+((p.published-epoch)/25000)*25000;
+      f.p.published_us=p.published;
+      f.p.left.sequence=f.p.right.sequence=f.in.foot.sequence=p.sequence;
+      f.p.left.image_us=f.p.right.image_us=f.in.foot.image_us=p.image;
+      f.in.foot.frame_ms=(p.image-epoch)/1000; f.in.foot.ready_ms=p.ready_ms;
+      f.p.left.estimated=f.in.foot.left_deg=p.left; f.p.right.estimated=f.in.foot.right_deg=p.right;
+      const auto action=f.check();
+      if (action.selected) {
+        assert(action.evidence==Evidence::MeasuredArcShortfall && action.request_j>0 &&
+               action.loss_cap_ms>0 && action.terminal_deg>0);
+        return s.ms;
+      }
+    }
+    return 0u;
+  };
+  const Tick run1[]={
+      {11079,80429696,1520,-8.29f,16.3786f,.969f}, {11081,80431713,1892,-8.26f,17.0512f,.999f},
+      {11083,80434569,1426,-8.20f,19.4325f,1.039f}, {11089,80439652,1419,-8.13f,14.3335f,1.099f},
+      {11091,80441760,1302,-8.10f,14.9425f,1.129f}, {11094,80443727,3078,-8.06f,17.9873f,1.149f},
+      {11101,80451729,1346,-7.91f,16.0605f,1.259f}, {11103,80453655,1841,-7.88f,18.7236f,1.279f},
+      {11106,80456773,2140,-7.81f,20.2142f,1.319f}, {11111,80461711,1413,-7.72f,16.4422f,1.369f},
+      {11113,80463655,1477,-7.69f,16.7785f,1.389f}, {11116,80466886,1933,-7.62f,17.9419f,1.409f},
+      {11121,80471730,2070,-7.55f,14.6698f,1.439f}, {11123,80473645,2054,-7.52f,14.0063f,1.439f},
+      {11128,80478683,2032,-7.43f,15.5696f,1.459f}};
+  const Foot feet1[]={{80430122,80401458,3319,11076,-.087f,10.907f},{80454080,80421750,3320,11095,-.092f,10.902f},
+                      {80479165,80442139,3321,11118,-.074f,10.869f}};
+  assert(replay(69353872,11021,8.75348f,run1,15,feet1,3)==11128);
+  const Tick run2[]={
+      {19056,97050619,1387,-9.43f,22.7682f,.417f},{19061,97055610,2155,-9.33f,21.1049f,.437f},
+      {19066,97060624,2070,-9.20f,23.1591f,.467f},{19072,97067567,1296,-9.03f,24.7678f,.517f},
+      {19078,97072590,1902,-8.91f,23.8771f,.557f},{19084,97077585,3345,-8.79f,21.9411f,.607f},
+      {19089,97082604,2427,-8.69f,20.1596f,.657f},{19096,97090495,2237,-8.51f,20.2324f,.737f}};
+  const Foot feet2[]={{97048739,97019753,4117,19048,-.098f,13.266f},{97073088,97040107,4118,19065,-.070f,13.194f}};
+  assert(replay(77997780,18990,10.40681f,run2,8,feet2,2)==19096);
+}
+
 static void testReleaseOnObservedCarry() {
   PostAidObserver observer;
   constexpr float terminal=-1.9f,decel=112.f;
@@ -373,6 +533,9 @@ static void testPostAidWithResidualCurrent() {
 }
 
 int main() {
+  testRecordedRightApproaches();
+  testEventEnergyApproach();
+  testEventEnergyBetweenFootUpdates();
   testPostAidWithResidualCurrent();
   testPostAidPassage();
   testMeasuredArcPriority();

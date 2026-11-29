@@ -138,14 +138,16 @@ public:
                        isContinuationPriorityProfile());
   }
   bool isContinuationPriorityProfile() const {
-    return logger_ && (logger_->walkingTrialProfile()==walking_trial::Profile::LeftTransferCarryV5 ||
-                       isRecoveryWalkingProfile());
+    return logger_ && walking_trial::hasPostAidContinuation(logger_->walkingTrialProfile());
   }
   bool isRecoveryWalkingProfile() const {
     return logger_ && walking_trial::hasRecovery(logger_->walkingTrialProfile());
   }
   bool isTransferRecheckProfile() const {
     return logger_ && logger_->walkingTrialProfile()==walking_trial::Profile::LeftTransferCarryV7;
+  }
+  bool isEventEnergyProfile() const {
+    return logger_ && logger_->walkingTrialProfile()==walking_trial::Profile::EventEnergyV1;
   }
   bool smallStepBaselineSelected() const {
     return logger_ && logger_->walkingTrialProfile()==walking_trial::Profile::SmallStep;

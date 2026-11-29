@@ -69,6 +69,8 @@ fixture = fixture.replace('class ExperimentRunner {public:', '''class Experiment
  bool continuation_priority=false;
  bool recovery_profile=false;
  bool transfer_recheck=false;
+ bool event_energy=false;
+ bool isEventEnergyProfile()const{return event_energy;}
  bool isRecoveryWalkingProfile()const{return recovery_profile;}
  bool isTransferRecheckProfile()const{return transfer_recheck;}
  bool isContinuationPriorityProfile()const{return continuation_priority;}
@@ -242,6 +244,40 @@ static void turn_main_response(){
 }
 #endif
 int main(){
+#if WALKING_EVENT_ENERGY
+ for(int side:{-1,1}){
+  ExperimentRunner r;ready19(r);r.event_energy=true;
+  r.energy_control_autonomous_last_peak_side_=-side;
+  positive_bias(r,.0001f);
+  r.tryAngleEarlyCandidate(1200,mock_us,-side*.9f,side*32.f);
+  assert(!r.status_.pulse_active && r.roller_obj.writes==0);
+  r.walking_return_observation_.evidence=return_observation_policy::Evidence::PredictedArcShortfall;
+  r.walking_return_observation_.deceleration_dps2=85.f;
+  r.walking_return_observation_.loss_cap_ms=70;
+  r.walking_return_choice_.deceleration_dps2=85.f;
+  r.walking_return_choice_.request_j=.00008f;
+  r.walking_return_event_=r.stall_rescue_event_=true;
+  r.acceptMotionCrossing(true,1200,side*15.f,-side*2.1f,-side*2.f,1,1200);
+  r.walking_return_event_=r.stall_rescue_event_=false;
+  const auto aid=r.walking_energy_active_pulse_;
+  assert(aid.executed && aid.side==side && aid.main_reserve_ms>0 && aid.guarded_ms>0);
+  assert(aid.guarded_ms+aid.main_reserve_ms<=80 && r.roller_obj.last_command==side*1200);
+  const unsigned crossing=aid.output_start_ms+3;
+  clock19(r,crossing);
+  r.energy_control_autonomous_previous_detector_test_ms_=crossing-2;
+  r.energy_control_autonomous_previous_detector_rate_dps_=side*24.f;
+  r.processCrossingSample(mock_ms,mock_us,-side*.02f,side*.03f,side*24.f);
+  const auto& main=r.walking_energy_active_pulse_;
+  assert(main.executed && !main.return_event && main.side==side && main.arrival_bias_j==0);
+  assert(r.walking_energy_audit_[0].completion_reason==5);
+  assert(main.guarded_ms+3<=80 && main.decision.common_correction_j==0 && main.decision.redistribution_j==0);
+  assert(near(main.decision.predicted_work_j,lateral_energy::kEventWorkPerOmegaQ*
+      main.start_rate_dps*lateral_energy::kRadPerDeg*main.decision.q_mas*.001f));
+  clock19(r,main.output_start_ms+main.guarded_ms);r.updateEnergyControlAutonomousPulse(mock_ms);
+  assert(!r.status_.pulse_active && main.completion.valid && near(main.completion.work_j,
+      lateral_energy::kEventWorkPerOmegaQ*main.start_rate_dps*lateral_energy::kRadPerDeg*main.completion.q_mas*.001f));
+ }
+#endif
 #if WALKING_RETURN_HISTORY
  // Run 68907120, 3.022 s. Exercise the two-event width through the real
  // left-aid transport, timer and half-cycle ledger. The CAD path to the
@@ -1149,6 +1185,7 @@ with tempfile.TemporaryDirectory(prefix='energy_admission_runner_v19_') as folde
         '-DSUPPORT_TRANSFER_CARRY2='+str(carry),'-DSUPPORT_TRANSFER_V39='+str(carry),'-DWALKING_TURN_OBSERVER='+str(turn),
         '-DSUPPORT_TRANSFER_ARC_FEEDBACK='+str(feedback),
         '-DSUPPORT_TRANSFER_STALL_V3='+str(stall),
+        '-DWALKING_EVENT_ENERGY='+str(stall),
         '-DWALKING_SMALL_STEP_AB='+str(stall),
         '-DWALKING_RIGHT_ARRIVAL='+str(stall),
         '-DWALKING_RETURN_HISTORY='+str(stall),

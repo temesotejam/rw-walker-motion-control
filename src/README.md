@@ -18,21 +18,21 @@
 <a id="walking-control"></a>
 
 <details open>
-<summary>通常歩行の5つの計算（5件）</summary>
+<summary>通常歩行の5つの計算と実装箇所</summary>
 
 | ファイル | 入力から求めるもの |
 | --- | --- |
 | [walking/contact_geometry.h](walking/contact_geometry.h) | ① 接地幾何。左右の足角・胴体姿勢から `supportGap()` で足裏の高さ差、`arcEntryDeg()` で受け側円弧の入口を求める。`potential()` は名目円弧上の傾きを位置エネルギーに換算する。 |
 | [walking/coast_motion.h](walking/coast_motion.h) | ② 接地までの運動。`Observer::observe()` が足姿勢と戻り途中の胴体角・角速度から減速を検出し、`stoppingDistanceDeg()` が停止までに進める角度を求める。 |
-| [walking/transfer_speed.h](walking/transfer_speed.h) | ③ 支持移行時の速度。`MainPassages::observe()` が左へ中心を通った速度とその後の到達実績を保持する。右への中心通過では `right_arrival_energy::predictedJ()` が次ピークの到達エネルギーを予測する。 |
+| [walking/coast_motion.h](walking/coast_motion.h) | ③ 到達時の残速。左右とも、進入速度・減速・残り角度から受け足円弧まで惰性で進んだ場合の速度二乗を評価する。 |
 | [walking/required_work.h](walking/required_work.h) | ④ 不足仕事。`computePeakWork()` が目標ピークのエネルギーと惰行到達分の差を求める。戻り補助では `energyShortfall()` が受け側までの角度・減速・残したい速度を局所的な必要仕事に換算する。 |
-| [walking/wheel_input.h](walking/wheel_input.h) | ⑤ 通電。`widthForWork()` が要求仕事と電流応答から通電幅を逆算する。`applyPassage()` は通過履歴、ホイール回転、半周期の残り時間から中心通過前後の配分を選ぶ。 |
+| [walking/wheel_input.h](walking/wheel_input.h) | ⑤ 通電。`eventAidAllocation()` が先行補助と中心通過で必要な幅を同じ半周期に配分する。`widthForWork()` が電流の立ち上がりを考慮して仕事から通電幅を決める。 |
 
 </details>
 
 **実機での呼び出し**　[測定開始の設定](control_setup/run_settings.h)から歩行モードを選び、[experiment_runner.cpp](experiment_runner.cpp) が足・胴体の観測ごとに判断し、ホイールの通電を開始・終了します。停止後の再始動もこの測定ループ内で扱います。
 
-**③の適用範囲**　実機では、左は円弧まで到達した通過履歴を使い、右の無補助の中心通過では、次の到達エネルギーを通過速度ごとに決まる直線で電荷から予測します。PCでは、進入速度・左右の足角度差・実電流から動画上の足縁交代後の角速度を推定できます。歩行の継続は、足の振りと床上の前進を別に照合します。[歩行制御](../docs/SUPPORT_TRANSFER_V39.md) · [PCの3項式](../analysis/README.md#左右の移行候補の速度式を評価する)
+**③の適用範囲**　通常版 `event_energy_v1` は同じ接近判定を左右に適用します。足裏の高さと胴体の減速から求める残速は推定値です。実際に荷重が移る時刻や歩幅は直接計測していません。[transfer_speed.h](walking/transfer_speed.h) にある左右別の到達履歴・経験式は旧版の比較に使えます。PCでの動画上の足縁交代後の速度推定も別に検証しています。[通常版の制御式](../docs/SUPPORT_TRANSFER_V39.md#walk8-event-energy) · [PCの3項式](../analysis/README.md#左右の移行候補の速度式を評価する)
 
 通常版が実際に出した電流と、[予測器](support_transfer_plan.h)が比較した開始時点・幅の候補は、[歩行ログ](support_transfer_audit.cpp)で照合できます。固定脚試験などの計算は [control_trials/](control_trials/)、CADを用いる検証は [analysis/cad-shadow/](../analysis/cad-shadow/) にあります。
 
