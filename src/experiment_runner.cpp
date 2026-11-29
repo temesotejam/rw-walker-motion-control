@@ -8813,6 +8813,9 @@ bool ExperimentRunner::tryWalkingEnergy(
   const bool return_aid=walking_return_event_ && stall_rescue_event_;
   const bool post_aid=return_aid && return_observation_policy::isPostAid(walking_return_observation_.evidence);
   const bool recheck=post_aid && walking_return_observation_.evidence==return_observation_policy::Evidence::RecheckedShortfall;
+  using PulseKind=half_cycle_energy_budget::Kind;
+  const auto kind=recheck ? PulseKind::Recheck : post_aid ? PulseKind::PostAid :
+      return_aid ? PulseKind::ReturnAid : PulseKind::Main;
   a.envelope_before_ms=walking_half_cycle_budget_.remaining();a.envelope_after_ms=a.envelope_before_ms;
   a.assisted_cycle=walking_half_cycle_budget_.aidUsed() || return_aid;
   a.return_evidence=return_aid?static_cast<uint8_t>(walking_return_observation_.evidence):0;
@@ -8851,10 +8854,7 @@ bool ExperimentRunner::tryWalkingEnergy(
   if(!motion_allowed){save();return true;}
 #endif
 #if defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
-  if(recheck?!walking_half_cycle_budget_.allowRecheck(a.peak_ms):
-      post_aid?!walking_half_cycle_budget_.allowPostAid(a.peak_ms):
-      return_aid?!walking_half_cycle_budget_.allowAid(a.peak_ms):
-      !walking_half_cycle_budget_.allowMain(a.peak_ms)){save();return true;}
+  if(!walking_half_cycle_budget_.allows(kind,a.peak_ms)){save();return true;}
 #endif
 #if defined(EARLY_ENERGY_MAIN) && EARLY_ENERGY_MAIN
   const uint32_t decision_sample_us=foot_support_event_?foot_support_sample_us_:
@@ -9307,21 +9307,9 @@ bool ExperimentRunner::tryWalkingEnergy(
 #else
     a.early_budget_admitted=energy::earlyAdmissible(actual);
 #endif
-    if(!a.early_budget_admitted){
-      // No transport, no consumed main-input opportunity. The outer
-      // optional wrapper restores WAIT_ZERO_CROSS before the ordinary pass.
-      e.command_current_mA=0;e.pulse_width_ms=0;e.q_command_direction=0;
-      e.command_matches_zero_cross_motion=false;e.pulse_start_ms=e.pulse_end_ms=0;
-      e.q_command_mA_s=e.q_effective_pred_mA_s=0;e.solver_selected_integer_width_ms=0;
-      e.predicted_input_work_j=0;e.predicted_energy_j=actual.available_j;
-      e.predicted_next_peak_amplitude_deg=e.free_next_peak_amplitude_deg;
-      e.unapplied_energy_request_j=actual.request_j;
-      save();return true;
-    }
   }
-#endif
-#if defined(EARLY_ENERGY_MAIN) && EARLY_ENERGY_MAIN
-  if(freshness_required && !early_fresh()){
+  if((optional_early_event_ && !a.early_budget_admitted) || (freshness_required && !early_fresh())){
+    // A veto records zero applied work and leaves the main input available.
     a.early_budget_admitted=false;
     e.command_current_mA=0;e.pulse_width_ms=0;e.q_command_direction=0;
     e.q_command_mA_s=e.q_effective_pred_mA_s=0;e.solver_selected_integer_width_ms=0;
@@ -9344,8 +9332,6 @@ bool ExperimentRunner::tryWalkingEnergy(
     save();return true;
   }
 #if defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
-  const auto kind=recheck?half_cycle_energy_budget::Kind::Recheck:post_aid?half_cycle_energy_budget::Kind::PostAid:
-      return_aid?half_cycle_energy_budget::Kind::ReturnAid:half_cycle_energy_budget::Kind::Main;
   if(!walking_half_cycle_budget_.accepted(kind,width)){
     requestEmergencyStop("energy_envelope_reservation_failed");save();return true;
   }
@@ -9510,7 +9496,7 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
 #if defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
   json+=",\"walking_energy\":{\"revision\":\"walking_energy_admission_v19\",\"output_enabled\":true,\"branch\":24,";
-  json+="\"selector_revision\":\"walking_energy_admission_v19\",\"optional_main_support_required\":true,";
+  json+="\"selector_revision\":\"walking_energy_admission_v19\",\"control_math_revision\":2,\"optional_main_support_required\":true,";
 #if WALKING_TURN_OBSERVER
   json+="\"turn_input_revision\":\"weak_right_negative_yaw_unassisted_zero_v1\",";
 #endif

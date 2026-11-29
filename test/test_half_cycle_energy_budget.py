@@ -60,6 +60,18 @@ int main(){
  assert(aid.valid && !aid.coast && aid.extrapolated && aid.width_ms>15);
  assert(aid.available_j==0 && close(aid.request_j,in.return_work_j));
  assert(aid.predicted_work_j+1e-9f>=aid.request_j && close(aid.predicted_arrival_j,aid.predicted_work_j));
+ // At exact equality, one more millisecond would lengthen the selected pulse.
+ {auto x=in;
+  const uint16_t width=20;
+  const float q=lateral_energy::charge(table,width,x.initial_current_ma,x.goal_current_ma);
+  x.return_work_j=lateral_energy::work(lateral_energy::coefficients(x.side),
+                                       x.rate_dps*lateral_energy::kRadPerDeg,q);
+  assert(b::decideReturnAid(g,table,x).width_ms==width);
+  assert(b::evaluateReturnAidWidth(g,table,x,width).valid);
+  assert(!b::evaluateReturnAidWidth(g,table,x,width+1).valid);
+  x.return_work_j=std::nextafter(x.return_work_j,INFINITY);
+  assert(b::decideReturnAid(g,table,x).width_ms==width+1);
+  assert(b::evaluateReturnAidWidth(g,table,x,width+1).valid);}
  // Nominal U at the current angle and peak feedback never fund a return aid.
  for(float angle:{-12.f,0.f,1.f,9.4f,12.f})for(float bias:{-.0002f,0.f,.0002f}){
   auto x=in;x.body_angle_deg=angle;x.arrival_bias_j=bias;x.same_side_peak_deg=1;

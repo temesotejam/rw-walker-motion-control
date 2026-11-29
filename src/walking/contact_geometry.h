@@ -148,12 +148,14 @@ inline float supportGap(float left_deg,float right_deg,float fore_aft_deg,float 
   return detail::gap(detail::pose(left_deg,right_deg,fore_aft_deg,angle_deg));
 }
 
-// At the inner lateral edge the unconstrained tangent of the circular sole
-// reaches |u|=5 mm (radius 150 mm). This event is defined by the receiving
-// foot's CAD arc and pitch, independently of body ZERO and load sensing.
+// Pitch projects the inner edge of the 150 mm rocker by cos(pitch).
+// Scale the level-foot entry angle linearly with this projection. The
+// exact circular tangent differs by less than 0.00016 deg up to 30 deg pitch.
 inline float arcEntryDeg(int side, float receiving_pitch_deg) {
-  const float ca=std::cos(receiving_pitch_deg*kRad);
-  return side*std::atan2(5.f*ca,std::sqrt(22500.f-25.f))/kRad;
+  const float level_entry_deg=std::asin(5.f/150.f)/kRad;
+  const float half_sine=std::sin(.5f*receiving_pitch_deg*kRad);
+  const float projection=1.f-2.f*half_sine*half_sine;  // cos(pitch)
+  return side*level_entry_deg*projection;
 }
 
 }  // namespace support_transfer_plan

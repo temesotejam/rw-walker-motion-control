@@ -32,6 +32,25 @@ inline PassiveCoefficients passiveCoefficients(int8_t side){
 }
 } // namespace walking_energy_policy
 
+namespace coast_motion {
+// To cover a remaining angle at constant deceleration, the entry speed
+// squared must cover both the loss along the path and the target exit speed.
+inline float requiredSpeedSquared(float remaining_deg,float residual_dps,float deceleration_dps2) {
+  return 2.f*deceleration_dps2*remaining_deg + residual_dps*residual_dps;
+}
+inline float energyShortfall(int side,float remaining_deg,float speed_dps,float residual_dps,float deceleration_dps2) {
+  const float rad=lateral_energy::kRadPerDeg;
+  const float scale=walking_energy_policy::passiveCoefficients(side).omega2_j*rad*rad;
+  return scale*(requiredSpeedSquared(remaining_deg,residual_dps,deceleration_dps2)-speed_dps*speed_dps);
+}
+} // namespace coast_motion
+
+namespace return_crossing_work {
+inline float energyShortfall(float angle,float terminal,float speed,float residual,float decel) {
+  return coast_motion::energyShortfall(-1,angle-terminal,speed,residual,decel);
+}
+} // namespace return_crossing_work
+
 // Confirm loss of *inward* body speed using only samples already received.
 // This is neither a contact detector nor a decision to apply motor current.
 // Intended for the runner's 5 ms candidate check; fixed storage, no allocation.
@@ -134,7 +153,7 @@ constexpr float kMinLeadMarginMs=20.f,kMaxEstimatedLeadMs=250.f;
 enum class Reason : uint8_t {
   Selected,Inactive,Identity,Time,PoseUnavailable,PoseUncertain,StaleFrame,
   Nonfinite,SmallForward,WrongMotion,OutsideWindow,Speed,NoOrdinaryDrive,
-  Width,InsufficientLead,TooEarly,CoastNeedsEvidence,
+  Width,InsufficientLead,TooEarly,CoastNeedsEvidence,StallNeedsEvidence,StallTooEarly,
   CoastNeedsDeceleration=CoastNeedsEvidence // compatibility: numeric code 16
 };
 struct Input {
@@ -167,59 +186,6 @@ struct Decision {
   float forward_deg=NAN,asymmetry_deg=NAN,threshold_deg=NAN;
   float body_distance_deg=NAN,inward_speed_dps=NAN,estimated_zero_ms=NAN;
 };
-inline Decision decide(const Input& in) {
-  Decision out;
-  auto reject=[&](Reason r) {out.reason=r;return out;};
-  if(!in.active)return reject(Reason::Inactive);
-  if(!in.run_id || in.foot_run_id!=in.run_id || !in.peak_id ||
-      (in.peak_side!=1 && in.peak_side!=-1))return reject(Reason::Identity);
-  if(!in.frame_ms || in.frame_ms>in.now_ms || in.peak_id>=in.now_ms ||
-      in.now_ms-in.peak_id>kMaxPeakAgeMs)return reject(Reason::Time);
-  out.frame_age_ms=in.now_ms-in.frame_ms;
-  if(out.frame_age_ms>kMaxFrameAgeMs)return reject(Reason::StaleFrame);
-  if(!in.pose_ready)return reject(Reason::PoseUnavailable);
-  if(!in.pose_confident)return reject(Reason::PoseUncertain);
-  if(!std::isfinite(in.left_deg)||!std::isfinite(in.right_deg)||
-      !std::isfinite(in.left_uncertainty_deg)||!std::isfinite(in.right_uncertainty_deg)||
-      !std::isfinite(in.body_angle_deg)||!std::isfinite(in.body_rate_dps))
-    return reject(Reason::Nonfinite);
-  if(in.left_uncertainty_deg<0 || in.right_uncertainty_deg<0 ||
-      in.left_uncertainty_deg>kMaxUncertaintyDeg || in.right_uncertainty_deg>kMaxUncertaintyDeg)
-    return reject(Reason::PoseUncertain);
-  // Subtract estimated uncertainty instead of rewarding an uncertain large
-  // prediction. Foot-axis polarity is user-confirmed: forward is positive.
-  out.forward_deg=std::fmax(0.f,std::fmax(in.left_deg-in.left_uncertainty_deg,
-                                       in.right_deg-in.right_uncertainty_deg));
-  out.asymmetry_deg=std::fmax(0.f,std::fabs(in.left_deg-in.right_deg)-
-      in.left_uncertainty_deg-in.right_uncertainty_deg);
-  if(out.forward_deg<kMinForwardDeg)return reject(Reason::SmallForward);
-  // Bounded experimental timing map; these coefficients are not CAD fits.
-  out.threshold_deg=std::fmax(1.5f,std::fmin(5.f,
-      1.f+1.2f*out.forward_deg+.3f*out.asymmetry_deg));
-  out.body_distance_deg=in.body_angle_deg*in.peak_side;
-  out.inward_speed_dps=-in.body_rate_dps*in.peak_side;
-  if(out.body_distance_deg<=0 || out.inward_speed_dps<=0)return reject(Reason::WrongMotion);
-  if(out.body_distance_deg<kMinBodyDistanceDeg || out.body_distance_deg>out.threshold_deg)
-    return reject(Reason::OutsideWindow);
-  if(out.inward_speed_dps<kMinInwardSpeedDps || out.inward_speed_dps>kMaxInwardSpeedDps)
-    return reject(Reason::Speed);
-  if(in.normal_drive_selected==in.normal_coast_selected)return reject(Reason::NoOrdinaryDrive);
-  const bool coast=in.normal_coast_selected;
-  if(coast && !in.inward_decelerating && !in.anticipated_shape_need)
-    return reject(Reason::CoastNeedsEvidence);
-  if(coast && in.normal_width_ms)return reject(Reason::Width);
-  const uint16_t requested=coast?kCoastAssistPulseMs:in.normal_width_ms;
-  // Preserve the ordinary proposal at this decision state. Never truncate a
-  // wider ordinary pulse into a weaker early pulse to obtain eligibility.
-  if(!requested || requested>kMaxPulseMs)return reject(Reason::Width);
-  out.estimated_zero_ms=1000.f*out.body_distance_deg/out.inward_speed_dps;
-  if(out.estimated_zero_ms<requested+kMinLeadMarginMs)
-    return reject(Reason::InsufficientLead);
-  if(out.estimated_zero_ms>kMaxEstimatedLeadMs)return reject(Reason::TooEarly);
-  out.selected=true;out.coast_assist=coast;out.reason=Reason::Selected;out.width_ms=requested;
-  return out;
-}
-
 // Recheck after the actual tilt/wheel/timing guards. A smaller guarded width
 // declines early intervention; ordinary ZERO keeps its existing opportunity.
 // The runner must also recheck current identity, phase, clocks and hardware.
@@ -229,8 +195,8 @@ inline bool widthPreserved(const Decision& d,uint16_t guarded_width_ms) {
 }
 }
 
-// Separate v12 trial. Reuses the v11 input vocabulary without changing its
-// selector or firmware behavior. This is not a contact/torque safety proof.
+// Shared timing map; trial limits set the maximum width and availability of
+// the confirmed-stall route.
 namespace foot_support_assist_v12 {
 constexpr uint32_t kMaxFrameAgeMs=foot_support_assist::kMaxFrameAgeMs;
 constexpr uint32_t kMaxPeakAgeMs=foot_support_assist::kMaxPeakAgeMs;
@@ -247,12 +213,7 @@ constexpr float kMaxStallEstimatedLeadMs=500.f;
 
 enum class PredictionSource : uint8_t { Unknown,History,Local };
 enum class Mode : uint8_t { None,OrdinaryRelocation,CoastAssist,StallOrdinaryRelocation,StallCoastAssist };
-enum class Reason : uint8_t {
-  Selected,Inactive,Identity,Time,PoseUnavailable,PoseUncertain,StaleFrame,
-  Nonfinite,SmallForward,WrongMotion,OutsideWindow,Speed,NoOrdinaryDrive,
-  Width,InsufficientLead,TooEarly,CoastNeedsEvidence,StallNeedsEvidence,StallTooEarly,
-  CoastNeedsDeceleration=CoastNeedsEvidence
-};
+using Reason=foot_support_assist::Reason;
 struct Input : foot_support_assist::Input {
   // Causal local observations must confirm the dominant lower-margin foot is
   // Returning. A historical forecast or a single falling/noisy frame is not
@@ -266,15 +227,10 @@ struct Limits {
   uint16_t max_ordinary_width_ms=80;
   bool allow_stall_route=true;
 };
-struct Decision {
-  bool selected=false,coast_assist=false,stall_route=false;
-  Reason reason=Reason::Inactive;
+struct Decision : foot_support_assist::Decision {
+  bool stall_route=false;
   Mode mode=Mode::None;
   PredictionSource prediction_source=PredictionSource::Unknown;
-  uint16_t width_ms=0;
-  uint32_t frame_age_ms=0;
-  float forward_deg=NAN,asymmetry_deg=NAN,threshold_deg=NAN;
-  float body_distance_deg=NAN,inward_speed_dps=NAN,estimated_zero_ms=NAN;
 };
 inline Decision decide(const Input& in,const Limits& limits=Limits{}) {
   Decision out;out.prediction_source=in.prediction_source;
@@ -300,8 +256,8 @@ inline Decision decide(const Input& in,const Limits& limits=Limits{}) {
   out.asymmetry_deg=std::fmax(0.f,std::fabs(in.left_deg-in.right_deg)-
       in.left_uncertainty_deg-in.right_uncertainty_deg);
   if(out.forward_deg<kMinForwardDeg)return reject(Reason::SmallForward);
-  out.threshold_deg=std::fmax(1.5f,std::fmin(5.f,
-      1.f+1.2f*out.forward_deg+.3f*out.asymmetry_deg));
+  // A qualified forward swing already gives a threshold of at least 2.2 deg.
+  out.threshold_deg=std::fmin(5.f,1.f+1.2f*out.forward_deg+.3f*out.asymmetry_deg);
   out.body_distance_deg=in.body_angle_deg*in.peak_side;
   out.inward_speed_dps=-in.body_rate_dps*in.peak_side;
   if(out.body_distance_deg<=0 || out.inward_speed_dps<=0)return reject(Reason::WrongMotion);
@@ -316,9 +272,9 @@ inline Decision decide(const Input& in,const Limits& limits=Limits{}) {
   if(coast && !in.inward_decelerating && !in.anticipated_shape_need)
     return reject(Reason::CoastNeedsEvidence);
   if(coast && in.normal_width_ms)return reject(Reason::Width);
-  const uint16_t cap=limits.max_ordinary_width_ms<kMaxPulseMs?limits.max_ordinary_width_ms:kMaxPulseMs;
+  const uint16_t cap=std::min(limits.max_ordinary_width_ms,kMaxPulseMs);
   const uint16_t requested=coast?kCoastAssistPulseMs:in.normal_width_ms;
-  if(!requested || (!coast && requested>cap) || (coast && requested>kCoastAssistPulseMs))
+  if(!requested || (!coast && requested>cap))
     return reject(Reason::Width);
   out.estimated_zero_ms=1000.f*out.body_distance_deg/out.inward_speed_dps;
   // Never relax the short-lead rejection. This is a constant-speed estimate,
@@ -344,6 +300,19 @@ inline bool widthPreserved(const Decision& d,uint16_t guarded_width_ms) {
   return d.selected && d.width_ms>0 &&
       d.width_ms<=(d.coast_assist?kCoastAssistPulseMs:kMaxPulseMs) &&
       guarded_width_ms==d.width_ms;
+}
+}
+
+// Earlier trials used the same shape and timing decision, capped at 60 ms
+// without the longer confirmed-stall route. Keep one implementation for both.
+namespace foot_support_assist {
+inline Decision decide(const Input& in) {
+  foot_support_assist_v12::Input input;
+  static_cast<Input&>(input)=in;
+  foot_support_assist_v12::Limits limits;
+  limits.max_ordinary_width_ms=kMaxPulseMs;
+  limits.allow_stall_route=false;
+  return foot_support_assist_v12::decide(input,limits);
 }
 }
 
@@ -466,9 +435,8 @@ class ReturnDetector {
     // Extend the locally observed loss of the effective rate-energy proxy
     // toward mechanical zero. This is a provisional reachability budget,
     // not a calibrated potential barrier or an inferred energy-neutral point.
-    const float c=walking_energy_policy::passiveCoefficients(-in.side).omega2_j;
-    const float rad=lateral_energy::kRadPerDeg;
-    out.request_j=std::fmin(.5f*in.target_j,c*rad*rad*(2*acceleration_*distance-speed*speed));
+    const float needed=coast_motion::energyShortfall(-in.side,distance,speed,0.f,acceleration_);
+    out.request_j=std::fmin(.5f*in.target_j,needed);
     if(!pending_)pending_=in.now;
     out.selected=in.now-pending_>=6;
     return out;
@@ -565,7 +533,7 @@ inline bool canCoastToArc(float angle,float signed_rate,float terminal,float dec
   const float carry=support_transfer_plan::kCarryDps;
   return angle>0 && signed_rate<0 && terminal<0 && decel>0 &&
       std::isfinite(angle) && std::isfinite(signed_rate) && std::isfinite(terminal) && std::isfinite(decel) &&
-      signed_rate*signed_rate >= 2.f*decel*(angle-terminal)+carry*carry;
+      signed_rate*signed_rate >= coast_motion::requiredSpeedSquared(angle-terminal,carry,decel);
 }
 
 // A completed left aid is a new observation horizon. While the body is still
@@ -684,7 +652,7 @@ class PostAidObserver {
     const float carry=support_transfer_plan::kCarryDps;
     out.gross_work_limit_j=.5f*in.target_j-first_work_;
     const float terminal=continuation ? support_transfer_plan::arcEntryDeg(-1,l.measured+in.fore_aft_deg) : 0.f;
-    out.request_j=std::fmin(out.gross_work_limit_j,kinetic*(2.f*conservative*(in.angle_deg-terminal)+carry*carry-speed*speed));
+    out.request_j=std::fmin(out.gross_work_limit_j,return_crossing_work::energyShortfall(in.angle_deg,terminal,speed,carry,conservative));
     if (!(out.request_j>0)) return out;
     // Keep the command inside the observed inward interval even allowing
     // the same five ms of dispatch latency as the normal freshness gate.
@@ -779,9 +747,7 @@ class Observer {
     if(pending_evidence_!=out.evidence || !pending_ms_) {
       pending_evidence_=out.evidence;pending_ms_=in.now;
     }
-    const float c=walking_energy_policy::passiveCoefficients(-in.side).omega2_j;
-    const float rad=lateral_energy::kRadPerDeg;
-    const float requested=c*rad*rad*(2.f*acceleration_*distance-speed*speed);
+    const float requested=coast_motion::energyShortfall(-in.side,distance,speed,0.f,acceleration_);
     out.request_j=std::fmin((dropout?.25f:.5f)*in.target_j,std::fmax(0.f,requested));
     out.selected=out.request_j>0 && in.now-pending_ms_>=(dropout?12u:6u);
     return out;
@@ -833,7 +799,7 @@ class Observer {
         now_us-static_cast<uint32_t>(l.image_us)>periodic_foot::maximum_age_us ||
         !(std::fabs(in.fore_aft_deg)<=10 && std::fabs(l.measured)<=20 && std::fabs(r.measured)<=20 &&
           l.measured>r.measured && l.measured-r.measured<3 && in.target_j>0 && std::isfinite(in.target_j))) return out;
-    const float stop=speed*speed/(2.f*deceleration);
+    const float stop=coast_motion::stoppingDistanceDeg(speed,deceleration);
     if (stop>=in.angle_deg) return out;
     const float gap=support_transfer_plan::supportGap(l.measured,r.measured,in.fore_aft_deg,in.angle_deg);
     Evidence reason=Evidence::Unavailable;
@@ -866,9 +832,7 @@ class Observer {
     if (reason==Evidence::Unavailable) return out;
     const float entry=support_transfer_plan::arcEntryDeg(-1,l.measured+in.fore_aft_deg);
     if (reason==Evidence::PredictedArcShortfall) out.terminal_deg=entry;
-    const float c=walking_energy_policy::passiveCoefficients(-1).omega2_j;
-    const float rad=lateral_energy::kRadPerDeg, carry=support_transfer_plan::kCarryDps;
-    const float needed=c*rad*rad*(2*deceleration*(in.angle_deg-entry)-speed*speed+carry*carry);
+    const float needed=return_crossing_work::energyShortfall(in.angle_deg,entry,speed,support_transfer_plan::kCarryDps,deceleration);
     out.request_j=std::fmin(.25f*in.target_j,needed);
     out.selected=out.request_j>0; out.evidence=reason;
     out.deceleration_dps2=deceleration; out.stopping_distance_deg=stop;

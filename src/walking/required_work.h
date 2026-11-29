@@ -41,6 +41,18 @@ struct Decision {
   float deficit_j=NAN,request_j=NAN,q_mas=0,predicted_work_j=0;
   float predicted_arrival_j=NAN,unmet_j=NAN,maximum_work_j=NAN;
   float coast_residual_q_mas=NAN,inbound_loss_proxy_j=NAN;
+
+  // Signed deficit in joules, with a non-negative floor for a measured return shortfall.
+  bool requestWork(float turn_j=0.f, float floor_j=0.f) {
+    deficit_j=target_j+peak_correction_j+extra_energy_j-available_j;
+    if (!std::isfinite(turn_j)) {
+      valid=selected=false;
+      return false;
+    }
+    deficit_j+=turn_j;
+    request_j=std::fmax(floor_j,deficit_j);
+    return true;
+  }
 };
 
 inline bool computePeakWork(const lateral_energy::Geometry& geometry,
@@ -92,8 +104,7 @@ inline bool computePeakWork(const lateral_energy::Geometry& geometry,
   }
   out.extra_energy_j=std::fmin(in.extra_energy_j,.5f*out.target_j);
   out.extra_energy_clamped=out.extra_energy_j!=in.extra_energy_j;
-  out.deficit_j=out.target_j+out.peak_correction_j+out.extra_energy_j-out.available_j;
-  out.request_j=std::fmax(0.f,out.deficit_j);
+  out.requestWork();
   out.coast_residual_q_mas=in.initial_current_ma*kCoastFallTauS;
   // The inherited response was fitted to pulse-only Q, with pulse/coast effects
   // folded into its arrival response. Adding a fresh tail to its Q would
@@ -119,17 +130,16 @@ struct Input : walking_energy_policy::Input {
 using Decision=walking_energy_policy::Decision;
 
 inline bool updateWorkRequest(Decision& out, const Input& in) {
+#if WALKING_TURN_OBSERVER
+  const float turn_j=in.turn_adjustment_j;
+#else
+  constexpr float turn_j=0.f;
+#endif
   if(!out.valid || !std::isfinite(in.arrival_bias_j) || !std::isfinite(in.return_work_j) || in.return_work_j<0)
     {out.valid=out.selected=false;return false;}
   const float limit=.25f*out.target_j;
   out.available_j=std::fmax(0.f,out.available_j+std::fmax(-limit,std::fmin(limit,in.arrival_bias_j)));
-  out.deficit_j=out.target_j+out.peak_correction_j+out.extra_energy_j-out.available_j;
-#if WALKING_TURN_OBSERVER
-  if (!std::isfinite(in.turn_adjustment_j)) {out.valid=out.selected=false;return false;}
-  out.deficit_j+=in.turn_adjustment_j;
-#endif
-  out.request_j=std::fmax(std::fmax(0.f,out.deficit_j),std::fmin(.5f*out.target_j,in.return_work_j));
-  return true;
+  return out.requestWork(turn_j,std::fmin(.5f*out.target_j,in.return_work_j));
 }
 
 class ArrivalFeedback {
@@ -156,14 +166,6 @@ class ArrivalFeedback {
   struct State{float j=0;uint32_t ms=0;uint8_t count=0;};State state_[2];
 };
 } // namespace walking_return_energy
-
-namespace return_crossing_work {
-inline float energyShortfall(float angle,float terminal,float speed,float residual,float decel) {
-  const float rad=lateral_energy::kRadPerDeg;
-  return walking_energy_policy::passiveCoefficients(-1).omega2_j*rad*rad*
-      (2.f*decel*(angle-terminal)+residual*residual-speed*speed);
-}
-} // namespace return_crossing_work
 
 // Extension of an already accepted return-aid event. No timing or current
 // command is generated here. The trial data cover only motion to the left.
@@ -247,9 +249,8 @@ inline Result evaluate(const Input& in) {
     out.reason=Reason::UncertainPivot;return out;
   }
   out.terminal_deg=support_transfer_plan::arcEntryDeg(in.side,in.left_deg+in.fore_aft_deg);
-  const float c=walking_energy_policy::passiveCoefficients(in.side).omega2_j;
-  const float rad=lateral_energy::kRadPerDeg, carry=support_transfer_plan::kCarryDps;
-  const float extra=c*rad*rad*(2*in.decel_dps2*std::fabs(out.terminal_deg)+carry*carry);
+  const float extra=coast_motion::energyShortfall(in.side,std::fabs(out.terminal_deg),
+      0.f,support_transfer_plan::kCarryDps,in.decel_dps2);
   out.extra_j=std::fmax(0.f,std::fmin(.5f*in.target_j-in.base_j,extra));
   out.reason=Reason::Eligible;
   return out;
@@ -331,9 +332,8 @@ class ReturnHistory {
     out.limit_ms=recent_[0].elapsed_ms<recent_[1].elapsed_ms?recent_[0].elapsed_ms:recent_[1].elapsed_ms;
     out.deceleration=std::fmin(recent_[0].state.deceleration,recent_[1].state.deceleration);
     if (out.deceleration<=state.deceleration) return out;
-    const float rad=lateral_energy::kRadPerDeg, carry=support_transfer_plan::kCarryDps;
-    const float work=walking_energy_policy::passiveCoefficients(-1).omega2_j*rad*rad*
-        (2.f*out.deceleration*(state.body_deg-state.terminal_deg)-state.speed_dps*state.speed_dps+carry*carry);
+    const float work=return_crossing_work::energyShortfall(state.body_deg,state.terminal_deg,
+        state.speed_dps,support_transfer_plan::kCarryDps,out.deceleration);
     out.request_j=std::fmin(.5f*state.target_j,std::fmax(0.f,work));
     return out;
   }

@@ -211,6 +211,15 @@ static void existingAidTail() {
 }
 
 int main() {
+  // Reference tangent for the 5 mm inner edge on a 150 mm circular sole.
+  constexpr double rad_per_deg = 0.017453292519943295;
+  for (int pitch = -30; pitch <= 30; ++pitch) {
+    const double edge_mm = 5.0 * std::cos(pitch * rad_per_deg);
+    const double entry_deg = std::atan2(edge_mm, std::sqrt(150.0*150.0 - 5.0*5.0)) / rad_per_deg;
+    for (int side : {-1, 1}) {
+      assert(std::fabs(st::arcEntryDeg(side, static_cast<float>(pitch)) - side*entry_deg) < 0.00016);
+    }
+  }
   existingAidTail();
   lateral_energy::CurrentTable current;
   auto in=approach();

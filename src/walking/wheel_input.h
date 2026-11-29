@@ -11,13 +11,15 @@ namespace wheel_input {
 // Positive work request, previously validated cap. If the cap cannot cover the
 // request, its residual is reported by the caller after evaluating this width.
 inline uint16_t widthForWork(const lateral_energy::CurrentTable& current,
-    const walking_energy_policy::Input& in, float requested_j) {
+    const walking_energy_policy::Input& in, float requested_j, uint16_t& evaluations) {
   const auto coefficients = lateral_energy::coefficients(in.side);
   const float omega = in.rate_dps * lateral_energy::kRadPerDeg;
   uint16_t low = 0, high = in.cap_ms;
   while (high - low > 1) {
     const uint16_t mid = (low + high) / 2;
     const float q = lateral_energy::charge(current, mid, in.initial_current_ma, in.goal_current_ma);
+    ++evaluations;
+    if (!std::isfinite(q)) return UINT16_MAX;
     if (q < 0 || lateral_energy::work(coefficients, omega, q) < requested_j) low = mid;
     else high = mid;
   }
@@ -405,7 +407,8 @@ class ForeAftGuard {
 }
 
 namespace walking_energy_policy {
-inline Decision decide(const lateral_energy::Geometry& geometry,
+// Common physical request and actuator capacity, before choosing any width.
+inline Decision peakBudget(const lateral_energy::Geometry& geometry,
     const lateral_energy::CurrentTable& current,const Input& in){
   Decision out;
   if (!computePeakWork(geometry, current, in, out)) return out;
@@ -416,18 +419,23 @@ inline Decision decide(const lateral_energy::Geometry& geometry,
   out.maximum_work_j=maximum_q>0?lateral_energy::work(c,omega,maximum_q):0.f;
   if(!std::isfinite(out.maximum_work_j) || out.maximum_work_j<0)return out;
   out.predicted_arrival_j=out.available_j;
+  out.valid=out.selected=true;
+  return out;
+}
+
+inline Decision decide(const lateral_energy::Geometry& geometry,
+    const lateral_energy::CurrentTable& current,const Input& in){
+  auto out=peakBudget(geometry,current,in);
+  if(!out.valid)return out;
+  const auto c=lateral_energy::coefficients(in.side);
+  const float omega=in.rate_dps*lateral_energy::kRadPerDeg;
   float error=out.request_j; // The zero-width candidate: no new pulse work.
   // W(Q) is monotone for Q>=0. Find the crossing then compare nearby integer
   // widths by ENERGY error. No fixed +/-ms rule sets the selected command.
-  uint16_t lo=0,hi=in.cap_ms;
   if(out.request_j>0){
-    while(hi-lo>1){
-      const uint16_t mid=static_cast<uint16_t>((lo+hi)/2);
-      const float q=lateral_energy::charge(current,mid,in.initial_current_ma,in.goal_current_ma);
-      ++out.evaluations;
-      if(q<0 || lateral_energy::work(c,omega,q)<out.request_j)lo=mid;else hi=mid;
-    }
-    const uint16_t candidates[3]={lo,hi,in.cap_ms};
+    const uint16_t hi=wheel_input::widthForWork(current,in,out.request_j,out.evaluations);
+    if(hi==UINT16_MAX){out.valid=out.selected=false;return out;}
+    const uint16_t candidates[3]={static_cast<uint16_t>(hi-1),hi,in.cap_ms};
     for(uint16_t width:candidates){
       const float q=lateral_energy::charge(current,width,in.initial_current_ma,in.goal_current_ma);
       ++out.evaluations;
@@ -517,49 +525,53 @@ inline Decision atWidth(Decision out,const lateral_energy::CurrentTable& current
 }
 }
 
+// A positive peak request with reverse net charge even at the cap vetoes
+// the observation before a return-stage budget is substituted.
+inline Decision peakBudget(const lateral_energy::Geometry& geometry,
+    const lateral_energy::CurrentTable& current,const Input& in) {
+  auto out=walking_energy_policy::peakBudget(geometry,current,in);
+  if(out.valid && out.request_j>0 && out.maximum_work_j==0 &&
+      lateral_energy::charge(current,in.cap_ms,in.initial_current_ma,in.goal_current_ma)<0)
+    return detail::atWidth(out,current,in,in.cap_ms);
+  return out;
+}
+
+inline Decision selectWidth(Decision out,const lateral_energy::CurrentTable& current,
+    const Input& in,uint16_t forced=UINT16_MAX) {
+  if(!out.valid)return out;
+  if(forced!=UINT16_MAX) {
+    // A guard may shorten the minimum covering width. It would lengthen
+    // it precisely when the previous integer width already covers the work.
+    bool longer=forced>in.cap_ms || (forced>0 && out.request_j==0);
+    if(!longer && forced>1 && out.maximum_work_j>=out.request_j) {
+      const float q=lateral_energy::charge(current,forced-1,in.initial_current_ma,in.goal_current_ma);
+      ++out.evaluations;
+      longer=!std::isfinite(q) || (q>=0 && lateral_energy::work(lateral_energy::coefficients(in.side),
+          in.rate_dps*lateral_energy::kRadPerDeg,q)>=out.request_j);
+    }
+    if(longer){out.valid=out.selected=false;out.reason=Reason::Invalid;return out;}
+    return detail::atWidth(out,current,in,forced);
+  }
+  uint16_t width=0;
+  if(out.request_j>0) {
+    width=out.maximum_work_j<out.request_j ? in.cap_ms :
+        wheel_input::widthForWork(current,in,out.request_j,out.evaluations);
+  }
+  if(width==UINT16_MAX) {
+    out.valid=out.selected=false;out.reason=Reason::Invalid;return out;
+  }
+  return detail::atWidth(out,current,in,width);
+}
+
 inline Decision decide(const lateral_energy::Geometry& geometry,
     const lateral_energy::CurrentTable& current,const Input& in){
-  // Reuse the frozen v14 energy accounting and validity checks (including
-  // cap0 invalid). Its nearest-width choice is discarded below.
-  auto out=walking_energy_policy::decide(geometry,current,in);
-  if(!out.valid)return out;
-  out.evaluations=0;
-  if(out.request_j==0.f)return detail::atWidth(out,current,in,0);
-  const auto c=lateral_energy::coefficients(in.side);
-  const float omega=in.rate_dps*lateral_energy::kRadPerDeg;
-  const float maximum_q=lateral_energy::charge(current,in.cap_ms,in.initial_current_ma,in.goal_current_ma);
-  if(!std::isfinite(maximum_q) || maximum_q<0){
-    return detail::atWidth(out,current,in,in.cap_ms);
-  }
-  // 80ms is the inherited engineering envelope, not a physics-derived bound.
-  // If even the cap cannot cover the request, report its remaining deficit.
-  if(out.maximum_work_j<out.request_j)return detail::atWidth(out,current,in,in.cap_ms);
-  uint16_t lo=0,hi=in.cap_ms;
-  while(hi-lo>1){
-    const uint16_t mid=static_cast<uint16_t>((lo+hi)/2);
-    const float q=lateral_energy::charge(current,mid,in.initial_current_ma,in.goal_current_ma);
-    ++out.evaluations;
-    if(!std::isfinite(q)){
-      out.valid=out.selected=false;out.reason=Reason::Invalid;return out;
-    }
-    if(q<0 || lateral_energy::work(c,omega,q)<out.request_j)lo=mid;
-    else hi=mid;
-  }
-  // Unlike nearest-energy rounding, this is the least integer width whose
-  // predicted work reaches a positive request. Tiny requests never round down
-  // to surplus coast.
-  return detail::atWidth(out,current,in,hi);
+  return selectWidth(walking_energy_policy_v15::peakBudget(geometry,current,in),current,in);
 }
 
 inline Decision evaluateWidth(const lateral_energy::Geometry& geometry,
     const lateral_energy::CurrentTable& current,const Input& in,uint16_t actual_width_ms){
-  auto out=walking_energy_policy_v15::decide(geometry,current,in);
-  // A post-selection guard may only shorten the selected command. In
-  // particular, a zero-request coast cannot acquire a positive pulse here.
-  if(!out.valid || actual_width_ms>in.cap_ms || actual_width_ms>out.width_ms){
-    out.valid=out.selected=false;out.reason=Reason::Invalid;return out;
-  }
-  return detail::atWidth(out,current,in,actual_width_ms);
+  if(actual_width_ms>in.cap_ms)return Decision{};
+  return selectWidth(walking_energy_policy_v15::peakBudget(geometry,current,in),current,in,actual_width_ms);
 }
 
 inline bool earlyAdmissible(const Decision& post_guard,float epsilon_j=kEnergyRoundoffJ){
@@ -631,20 +643,14 @@ inline bool optionalMainAdmissible(const walking_energy_policy::Decision& post_g
 namespace walking_return_energy {
 inline Decision select(const lateral_energy::Geometry& g,const lateral_energy::CurrentTable& table,
     const Input& in,uint16_t forced=UINT16_MAX){
-  auto out=walking_energy_policy_v15::decide(g,table,in);
+  auto out=walking_energy_policy_v15::peakBudget(g,table,in);
   if (!updateWorkRequest(out, in)) return out;
-  if(out.request_j==0){
-    if(forced!=UINT16_MAX && forced!=0){out.valid=out.selected=false;return out;}
-    return walking_energy_policy_v15::detail::atWidth(out,table,in,0);
-  }
-  const uint16_t hi=wheel_input::widthForWork(table,in,out.request_j);
-  const auto chosen=walking_energy_policy_v15::detail::atWidth(out,table,in,hi);
-  if(forced==UINT16_MAX)return chosen;
-  if(forced>chosen.width_ms){out.valid=out.selected=false;return out;}
-  return walking_energy_policy_v15::detail::atWidth(out,table,in,forced);
+  return walking_energy_policy_v15::selectWidth(out,table,in,forced);
 }
 inline Decision decide(const lateral_energy::Geometry& g,const lateral_energy::CurrentTable& t,const Input& in){auto d=select(g,t,in);d.extrapolated=true;return d;}
-inline Decision evaluateWidth(const lateral_energy::Geometry& g,const lateral_energy::CurrentTable& t,const Input& in,uint16_t width){auto d=select(g,t,in,width);d.extrapolated=true;return d;}
+inline Decision evaluateWidth(const lateral_energy::Geometry& g,const lateral_energy::CurrentTable& t,const Input& in,uint16_t width){
+  auto d=width>in.cap_ms?Decision{}:select(g,t,in,width);d.extrapolated=true;return d;
+}
 inline bool earlyAdmissible(const Decision& d){return walking_energy_policy_v15::earlyAdmissible(d);}
 } // namespace walking_return_energy
 
@@ -666,7 +672,7 @@ class Ledger {
   bool sourcePeak(uint32_t peak){
     if(!peak)return false;
     if(peak==peak_ms_)return true;
-    if(active_ || (peak_ms_ && peak<peak_ms_))return false;
+    if(active() || (peak_ms_ && peak<peak_ms_))return false;
     reset();peak_ms_=peak;return true;
   }
   uint16_t cap(uint32_t peak,uint16_t requested_cap=kEnvelopeMs)const{
@@ -674,50 +680,44 @@ class Ledger {
     const uint16_t available=remaining();
     return requested_cap<available?requested_cap:available;
   }
-  bool allowAid(uint32_t peak)const{
-    return matches(peak) && !active_ && !aid_used_ && !main_used_ && remaining()>0;
+  // Aids have a fixed order. The main input can close the half-cycle at any
+  // stage, including a zero-width coast after the time budget is exhausted.
+  bool allows(Kind kind,uint32_t peak) const {
+    if (!matches(peak) || active() || main_used_) return false;
+    if (kind==Kind::Main) return true;
+    if (remaining()==0) return false;
+    switch (kind) {
+      case Kind::ReturnAid: return accepted_aids_==0;
+      case Kind::PostAid:   return accepted_aids_==1;
+      case Kind::Recheck:   return accepted_aids_==2;
+      default:              return false;
+    }
   }
-  bool allowPostAid(uint32_t peak)const{
-    return matches(peak) && !active_ && aid_used_ && !post_aid_used_ && !main_used_ && remaining()>0;
-  }
-  bool allowRecheck(uint32_t peak)const{
-    return matches(peak) && !active_ && post_aid_used_ && !recheck_used_ && !main_used_ && remaining()>0;
-  }
-  // A main coast may consume the real ZERO even if the aid used the entire
-  // envelope. Positive main widths must still pass cap()/accepted().
-  bool allowMain(uint32_t peak)const{
-    return matches(peak) && !active_ && !main_used_;
-  }
+  bool allowAid(uint32_t peak)const{return allows(Kind::ReturnAid,peak);}
+  bool allowPostAid(uint32_t peak)const{return allows(Kind::PostAid,peak);}
+  bool allowRecheck(uint32_t peak)const{return allows(Kind::Recheck,peak);}
+  bool allowMain(uint32_t peak)const{return allows(Kind::Main,peak);}
   // Call only after transport acceptance, or for a valid zero-width main
   // coast. A failed write has no reservation. Uncertain transport is handled
   // by the runner's existing unresolved-command stop, never by retrying here.
   bool accepted(Kind kind,uint16_t width){
-    if(kind==Kind::ReturnAid){
-      if(!allowAid(peak_ms_) || !width || width>remaining())return false;
-      aid_used_=true;
-    }else if(kind==Kind::PostAid){
-      if(!allowPostAid(peak_ms_) || !width || width>remaining())return false;
-      post_aid_used_=true;
-    }else if(kind==Kind::Recheck){
-      if(!allowRecheck(peak_ms_) || !width || width>remaining())return false;
-      recheck_used_=true;
-    }else if(kind==Kind::Main){
-      if(!allowMain(peak_ms_) || width>remaining())return false;
-      main_used_=true;
-    }else return false;
-    reserved_ms_=width;active_=width>0;return true;
+    if (!allows(kind,peak_ms_) || width>remaining() || (!width && kind!=Kind::Main)) return false;
+    if (kind==Kind::Main) main_used_=true;
+    else ++accepted_aids_;
+    reserved_ms_=width;
+    return true;
   }
   // Completion is counted once. Replace the in-flight planned reservation by
   // all actual elapsed software time, including a late stop. Never clamp the
   // observation to the planned width or let uint32 accumulation wrap.
   bool complete(uint32_t actual_elapsed){
-    if(!active_)return false;
+    if(!active())return false;
     spent_ms_=actual_elapsed>UINT32_MAX-spent_ms_?UINT32_MAX:spent_ms_+actual_elapsed;
-    active_=false;reserved_ms_=0;return true;
+    reserved_ms_=0;return true;
   }
-  bool aidUsed()const{return aid_used_;}
+  bool aidUsed()const{return accepted_aids_!=0;}
   bool mainUsed()const{return main_used_;}
-  bool active()const{return active_;}
+  bool active()const{return reserved_ms_!=0;}
   uint32_t peakMs()const{return peak_ms_;}
   uint32_t spentMs()const{return spent_ms_;}
   uint16_t reservedMs()const{return reserved_ms_;}
@@ -730,17 +730,16 @@ class Ledger {
   bool matches(uint32_t peak)const{return peak && peak==peak_ms_;}
   uint32_t peak_ms_=0,spent_ms_=0;
   uint16_t reserved_ms_=0;
-  bool active_=false,aid_used_=false,post_aid_used_=false,recheck_used_=false,main_used_=false;
+  uint8_t accepted_aids_=0;
+  bool main_used_=false;
 };
 
 namespace detail {
-inline walking_return_energy::Decision selectReturnAid(
+inline walking_return_energy::Decision returnAidBudget(
     const lateral_energy::Geometry& geometry,const lateral_energy::CurrentTable& current,
-    const walking_return_energy::Input& in,uint16_t forced=UINT16_MAX){
-  // Reuse current validation and the same empirical excitation response. Its
-  // ordinary-arrival request is discarded: neither current-angle nominal U,
-  // fitted passive reservoir nor arrival feedback pays for this return aid.
-  auto out=walking_energy_policy_v15::decide(geometry,current,in);
+    const walking_return_energy::Input& in){
+  // The aid pays the local return deficit, up to half the target energy.
+  auto out=walking_energy_policy_v15::peakBudget(geometry,current,in);
   if(!out.valid || !std::isfinite(in.return_work_j) || in.return_work_j<=0){
     out.valid=out.selected=false;return out;
   }
@@ -749,16 +748,21 @@ inline walking_return_energy::Decision selectReturnAid(
   out.extra_energy_j=0;out.inbound_loss_proxy_j=0;
   out.request_j=std::fmin(.5f*out.target_j,in.return_work_j);
   out.deficit_j=out.request_j;
-  const uint16_t hi=wheel_input::widthForWork(current,in,out.request_j);
-  if(forced!=UINT16_MAX && forced>hi){out.valid=out.selected=false;return out;}
-  out=walking_energy_policy_v15::detail::atWidth(out,current,in,forced==UINT16_MAX?hi:forced);
+  out.extrapolated=true;return out;
+}
+inline walking_return_energy::Decision selectReturnAid(
+    const lateral_energy::Geometry& geometry,const lateral_energy::CurrentTable& current,
+    const walking_return_energy::Input& in,uint16_t forced){
+  auto out=returnAidBudget(geometry,current,in);
+  if(!out.valid)return out;
+  out=walking_energy_policy_v15::selectWidth(out,current,in,forced);
   out.extrapolated=true;return out;
 }
 }
 inline walking_return_energy::Decision decideReturnAid(
     const lateral_energy::Geometry& geometry,const lateral_energy::CurrentTable& current,
     const walking_return_energy::Input& in){
-  return detail::selectReturnAid(geometry,current,in);
+  return detail::selectReturnAid(geometry,current,in,UINT16_MAX);
 }
 inline walking_return_energy::Decision evaluateReturnAidWidth(
     const lateral_energy::Geometry& geometry,const lateral_energy::CurrentTable& current,
@@ -784,7 +788,7 @@ inline walking_return_energy::Decision selectPostAid(const lateral_energy::Geome
   using Decision=walking_return_energy::Decision;
   if (!(in.side==-1 && in.initial_current_ma>=0 && in.initial_current_ma<in.goal_current_ma &&
         gross_limit>0 && std::isfinite(gross_limit))) return Decision{};
-  auto out=decideReturnAid(geometry,current,in);
+  auto out=detail::returnAidBudget(geometry,current,in);
   if (!out.valid) return Decision{};
   const auto c=lateral_energy::coefficients(-1);
   const float omega=in.rate_dps*lateral_energy::kRadPerDeg;

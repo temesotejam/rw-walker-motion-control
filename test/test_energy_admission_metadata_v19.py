@@ -370,6 +370,7 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
             else:
                 assert 'arc_aids' not in block
             assert block['revision'] == block['selector_revision'] == revision and block['branch'] == 24
+            assert block['control_math_revision'] == 2
             assert block['combined_half_cycle_envelope_ms'] == 80 and block['main_at_real_zero_after_aid'] is True
             assert block['completion_reason_names'][5] == 'mechanical_zero_cutoff'
             assert 'not_next_peak' in block['aid_prediction_semantics']
