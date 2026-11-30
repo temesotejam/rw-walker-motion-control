@@ -71,6 +71,13 @@ int main(){
   }
  }
  auto in=input();const auto aid=b::decideReturnAid(g,table,in);
+ // Transfer only real unspent milliseconds after a matched adjacent half.
+ {b::Ledger l;assert(l.sourcePeak(100,1));assert(l.accepted(b::Kind::Main,18));assert(l.complete(19));
+  assert(l.sourcePeak(500,-1,true));assert(l.mainCredit()==20 && l.measuredFootCredit()==61);
+  assert(l.accepted(b::Kind::ReturnAid,61));assert(l.complete(61));
+  assert(!l.accepted(b::Kind::Main,81,61) && !l.accepted(b::Kind::Main,80,62));
+  assert(l.accepted(b::Kind::Main,80,61));assert(l.complete(80));
+  assert(l.sourcePeak(900,1,true) && l.remaining()==19 && l.measuredFootCredit()==0);}
  assert(aid.valid && !aid.coast && aid.extrapolated && aid.width_ms>15);
  assert(aid.available_j==0 && close(aid.request_j,in.return_work_j));
  assert(aid.predicted_work_j+1e-9f>=aid.request_j && close(aid.predicted_arrival_j,aid.predicted_work_j));
@@ -253,6 +260,42 @@ int main(){
    terminal.rate_dps=1;terminal.goal_current_ma=0;
    assert(!b::decideReturnAid(g,table,terminal).valid);
   }
+ }
+ // 36604545: the real receiving-arc request at 18.639 s. Reserving for
+ // a central crossing that never came had left 34.165 microjoules unmet.
+ {
+   auto x=input();x.event_energy=true;x.side=1;x.body_angle_deg=-8.3156f;x.rate_dps=16.455f;
+   x.previous_peak_deg=9.79153f;x.same_side_peak_deg=2.75805f;
+   x.initial_current_ma=-8.1383f;x.goal_current_ma=325.2983f;x.cap_ms=80;x.return_work_j=160.058e-6f;
+   const float loss=89.1666f;
+   wheel_cycle_guard::Controller wheel;wheel.limit(-1,571.27f,true,18306,79);
+   auto allocation=[&](uint16_t reversal,float rpm){
+     return b::eventAidAllocation(g,table,x,loss,reversal,&wheel,rpm,18639);
+   };
+   const auto base=b::eventAidAllocation(g,table,x,loss,80);
+   assert(base.aid_cap_ms==68 && base.main_reserve_ms==12);
+   assert(allocation(80,-292.21f).aid_cap_ms==80 && allocation(80,-292.21f).main_reserve_ms==0);
+   const auto actual=b::evaluateReturnAidWidth(g,table,x,80);
+   assert(actual.valid && actual.charge_supported && actual.predicted_work_j>=x.return_work_j);
+   assert(b::evaluateReturnAidWidth(g,table,x,79).predicted_work_j<x.return_work_j);
+   // Preserving the independent wheel/reversal caps is more important than
+   // spending the remaining 12 ms on a pulse that still cannot cover the need.
+   assert(allocation(79,-292.21f).aid_cap_ms==68 && allocation(80,340.f).aid_cap_ms==68);
+   x.cap_ms=79;assert(allocation(80,-292.21f).aid_cap_ms==b::eventAidAllocation(g,table,x,loss,80).aid_cap_ms);
+   x.cap_ms=80;x.goal_current_ma=500;x.return_work_j=222.e-6f;
+   const auto unsupported=b::decideReturnAid(g,table,x);
+   assert(unsupported.predicted_work_j>=x.return_work_j && !unsupported.charge_supported);
+   assert(allocation(80,-292.21f).aid_cap_ms==b::eventAidAllocation(g,table,x,loss,80).aid_cap_ms);
+   x.goal_current_ma=325.2983f;x.return_work_j=160.058e-6f;
+   x.cap_ms=80;x.body_angle_deg=-7.99f;
+   assert(allocation(80,-292.21f).aid_cap_ms==b::eventAidAllocation(g,table,x,loss,80).aid_cap_ms);
+   // 162737083: covering its smaller shortfall still reserves 15 ms.
+   x.body_angle_deg=-8.22645f;x.rate_dps=18.2747f;x.previous_peak_deg=9.69507f;x.same_side_peak_deg=2.76011f;
+   x.initial_current_ma=-9.7016f;x.goal_current_ma=346.3784f;x.return_work_j=135.71e-6f;
+   const auto room=b::eventAidAllocation(g,table,x,81.30194f,80,&wheel,-328.27f,18639);
+   assert(room.aid_cap_ms==65 && room.main_reserve_ms==15);
+   x.target_deg=4.5f;
+   assert(allocation(80,-328.27f).aid_cap_ms==b::eventAidAllocation(g,table,x,loss,80).aid_cap_ms);
  }
  std::cout<<"half-cycle budget, signed pulse work, event allocation and actual completion PASS\n";
 }

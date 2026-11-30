@@ -1361,9 +1361,11 @@ def write_walking_restart(metadata: dict, out_dir: Path) -> int:
         return 0
     columns = ["start_ms", "side", "angle_deg", "reference_dps", "request_j", "predicted_work_j",
                "width_ms", "queued", "elapsed_ms", "opposite_cross_ms", "opposite_peak_ms", "timeout_ms"]
-    if isinstance(block, dict) and block.get("revision") == 2:
+    if isinstance(block, dict) and block.get("revision") in (2, 3):
         columns += ["moving_return", "entry_rate_dps", "prior_deceleration_dps2"]
-    if (not isinstance(block, dict) or block.get("revision") not in (1, 2) or block.get("columns") != columns
+    if isinstance(block, dict) and block.get("revision") == 3:
+        columns += ["superseded_by_reentry_ms"]
+    if (not isinstance(block, dict) or block.get("revision") not in (1, 2, 3) or block.get("columns") != columns
             or not isinstance(block.get("rows"), list)
             or any(not isinstance(row, list) or len(row) != len(columns) for row in block["rows"])):
         raise ValueError("Invalid walking restart records")

@@ -265,6 +265,42 @@ int main(){
      r.tick(1175,-4.9f,-5.6f,-9);r.tick(1180,-5.6f,-4.9f,22);CHECK(r.bus.writes==1);
    }
  }
+ // Reproduce the second failed field run. A 53 ms command actually ran
+ // for 54 ms. Before the old 1.6 s timeout a distinct inward swing arose.
+ for(int veto=0;veto<7;++veto){
+   ExperimentRunner r;r.seed(1);
+   r.energy_control_autonomous_last_peak_ms_=18542;
+   r.walking_reentry_.begin(18542,1);r.walking_reentry_deceleration_=veto==5?20.f:89.1666f;
+   auto& first=r.walking_restart_.attempt(18982,1);
+   first.moving_return=true;r.walking_restart_.accepted(veto==5?20:53);
+   r.walking_restart_.completed(veto==1 || veto==5?20:54);
+   r.walking_reentry_.watchNextRebound();
+   for(uint32_t t=19040;t<19250;t+=5)r.tick(t,-4,-4,5);
+   r.tick(19250,-4,-3.6f,-1);
+   if(veto==2){r.tick(19255,-.1f,.1f,20);r.tick(19260,.1f,.6f,20);}
+   for(uint32_t t=19265;t<19455;t+=5)r.tick(t,-4,-5.8f,-10);
+   if(veto==3)r.foot_fresh=false;
+   if(veto==4)r.bus.tel.error_raw=1;
+   if(veto==6)r.bus.ack=false;
+   r.tick(19455,-5.8f,-5.9f,0);r.tick(19460,-5.9f,-5.6f,9);
+   CHECK(!r.bus.writes);
+   r.tick(19465,-5.6f,-5.2f,12);
+   CHECK(r.bus.writes==((!veto || veto==6)?1:0));
+   if(veto==5)CHECK(r.walking_restart_.remaining()==60); // rest can do more work
+   if(veto==6){
+     CHECK(first.superseded_by_reentry==19465 && !r.walking_restart_.pending());
+     r.tick(19470,-.1f,.1f,12);r.tick(19475,.1f,.6f,12);
+     CHECK(!r.walking_restart_.records[1].queued && !r.walking_restart_.records[1].cross);
+   }
+   if(!veto){
+     const auto& retry=r.walking_restart_.records[1];
+     CHECK(first.superseded_by_reentry==19465 && !first.cross && !first.timeout);
+     CHECK(retry.moving_return && retry.direction==1 && retry.width==26);
+     const auto stationary=settled_walking_restart::excitationAtWidth(r.walking_energy_current_,1,0,0,325,26,false,true);
+     CHECK(retry.predicted_j>stationary && retry.demand_j>retry.predicted_j);
+     CHECK(r.walking_restart_.remaining()==0 && !r.walking_restart_.canAttempt(24000));
+   }
+ }
  ExperimentRunner end;end.seed(1);end.settle(1,29500,31000);CHECK(end.bus.writes==0);
  std::puts("startup A/B: signed commands, 100 ms cutoff, outward first peak and vetoes PASS");
  std::puts("settled walk: signed command, real crossing + peak, timer/manual stop, bounded failed attempts and vetoes PASS");
@@ -322,8 +358,12 @@ int main() {
   ExperimentRunner runner;
   auto& row = runner.walking_restart_.attempt(23228, -1);
   row.angle=4.8f; row.reference_speed=8.635f; row.demand_j=.00002033f; row.predicted_j=.00002145f;
+  row.moving_return=true;
   runner.walking_restart_.accepted(47);
-  runner.walking_restart_.completed(46);
+  runner.walking_restart_.completed(48);
+  auto& retry=runner.walking_restart_.attempt(23701,-1);
+  retry.angle=4.f;retry.reference_speed=5.f;retry.demand_j=.000032f;retry.predicted_j=.000017f;
+  retry.moving_return=true;runner.walking_restart_.accepted(32);
   PsramString out;
   if (!out.reserve(4096)) return 1;
   out+="{\\"schema\\":56";
@@ -336,7 +376,13 @@ int main() {
     subprocess.run(["g++", "-std=c++17", "-I", str(ROOT / "test/fixtures/arduino"), "-I",
                     str(ROOT / "src"), str(test), "-o", str(binary)], check=True)
     metadata = json.loads(subprocess.check_output([str(binary)], stdin=subprocess.DEVNULL))
-    assert write_walking_restart(metadata, Path(tmp)) == 1
+    block = metadata["walking_restart"]
+    assert block["revision"] == 3 and block["retry_policy"]
+    assert write_walking_restart(metadata, Path(tmp)) == 2
     with (Path(tmp) / "walking_restart.csv").open(newline="", encoding="utf8") as stream:
-        row, = csv.DictReader(stream)
-    assert (row["side"], row["width_ms"], row["elapsed_ms"], row["opposite_cross_ms"]) == ("-1", "47", "46", "0")
+        row, retry = csv.DictReader(stream)
+    assert (row["side"], row["width_ms"], row["elapsed_ms"], row["opposite_cross_ms"]) == ("-1", "47", "48", "0")
+    assert row["superseded_by_reentry_ms"] == retry["start_ms"] == "23701"
+    for version, count in ((1, 12), (2, 15)):
+        old = dict(revision=version, columns=block["columns"][:count], rows=[block["rows"][0][:count]])
+        assert write_walking_restart({"walking_restart": old}, Path(tmp)) == 1

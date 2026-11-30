@@ -5,6 +5,7 @@
 
 #include "walking/coast_motion.h"
 #include "models/lateral_energy_control.h"
+#include <algorithm>
 
 namespace walking_energy_policy_v15 {
 // Numerical tolerance when comparing a predicted work with a request.
@@ -498,6 +499,9 @@ inline float yawWork(const YawCycle& y,float room_j) {
 }
 
 constexpr float kFootWorkGainJPerDeg=30.6e-6f;
+constexpr float kLeftReturnDegPerJ=2081.887f;
+constexpr float kLeftPlacementGain=.25f/kLeftReturnDegPerJ;
+constexpr float kLeftPlacementMaxJ=382.e-6f;
 inline float returnFootTarget(int side) {return side>0 ? 1.f : 2.9f;}
 
 inline float excursionLimit(int side) {return side>0?2.5f:5.f;}
@@ -506,15 +510,15 @@ inline FootPrediction footWork(int side,float previous_deg,float previous_rate_d
                                float rate_dps,float base_work_j,float previous_apex_deg) {
   FootPrediction out;
   if ((side!=1 && side!=-1) || !std::isfinite(previous_deg) ||
-      !(base_work_j>0 && base_work_j<= (side>0?382.e-6f:380.e-6f))) return out;
+      !(base_work_j>0 && base_work_j<= (side>0?kLeftPlacementMaxJ:380.e-6f))) return out;
   const float min_rate=side>0?1.99f:5.38f, max_rate=side>0?54.6f:45.1f;
   if (!(rate_dps>=min_rate && rate_dps<=max_rate)) return out;
   out.angle_deg=previous_deg;
   if (side>0) {
     if (!(previous_rate_dps>=min_rate && previous_rate_dps<=max_rate &&
-          previous_work_j>=0 && previous_work_j<=382.e-6f)) return {};
+          previous_work_j>=0 && previous_work_j<=kLeftPlacementMaxJ)) return {};
     // Difference model fitted on earlier walks; work inputs in joules here.
-    out.angle_deg+=.006688f*(rate_dps-previous_rate_dps)+2081.887f*(base_work_j-previous_work_j);
+    out.angle_deg+=.006688f*(rate_dps-previous_rate_dps)+kLeftReturnDegPerJ*(base_work_j-previous_work_j);
   }
   const float limit=.25f*base_work_j;
   const float error=returnFootTarget(side)-out.angle_deg;
@@ -526,6 +530,15 @@ inline FootPrediction footWork(int side,float previous_deg,float previous_rate_d
   if (out.change_j>0 && !(previous_apex_deg<=excursionLimit(side))) out.change_j=0;
   if (side<0 && out.change_j<0 && !(previous_apex_deg>excursionLimit(side))) out.change_j=0;
   return out;
+}
+
+// The angle forecast already includes the work of the guarded body command.
+// Close one quarter of the remaining left-foot error per measured swing.
+inline float leftPlacementWork(float predicted_deg,float base_work_j,float arrival_room_j) {
+  if (!std::isfinite(predicted_deg) || !std::isfinite(base_work_j) || !std::isfinite(arrival_room_j)) return 0;
+  const float deficit_deg=returnFootTarget(1)-.2f-predicted_deg;
+  return std::max(0.f,std::min({kLeftPlacementGain*deficit_deg,
+                               kLeftPlacementMaxJ-base_work_j,arrival_room_j}));
 }
 
 // At + ZERO the left foot swings. At the following - ZERO read that same

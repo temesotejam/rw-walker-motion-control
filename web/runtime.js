@@ -107,7 +107,7 @@ function supportTransferTrial(s) {
   return /^walking-support-transfer-v39(?:-|$)/.test(s?.diagnostic_build_id || '');
 }
 function footTargetWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?)-start1$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase1)-start1$/.test(s?.diagnostic_build_id || '');
 }
 function selectableStartDirection(s = latest) {
   return footTargetWalking(s) || s?.diagnostic_build_id === 'walking-support-transfer-v39-walk8-energy9-start1';
@@ -371,7 +371,9 @@ function render(s) {
   renderGaitTurn(s.gait_turn);
   if (singleWalkingBuild(s)) {
     $('work-title').textContent = '歩行のエネルギー制御';
-    $('work-description').textContent = footTargetWalking(s)
+    $('work-description').textContent = s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase1-start1'
+      ? '開始前に左右の足を前後にそろえてください。左足の振り出しに必要な仕事から通電幅を決め、胴体が中央に再接近したときは必要に応じて戻りを補助します。左右の揺れの目標は±8°、測定は30秒です。'
+      : footTargetWalking(s)
       ? '胴体が中央へ戻るときに振り出した足に残る前振れ角を予測し、左右それぞれの目標に合わせてホイールの仕事を調整します。胴体の左右角の目標は±8°、測定は30秒です。'
       : walkingRelease(s) === 8
       ? '左右それぞれで足角度と胴体の減速から次の支持までに必要な仕事を見積もります。測定は30秒です。片側に傾いて静止すると、自動で揺り戻す場合があります。'

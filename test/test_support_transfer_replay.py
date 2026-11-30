@@ -55,6 +55,20 @@ class ReplayTests(unittest.TestCase):
         self.assertTrue(closed[-1]["prior_pulse"])
         self.assertEqual([s.split()[-1] for s in original if s.startswith("D ")], ["80","80","59"])
 
+    def test_donated_main_time_is_repaid_and_unavailable_to_aids(self):
+        energy = self.meta["walking_energy"]
+        energy.update(base_half_cycle_ms=80, combined_half_cycle_envelope_ms=159)
+        first = self.meta["energy_control_autonomous_peak_events"][0]
+        first["physical_peak_side"] = 1
+        self.meta["energy_control_autonomous_peak_events"].append(dict(
+            peak_time_ms=106, peak_telemetry_capture_time_ms=109, physical_peak_side=-1))
+        energy["records"] = [dict(peak_ms=10, executed=True, completion_valid=True,
+                                  output_start_ms=11, output_end_ms=106, actual_elapsed_ms=95)]
+        commands, _ = self.commands()
+        widths = [line.split()[-1] for line in commands if line.startswith("D ")]
+        self.assertTrue(widths)
+        self.assertEqual(set(widths), {"65"})
+
     def test_coast_label_checks_other_cycle_and_log_gaps(self):
         times = [1000*i for i in range(11)]
         samples = [dict(now=t, pulse=False, motor_cmd=0) for t in times]

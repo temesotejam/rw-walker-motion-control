@@ -1077,7 +1077,7 @@ struct Input {
   bool run_active=false,guarded=false,feet_fresh=false,pulse_active=false,had_peak=false,crossed_zero=false;
 };
 struct Attempt {
-  uint32_t start=0, cross=0, opposite_peak=0, elapsed=0, timeout=0;
+  uint32_t start=0, cross=0, opposite_peak=0, elapsed=0, timeout=0, superseded_by_reentry=0;
   int8_t direction=0;
   uint16_t width=0;
   float angle=NAN, reference_speed=NAN, demand_j=NAN, predicted_j=NAN;
@@ -1122,7 +1122,7 @@ class Detector {
     }
     if(in.pulse_active)last_active_=in.now_ms;
     const float lean=std::fabs(in.angle_deg);
-    if(!in.guarded || !in.feet_fresh || !in.had_peak || in.pulse_active ||
+    if(!in.guarded || !in.feet_fresh || !in.had_peak || in.pulse_active || pending_ ||
        !last_active_ || in.now_ms-last_active_<inactive_ms ||
        count>=max_attempts || write_failed_ || (count && in.now_ms-records[count-1].start<retry_ms) ||
        !(lean>=1.f && lean<=9.f && std::fabs(in.rate_dps)<=4.f &&
@@ -1151,9 +1151,22 @@ class Detector {
     return !pending_ && !write_failed_ && count<max_attempts && remaining() &&
         (!count || now-records[count-1].start>=retry_ms);
   }
+  // The first pulse has finished and the body has made another complete
+  // outward/inward reversal on the same side. Spend only this episode's
+  // remaining time while inward motion can still turn torque into work.
+  bool canRetryOnReentry(uint32_t now,int8_t direction)const {
+    if(count!=1 || write_failed_ || pending_!=direction || bracket_ || !remaining())return false;
+    const auto& first=records[0];
+    return first.moving_return && first.queued && first.elapsed>=first.width &&
+        now>first.start && now-first.start<retry_ms;
+  }
   int8_t pending()const{return pending_;}
   bool bracketed()const{return bracket_;}
   Attempt& attempt(uint32_t t,int8_t direction) {
+    if(pending_) {
+      records[count-1].superseded_by_reentry=t;
+      pending_=episode_side_=0;bracket_=false;
+    }
     auto& a=records[count++];a.start=t;a.direction=direction;
     quiet_start_=0;last_active_=t;
     return a;
@@ -1220,6 +1233,7 @@ class InwardReentry {
     return true;
   }
   void consume() {closed_=true;}
+  void watchNextRebound() {clearMotion();closed_=false;}
   float firstClosestDeg() const {return side_*closest_;}
   float outwardExtremeDeg() const {return side_*outward_;}
   float inwardPeakSpeedDps() const {return inward_peak_dps_;}

@@ -84,7 +84,7 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 </details>
 
 <details>
-<summary>実測に基づくシミュレーション（34件）</summary>
+<summary>実測に基づくシミュレーション（35件）</summary>
 
 | ファイル | 役割 |
 | --- | --- |
@@ -98,6 +98,7 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 | [simulator/arrival_calibration.py](simulator/arrival_calibration.py) | 過去の中心通過と到達点にモデルを合わせ、右向き入力の本体判定を再生する。 |
 | [simulator/foot_release_phase.py](simulator/foot_release_phase.py) | 左足が胴体の正ピークまで前に残ったか、揺れの速度・滞在時間・左右の足裏高さ差を走行単位で照合する。 |
 | [simulator/foot_placement.py](simulator/foot_placement.py) | 各足が次の中央通過まで保つ角度を推定し、別の実測で予測誤差・補正方向・位相別の方位変化を検証する。[足角の再現手順](../docs/SUPPORT_TRANSFER_V39.md#foot-placement) · [足だけによる旋回判定・検証](../docs/SUPPORT_TRANSFER_V39.md#yaw-energy) |
+| [simulator/placement_replay.py](simulator/placement_replay.py) | 左足への仕事と次の右の通電枠を製品の関数で再生する。`--match-work` で同じ走行内の条件が近い左の半周期を比較し、見込んだ仕事差と実測足角差を出す。[再現コマンドと結果](../docs/SUPPORT_TRANSFER_V39.md#phase1) |
 | [simulator/foot_work_balance.py](simulator/foot_work_balance.py) | 左右の足角差を仕事差に変換し、左右の通電指令で実際に移せる仕事量を調べる。 |
 | [simulator/positive_phase_work.py](simulator/positive_phase_work.py) | 実測電流の波形を同じ電荷で早めた場合、左足を振る半周期で胴体に加える仕事がどれだけ変わるか求める。 |
 | [simulator/floor_check.py](simulator/floor_check.py) | 中心通過から次のピークまでに足が床基準でどの程度動いたかを計測表で比較する。 |

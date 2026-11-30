@@ -263,18 +263,20 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 [str(exe), 'mixed-first', '954133']).splitlines()
             assert first == retry and int(first_crc) == int(retry_crc) == zlib.crc32(retry)
             packed = parse(retry)
-            assert packed['walking_energy']['control_math_revision'] == 14
+            assert packed['walking_energy']['control_math_revision'] == 15
             assert packed['walking_energy']['below_fit_first_aid_loss'] == 'observed_to_zero_minimum_of_first_and_observed_beyond_zero'
             assert packed['walking_energy']['left_swing_zero_width_limit'] == 'minimum_of_wheel_time_and_supported_charge'
             budget = packed['walking_energy']
             assert abs(budget['foot_work_gain_J_per_deg'] - 30.6e-6) < 1e-9
+            assert abs(budget['aligned_left_placement_gain_J_per_deg']-.25/2081.887)<1e-9
+            assert abs(budget['aligned_left_work_max_J']-382e-6)<1e-9 and budget['aligned_left_arrival_limit']=='current_stage_target'
             assert abs(budget['yaw_work_gain_J_per_deg'] - 6e-6) < 1e-9 and abs(budget['yaw_work_fraction']-.1) < 1e-8
             assert (budget['yaw_deadband_deg'],budget['yaw_arrival_floor_deg']) == (1.5,6.5)
             assert abs(budget['right_swing_peak_energy_gain'] - 1.0961082) < 1e-6
             assert (budget['foot_target_left_deg'],budget['foot_target_right_deg']) == (1.,2.9)
             assert (budget['base_half_cycle_ms'], budget['single_pulse_max_ms'],
                     budget['left_swing_zero_max_credit_ms'], budget['combined_half_cycle_envelope_ms'],
-                    budget['consecutive_pair_budget_ms']) == (80, 80, 20, 100, 160)
+                    budget['consecutive_pair_budget_ms'],budget['body_only_credit_ms']) == (80, 80, 79, 159, 160, 20)
             assert packed['walking_energy']['cad_hinge_deg_per_forward_camera_deg'] == -1
             rwlog = temp / 'event_energy_v1.rwlog'
             write_fixture(rwlog, packed)
@@ -313,7 +315,7 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 raw, _ = map(parse, payload.splitlines())
                 model = raw['walking_energy']
                 assert raw['walking_profile'] == 'event_energy_v1'
-                assert model['control_math_revision'] == 14 and model['total'] == expected
+                assert model['control_math_revision'] == 15 and model['total'] == expected
                 assert raw['energy_model'] == raw['wheel_work_model_revision'] == model['selector_revision'] == 'event_energy_v1'
                 assert raw['early_energy_main']['active'] is False
                 assert all(e['free_model_revision'] == 'event_energy_v1' for e in raw['event_revision_checks'] if e['branch'] == 24)

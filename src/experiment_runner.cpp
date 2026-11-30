@@ -9040,7 +9040,9 @@ bool ExperimentRunner::tryWalkingEnergy(
 #if SUPPORT_TRANSFER_STALL_V3
   if (reserve_for_arc_aid && in.event_energy) {
     const auto plan=half_cycle_energy_budget::eventAidAllocation(lateral_energy_geometry_,walking_energy_current_,
-        in,walking_return_observation_.deceleration_dps2,walking_return_observation_.loss_cap_ms);
+        in,walking_return_observation_.deceleration_dps2,walking_return_observation_.loss_cap_ms,
+        evidence==return_observation_policy::Evidence::MeasuredArcShortfall?&wheel_cycle_guard_:nullptr,
+        e.pre_input_wheel_speed_rpm,t);
     a.main_reserve_ms=plan.main_reserve_ms;
     in.cap_ms=plan.aid_cap_ms;
     a.post_cap_ms=in.cap_ms;
@@ -9411,13 +9413,24 @@ bool ExperimentRunner::tryWalkingEnergy(
       if (width && actual.valid && actual.work_rate_supported && actual.q_mas>0) {
         const auto prediction=gait_turn_energy::footWork(side,foot.angle_deg,foot.rate_dps,foot.work_j,
             in.rate_dps,actual.predicted_work_j,foot.apex_deg);
-        a.foot_predicted_deg=prediction.angle_deg;a.foot_requested_j=prediction.requested_j;
-        // A confirmed existing correction already addressed this direction.
-        // Do not double it, or reverse a right over-excursion ceiling.
-        const bool already_applied=prediction.change_j*a.turn_adjustment_j>0 ||
+        a.foot_predicted_deg=prediction.angle_deg;
+        const bool placement_phase=in.target_deg==8.f ||
+            (in.target_deg>0 && in.target_deg<8.f && left_short && gait_turn::footTurnSign(cycle)==1);
+        const bool left_placement=side==1 && placement_phase && gait_turn_run_.alignedStart().valid() &&
+            prediction.change_j>0;
+        const bool right_boost=side==-1 && in.target_deg==8.f && gait_turn_run_.alignedStart().valid() &&
+            prediction.change_j>0;
+        const float placement_room=actual.target_j-actual.predicted_arrival_j;
+        a.foot_requested_j=left_placement ? gait_turn_energy::leftPlacementWork(
+            prediction.angle_deg,actual.predicted_work_j,placement_room) : prediction.requested_j;
+        if (right_boost) a.foot_requested_j=std::fmin(a.foot_requested_j,std::fmax(0.f,placement_room));
+        // The left placement forecast already includes this half's body boost.
+        // On other paths retain the existing priority of the applied correction.
+        const bool already_applied=(!left_placement && prediction.change_j*a.turn_adjustment_j>0) ||
             (side<0 && prediction.change_j>0 && (a.phase_work_cut_j>0 || a.turn_adjustment_j<0)) ||
             (prediction.change_j<0 && a.phase_work_cut_j>0);
-        const float foot_delta=already_applied ? 0.f : prediction.change_j;
+        const float foot_delta=already_applied ? 0.f :
+            ((left_placement || right_boost) ? a.foot_requested_j : prediction.change_j);
         // A fresh same-foot over-excursion supplies permission to trim. A
         // weak/assisted half keeps all its work, as does any unfilled request.
         // The side-specific arrival model must still reach the existing 6.5 deg floor.
@@ -9445,19 +9458,24 @@ bool ExperimentRunner::tryWalkingEnergy(
           adjusted.strong_swing_target_j=NAN;
           adjusted.foot_pulse_work_j=actual.predicted_work_j+requested_delta;
           uint16_t credit=main_credit_ms;
-          if (requested_delta>0 && side==1 && a.assisted_cycle) {
-            if (actual.charge_supported) credit=walking_half_cycle_budget_.mainCredit();
-            const uint16_t cap=std::min(tilt_priority_.timingCap(side,t,80),walking_half_cycle_budget_.remaining(credit));
+          auto next_guard=wheel_cycle_guard_;
+          if (requested_delta>0 && side==1 && (a.assisted_cycle || left_placement)) {
+            if (a.assisted_cycle && actual.charge_supported)
+              credit=left_placement?walking_half_cycle_budget_.measuredFootCredit():walking_half_cycle_budget_.mainCredit();
+            const uint16_t single=tilt_priority_.timingCap(side,t,80);
+            const uint16_t cap=std::min(single,walking_half_cycle_budget_.remaining(credit));
             adjusted.cap_ms=half_cycle_energy_budget::supportedMainWidth(width,actual.q_mas,in.initial_current_ma,
                 in.goal_current_ma,cap);
           }
           const auto proposal=energy::decide(lateral_energy_geometry_,walking_energy_current_,adjusted);
-          auto next_guard=wheel_cycle_guard_;
           const uint16_t next=next_guard.limit(side,e.pre_input_wheel_speed_rpm,true,t,proposal.width_ms);
           const auto after=energy::evaluateWidth(lateral_energy_geometry_,walking_energy_current_,adjusted,next);
           const float change=after.predicted_work_j-actual.predicted_work_j;
           if (proposal.valid && !proposal.coast && next && after.valid && after.charge_supported &&
               requested_delta*change>0 && std::fabs(requested_delta-change)<std::fabs(requested_delta) &&
+              (!left_placement || after.predicted_work_j<=gait_turn_energy::kLeftPlacementMaxJ) &&
+              (!(left_placement || right_boost) ||
+               after.predicted_arrival_j<=actual.target_j+walking_energy_policy_v15::kEnergyRoundoffJ) &&
               (!yaw_selected || (next<width && -change<=a.yaw_room_j && after.predicted_arrival_j>=floor_j))) {
             calculation=adjusted;in.cap_ms=adjusted.cap_ms;selected=proposal;guard=next_guard;width=next;actual=after;
             a.requested_ms=proposal.width_ms;
@@ -9788,7 +9806,7 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
   json+=",\"walking_energy\":{\"revision\":\"walking_energy_admission_v19\",\"output_enabled\":true,\"branch\":24,";
   if (event_energy)
-    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":14,\"cad_hinge_deg_per_forward_camera_deg\":-1,\"optional_main_support_required\":false,";
+    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":15,\"cad_hinge_deg_per_forward_camera_deg\":-1,\"optional_main_support_required\":false,";
   else
     json+="\"selector_revision\":\"walking_energy_admission_v19\",\"control_math_revision\":2,\"optional_main_support_required\":true,";
 #if WALKING_TURN_OBSERVER
@@ -9810,12 +9828,13 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
     json+="\"return_budget\":\"explicit_local_rate_energy_reachability_J_only_no_nominal_U_or_passive_reservoir_credit\",\"return_budget_limit_target_fraction\":0.5,\"dropout_budget_limit_target_fraction\":0.25,";
   }
   if (event_energy) {
-    json+="\"combined_half_cycle_envelope_ms\":100,\"base_half_cycle_ms\":80,\"single_pulse_max_ms\":80,\"consecutive_pair_budget_ms\":160,\"left_swing_zero_max_credit_ms\":20,\"post_aid_motion_source\":\"gyro_with_latest_qualified_sole_pose\",";
+    json+="\"combined_half_cycle_envelope_ms\":159,\"base_half_cycle_ms\":80,\"single_pulse_max_ms\":80,\"consecutive_pair_budget_ms\":160,\"left_swing_zero_max_credit_ms\":79,\"body_only_credit_ms\":20,\"post_aid_motion_source\":\"gyro_with_latest_qualified_sole_pose\",";
     json+="\"below_fit_first_aid_loss\":\"observed_to_zero_minimum_of_first_and_observed_beyond_zero\",\"left_swing_zero_width_limit\":\"minimum_of_wheel_time_and_supported_charge\",";
 #if WALKING_TURN_OBSERVER && WALKING_EVENT_ENERGY
     json+="\"right_swing_reach_work_J_per_deg\":"+n(gait_turn_energy::kReachWorkJPerDegree)+",\"right_swing_reference_deg\":"+n(gait_turn_energy::kStrongReferenceDeg)+",";
     json+="\"foot_target_phase\":\"swing_foot_at_next_opposite_mechanical_zero\",\"foot_target_left_deg\":1.0,\"foot_target_right_deg\":2.9,";
     json+="\"foot_work_gain_J_per_deg\":"+n(gait_turn_energy::kFootWorkGainJPerDeg)+",\"foot_work_limit_base_fraction\":0.25,";
+    json+="\"aligned_left_placement_gain_J_per_deg\":"+n(gait_turn_energy::kLeftPlacementGain)+",\"aligned_left_work_max_J\":"+n(gait_turn_energy::kLeftPlacementMaxJ)+",\"aligned_left_arrival_limit\":\"current_stage_target\",";
     json+="\"foot_positive_work_max_apex_left_deg\":2.5,\"foot_positive_work_max_apex_right_deg\":5.0,";
     json+="\"foot_error_deadband_left_deg\":0.2,\"foot_error_deadband_right_deg\":0.5,\"right_foot_trim_requires_excess_apex\":true,";
     json+="\"foot_prediction\":\"left_previous_return_plus_zero_rate_and_guarded_work_differences_right_previous_return\",";
@@ -10163,14 +10182,16 @@ bool ExperimentRunner::serviceWalkingRestart(uint32_t t,uint32_t sample,float be
   const int8_t pending=walking_restart_.pending();
   int8_t side=walking_restart_.observe(in);
   bool moving=false;
+  bool rebound_retry=false;
   float deceleration=0;
 #if WALKING_EVENT_ENERGY
   if (isEventEnergyProfile()) {
     const uint32_t peak=energy_control_autonomous_last_peak_ms_;
     const int8_t inward=-energy_control_autonomous_last_peak_side_;
-    const bool tracking=in.guarded && in.had_peak && t>=peak && t-peak<=1500;
+    const bool tracking=in.guarded && in.had_peak && !(pending && in.pulse_active) && t>=peak && t-peak<=1500;
     const bool returning=walking_reentry_.observe(peak,sample,inward,angle,rate,tracking);
-    if (returning && !in.pulse_active && walking_restart_.canAttempt(t) && in.feet_fresh &&
+    rebound_retry=returning && walking_restart_.canRetryOnReentry(t,inward);
+    if (returning && !in.pulse_active && (rebound_retry || walking_restart_.canAttempt(t)) && in.feet_fresh &&
         periodic_foot::matchesPair(feet,now_us,feet.left.sequence,feet.left.image_us) &&
         std::isfinite(in.left_deg) && std::isfinite(in.right_deg) &&
         std::fabs(in.fore_aft_deg)<=6 && std::fabs(in.fore_aft_rate_dps)<=12 &&
@@ -10218,15 +10239,19 @@ bool ExperimentRunner::serviceWalkingRestart(uint32_t t,uint32_t sample,float be
   const float applied_work=excitationAtWidth(walking_energy_current_,side,rate,initial,goal,width,moving,isEventEnergyProfile());
   if(!width || width>proposal.width || !walkingForeAftAllowsOutput() ||
      !std::isfinite(applied_work) || uint32_t(micros()-sample)>10000)return pending!=0;
+  // Give up the settled retry only if motion adds more work than even its
+  // full remaining duration could add from rest after current has decayed.
+  if(rebound_retry) {
+    const auto rest=lateral_energy::coefficients(side);
+    const float rest_q=std::min(rest.charge_max_mAs,lateral_energy::charge(walking_energy_current_,available,0.f,goal));
+    if(applied_work<=lateral_energy::work(rest,0.f,rest_q))return pending!=0;
+  }
   // A settled episode can begin in either detector wait state. Authorize the
   // ordinary directional pulse exactly once and never manufacture a peak.
   const auto saved_state=energy_control_autonomous_half_cycle_state_;
   energy_control_autonomous_half_cycle_state_=EnergyControlAutonomousHalfCycleState::WAIT_ZERO_CROSS;
   auto& a=walking_restart_.attempt(t,side);
   a.moving_return=moving;a.entry_rate_dps=rate;a.prior_deceleration_dps2=deceleration;
-#if WALKING_EVENT_ENERGY
-  if(moving)walking_reentry_.consume();
-#endif
   a.width=width;a.angle=angle;a.reference_speed=reference;a.demand_j=proposal.demand_j;
   a.predicted_j=applied_work;
   if(!beginEnergyControlAutonomousPulse(millis(),t,side,width,1200)) {
@@ -10236,6 +10261,12 @@ bool ExperimentRunner::serviceWalkingRestart(uint32_t t,uint32_t sample,float be
   }
   a.start=active_pulse_start_test_ms_;
   walking_restart_.accepted(width);
+#if WALKING_EVENT_ENERGY
+  if(moving) {
+    if(walking_restart_.count==1)walking_reentry_.watchNextRebound();
+    else walking_reentry_.consume();
+  }
+#endif
 #if WALKING_EVENT_ENERGY && WALKING_TURN_OBSERVER
   walking_foot_at_return_.reset();
   walking_yaw_at_zero_.reset();
@@ -10254,16 +10285,17 @@ bool ExperimentRunner::serviceWalkingRestart(uint32_t t,uint32_t sample,float be
 }
 
 void ExperimentRunner::appendWalkingRestartMetadata(PsramString& json) const {
-  json+=",\"walking_restart\":{\"revision\":2,\"max_attempts\":2,\"episode_budget_ms\":80,";
+  json+=",\"walking_restart\":{\"revision\":3,\"max_attempts\":2,\"episode_budget_ms\":80,";
+  json+="\"retry_policy\":\"same_side_rebound_if_more_work_than_remaining_settled_pulse\",";
   json+="\"reference\":\"settled:median_recent_crossing_speed;moving_return:carry_speed_at_mechanical_zero\",";
-  json+="\"columns\":[\"start_ms\",\"side\",\"angle_deg\",\"reference_dps\",\"request_j\",\"predicted_work_j\",\"width_ms\",\"queued\",\"elapsed_ms\",\"opposite_cross_ms\",\"opposite_peak_ms\",\"timeout_ms\",\"moving_return\",\"entry_rate_dps\",\"prior_deceleration_dps2\"],\"rows\":[";
+  json+="\"columns\":[\"start_ms\",\"side\",\"angle_deg\",\"reference_dps\",\"request_j\",\"predicted_work_j\",\"width_ms\",\"queued\",\"elapsed_ms\",\"opposite_cross_ms\",\"opposite_peak_ms\",\"timeout_ms\",\"moving_return\",\"entry_rate_dps\",\"prior_deceleration_dps2\",\"superseded_by_reentry_ms\"],\"rows\":[";
   for(unsigned i=0;i<walking_restart_.count;++i) {
     const auto& a=walking_restart_.records[i];
     if(i)json+=",";
     json+="["+String(a.start)+","+String(int(a.direction))+","+String(a.angle,4)+","+String(a.reference_speed,4)+",";
     json+=String(a.demand_j,9)+","+String(a.predicted_j,9)+","+String(a.width)+","+(a.queued?"true":"false")+",";
     json+=String(a.elapsed)+","+String(a.cross)+","+String(a.opposite_peak)+","+String(a.timeout)+",";
-    json+=(a.moving_return?"true,":"false,");json+=String(a.entry_rate_dps,4)+","+String(a.prior_deceleration_dps2,4)+"]";
+    json+=(a.moving_return?"true,":"false,");json+=String(a.entry_rate_dps,4)+","+String(a.prior_deceleration_dps2,4)+","+String(a.superseded_by_reentry)+"]";
   }
   json+="]}";
 }

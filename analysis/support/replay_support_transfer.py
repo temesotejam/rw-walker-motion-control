@@ -105,7 +105,8 @@ def planning_queries(meta, owner, feet):
         recorded[event["peak_ms"]].append(event)
     owner_times = [r["now"] for r in owner]
     queries, previous = [], None
-    cap = energy["combined_half_cycle_envelope_ms"]
+    # A pre-crossing aid cannot spend time donated specifically to the later main.
+    cap = energy.get("base_half_cycle_ms", energy["combined_half_cycle_envelope_ms"])
     polarity = meta["motor_driver_polarity"] * meta["normal_autonomous_motor_output_sign"]
     if meta["motor_driver_polarity"] not in (-1, 1) or meta["normal_autonomous_motor_output_sign"] not in (-1, 1):
         raise ValueError("Unknown driver-to-logical current polarity")
@@ -129,7 +130,17 @@ def planning_queries(meta, owner, feet):
         t_ms = (tick-epoch)/1000
         if side*r["rate"] <= 0 or t_ms-peak["peak_time_ms"] > 1500:
             continue
-        remaining, used = budget_at(recorded[peak["peak_time_ms"]], t_ms, cap)
+        half_cap = cap
+        if p and "base_half_cycle_ms" in energy:
+            prior = peaks[p-1]
+            if (prior["physical_peak_side"] == side and
+                    peak["peak_time_ms"]-prior["peak_time_ms"] <= 1500):
+                # A long preceding half repays its excess from the present half.
+                pair_left, _ = budget_at(recorded[prior["peak_time_ms"]], t_ms, 2*cap)
+                if pair_left is None:
+                    continue
+                half_cap = min(cap, pair_left)
+        remaining, used = budget_at(recorded[peak["peak_time_ms"]], t_ms, half_cap)
         if remaining is None:
             continue
         fore = r["roll_mekf_abs_deg"] - ref["start_roll_deg"]

@@ -696,7 +696,7 @@ class Ledger {
     // A completed negative-going half can donate its unused time to the
     // following positive ZERO. Never carry credit across a second peak.
     if (paired && closed && matched_main && source_side==-1 && previous>0 && previous<kEnvelopeMs)
-      main_credit_ms_=std::min<uint32_t>(20,kEnvelopeMs-previous);
+      main_credit_ms_=kEnvelopeMs-previous;
     return true;
   }
   uint16_t cap(uint32_t peak,uint16_t requested_cap=kEnvelopeMs)const{
@@ -724,7 +724,8 @@ class Ledger {
   // Call only after transport acceptance, or for a valid zero-width main
   // coast. A failed write has no reservation. Uncertain transport is handled
   // by the runner's existing unresolved-command stop, never by retrying here.
-  uint16_t mainCredit() const {return main_credit_ms_;}
+  uint16_t mainCredit() const {return std::min<uint16_t>(20,main_credit_ms_);}
+  uint16_t measuredFootCredit() const {return main_credit_ms_;}
   bool accepted(Kind kind,uint16_t width,uint16_t credit=0){
     if (!allows(kind,peak_ms_) || (credit && (kind!=Kind::Main || credit>main_credit_ms_)) ||
         width>kEnvelopeMs || width>remaining(credit) ||
@@ -804,7 +805,8 @@ struct EventAidAllocation {
 // successful passage is available. The real main uses fresh state at ZERO.
 inline EventAidAllocation eventAidAllocation(const lateral_energy::Geometry& geometry,
     const lateral_energy::CurrentTable& current,const walking_return_energy::Input& in,
-    float deceleration_dps2,uint16_t before_reversal_ms=kEnvelopeMs) {
+    float deceleration_dps2,uint16_t before_reversal_ms=kEnvelopeMs,
+    const wheel_cycle_guard::Controller* measured_arc_wheel=nullptr,float rpm=NAN,uint32_t now=0) {
   EventAidAllocation out;
   if (!in.event_energy || !before_reversal_ms || !(in.side*in.body_angle_deg<0.f) ||
       !(deceleration_dps2>0) || !std::isfinite(deceleration_dps2)) return out;
@@ -838,6 +840,17 @@ inline EventAidAllocation eventAidAllocation(const lateral_energy::Geometry& geo
     out.aid_cap_ms=std::min<uint16_t>(out.aid_cap_ms,in.cap_ms-1);
   }
   out.aid_cap_ms=std::min(out.aid_cap_ms,before_reversal_ms);
+  // When inward motion is already dying outside the target amplitude, ZERO
+  // and its reserved main pulse can be missed entirely. Buy the measured
+  // arc's full work only if its minimum covering width survives every cap.
+  if (measured_arc_wheel && now && std::isfinite(rpm) && in.target_deg==8.f &&
+      -in.side*in.body_angle_deg>=in.target_deg && aid.work_rate_supported && aid.charge_supported &&
+      aid.width_ms>out.aid_cap_ms && aid.width_ms<=before_reversal_ms &&
+      aid.predicted_work_j>=aid.request_j) {
+    auto wheel=*measured_arc_wheel;
+    if (wheel.limit(in.side,rpm,true,now,aid.width_ms)==aid.width_ms)
+      out.aid_cap_ms=aid.width_ms;
+  }
   out.main_reserve_ms=std::min<uint16_t>(main.width_ms,in.cap_ms-out.aid_cap_ms);
   return out;
 }

@@ -321,7 +321,7 @@ static void turn_main_response(){
  std::cout<<"turn feedback: signed ZERO work and duration, freshness, scope, failed write and completion PASS\n";
 }
 #if WALKING_EVENT_ENERGY
-enum class ReturnCase { Normal, Stale, NoBracket, WrongCommand, NoCamera, MissingPeak, Recoil, HighReturn, TinyCharge, Coast, AtTarget };
+enum class ReturnCase { Normal, Stale, NoBracket, WrongCommand, NoCamera, MissingPeak, Recoil, HighReturn, TinyCharge, Coast, AtTarget, ShortRight };
 static void cycleYawWork() {
  using namespace gait_turn_energy;
  const float room=40.e-6f;
@@ -373,6 +373,7 @@ static void previousFoot(ExperimentRunner& r,int side,ReturnCase mode,float rate
  float reach=(mode==ReturnCase::Recoil || (mode==ReturnCase::HighReturn && side<0))?7.f:2.f;
  float retained=mode==ReturnCase::HighReturn?6.f:.2f;
  if(mode==ReturnCase::AtTarget){reach=7.f;retained=gait_turn_energy::returnFootTarget(side);}
+ if(mode==ReturnCase::ShortRight){reach=3.98919f;retained=2.14329f;} // 81979184 at 16.455 s
  auto frame=[&](unsigned ms,float v,bool valid=true){camera(r,ms,side>0?v:.7f,side<0?v:.9f,valid);};
  frame(390,reach,mode!=ReturnCase::MissingPeak);frame(410,reach);
  frame(mode==ReturnCase::NoBracket?525:580,retained-.2f);
@@ -383,7 +384,8 @@ static void previousFoot(ExperimentRunner& r,int side,ReturnCase mode,float rate
 static decltype(ExperimentRunner::walking_energy_active_pulse_) runFootZero(
     int side,ReturnCase mode,float rate=34.f,float target=8.f,unsigned phase_ms=300,bool aided=false,
     float previous_work=190.e-6f,bool legacy=false,int yaw_dir=0,unsigned gyro_age_us=0,float yaw_same_peak=7.35f,
-    bool aligned=true,bool recent_comparison=true) {
+    bool aligned=true,bool recent_comparison=true,unsigned donor_ms=60,bool align_placement=false,
+    float previous_wheel_rpm=NAN) {
  ExperimentRunner r;ready19(r,7.35f,4.32f);r.event_energy=true;
  if(target<8.f){
   r.tilt_priority_.reset();r.tilt_priority_.peak(-1,1,4.5f);
@@ -393,14 +395,23 @@ static decltype(ExperimentRunner::walking_energy_active_pulse_) runFootZero(
    c.target_deg=r.tilt_priority_.target();r.tilt_priority_.crossing(dir,t);
    r.tilt_priority_.confirm(dir,t,c,true,true,false);r.tilt_priority_.peak(dir,t+10,c.target_deg);
   }
+  // The compressed stage setup above has 10 ms excursions. Replace its last
+  // same-side timing sample with an ordinary 150 ms crossing-to-peak interval.
+  if(align_placement){
+   tilt_priority::Choice c;c.selected=true;c.direction=side;c.current_ma=1200;c.width_ms=45;
+   c.target_deg=r.tilt_priority_.target();r.tilt_priority_.crossing(side,700);
+   r.tilt_priority_.confirm(side,700,c,true,true,false);r.tilt_priority_.peak(side,850,c.target_deg);
+   assert(r.tilt_priority_.target()==target && r.tilt_priority_.timingCap(side,1200,80)==80);
+  }
  }
  r.energy_control_autonomous_last_peak_side_=-side;
  r.energy_control_autonomous_last_peak_ms_=1200-phase_ms;
  auto& budget=r.walking_half_cycle_budget_;
- budget.reset();assert(budget.sourcePeak(400,side));assert(budget.accepted(half_cycle_energy_budget::Kind::Main,60));
- assert(budget.complete(60));assert(budget.sourcePeak(1200-phase_ms,-side,true));
+ budget.reset();assert(budget.sourcePeak(400,side));assert(budget.accepted(half_cycle_energy_budget::Kind::Main,donor_ms));
+ assert(budget.complete(donor_ms));assert(budget.sourcePeak(1200-phase_ms,-side,true));
  if(aided){assert(budget.accepted(half_cycle_energy_budget::Kind::ReturnAid,55));assert(budget.complete(55));}
  previousFoot(r,side,mode,rate,previous_work);
+ if(std::isfinite(previous_wheel_rpm)) r.wheel_cycle_guard_.limit(-side,previous_wheel_rpm,true,600,50);
  if(legacy) {
   confirmed_right_weak(r);auto& cycle=r.gait_turn_run_.value.latest;
   cycle.weak_side=-1;cycle.turn_sign=1;cycle.left_swing_deg=.7f;cycle.right_swing_deg=5.9f;
@@ -413,9 +424,9 @@ static decltype(ExperimentRunner::walking_energy_active_pulse_) runFootZero(
  }
  if(mode==ReturnCase::TinyCharge)r.simulated_goal_ma=1;
  if(mode==ReturnCase::Coast)rate=85;
- if(yaw_dir) {
-  if(aligned) for(unsigned i=1;i<=5;++i)
+ if(aligned && (yaw_dir || align_placement)) for(unsigned i=1;i<=5;++i)
    r.gait_turn_run_.alignment.observe(1,i*20000,i*20000+1000,true,0,0);
+ if(yaw_dir) {
   auto& cycle=r.gait_turn_run_.value.latest;
   cycle.start_ms=100;cycle.end_ms=recent_comparison?900:400;
   cycle.aligned_reach_right_minus_left_deg=0;cycle.left_swing_deg=cycle.right_swing_deg=3.f;
@@ -478,6 +489,38 @@ static void footEnergyResponse(){
  const auto trimmed=runFootZero(1,ReturnCase::HighReturn,19,8,300,true,190.e-6f,true);
  assert(trimmed.executed && trimmed.turn_adjustment_j>0 && trimmed.foot_applied_j<0 &&
         trimmed.foot_base_ms==trimmed.turn_candidate_ms && trimmed.guarded_ms>25);
+ const auto place=runFootZero(1,ReturnCase::Normal,19,8,300,true,190.e-6f,true,0,0,7.35f,true,true,18,true);
+ assert(place.executed && place.foot_applied_j>0 && place.foot_base_ms==place.turn_candidate_ms);
+ assert(place.guarded_ms>45 && place.guarded_ms<=80 && place.decision.charge_supported);
+ assert(place.decision.predicted_work_j<=gait_turn_energy::kLeftPlacementMaxJ &&
+        place.decision.predicted_arrival_j<=place.decision.target_j+1.e-9f);
+ assert(near(place.foot_requested_j,gait_turn_energy::leftPlacementWork(place.foot_predicted_deg,
+        place.decision.predicted_work_j-place.foot_applied_j,place.decision.target_j-place.decision.predicted_arrival_j+place.foot_applied_j)));
+ const auto no_place=runFootZero(1,ReturnCase::Recoil,19,8,300,true,190.e-6f,true,0,0,7.35f,true,true,18,true);
+ assert(!no_place.foot_applied_j && no_place.guarded_ms<=45);
+ const auto stage=runFootZero(1,ReturnCase::Normal,19,6.5f,300,true,190.e-6f,true,0,0,7.35f,true,true,18,true);
+ assert(stage.executed && stage.foot_applied_j>0 && stage.guarded_ms>45);
+ assert(stage.decision.predicted_arrival_j<=stage.decision.target_j+1.e-9f);
+ const auto unconfirmed=runFootZero(1,ReturnCase::Normal,19,6.5f,300,true,190.e-6f,false,0,0,7.35f,true,true,18,true);
+ assert(unconfirmed.executed && unconfirmed.guarded_ms<=45);
+ // Once the right body target is filled, a short returning foot keeps the ordinary pulse.
+ auto right=[](ReturnCase mode,float rate,bool aligned,float rpm) {
+  return runFootZero(-1,mode,rate,8,300,false,190.e-6f,false,0,0,7.35f,aligned,true,60,true,rpm);
+ };
+ const auto prior=right(ReturnCase::ShortRight,42.f,false,NAN),full=right(ReturnCase::ShortRight,42.f,true,NAN);
+ assert(prior.foot_base_ms==69 && prior.guarded_ms==71 && prior.foot_applied_j>0);
+ assert(full.executed && full.guarded_ms==69 && !full.foot_requested_j && !full.foot_applied_j);
+ assert(full.decision.predicted_arrival_j>=full.decision.target_j);
+ // With a wheel bias the remaining work can be smaller than one more guarded millisecond.
+ const auto prior_small=right(ReturnCase::Normal,37.125f,false,-350.f);
+ const auto small=right(ReturnCase::Normal,37.125f,true,-350.f);
+ const float room=small.decision.target_j-small.decision.predicted_arrival_j;
+ assert(room>0 && near(small.foot_requested_j,room) && prior_small.foot_applied_j>room);
+ assert(small.executed && small.guarded_ms==small.foot_base_ms && small.guarded_ms<prior_small.guarded_ms);
+ assert(!small.foot_applied_j && !small.yaw_applied_j);
+ assert(gait_turn_energy::leftPlacementWork(.1f,110.e-6f,0)==0);
+ assert(gait_turn_energy::leftPlacementWork(.1f,382.e-6f,300.e-6f)==0);
+ assert(near(gait_turn_energy::leftPlacementWork(.1f,110.e-6f,11.e-6f),11.e-6f));
  for(auto mode:{ReturnCase::Normal,ReturnCase::HighReturn}) {
   const auto ceiling=runFootZero(-1,mode,43.37f,8,300,false,190.e-6f,true);
   assert(ceiling.executed && ceiling.turn_adjustment_j<0 && ceiling.foot_requested_j!=0 &&
