@@ -51,7 +51,7 @@ def prepare(archive=None, target_free=22000, target_largest=12000, measure=False
         source = ROOT / "src" / name
         data = source.read_bytes()
         if name == "runtime_diagnostics.h":
-            data, count = re.subn(rb'"(walking-support-transfer-v39-walk[0-9]+(?:-(?:logfix|energy)[0-9]+)?(?:-start[0-9]+)?)"',
+            data, count = re.subn(rb'"(walking-support-transfer-v39-walk[0-9]+(?:-(?:logfix|energy|foot)[0-9]+)?(?:-start[0-9]+)?)"',
                                   rb'"\1' + suffix + b'"', data)
             if count != 3:
                 raise RuntimeError("Update the fixture revision markers for this production build")

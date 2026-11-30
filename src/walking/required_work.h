@@ -28,6 +28,9 @@ struct Input {
   float pulse_residual_j=0; // Previous matched same-side ordinary ZERO, after its dead band.
   // Optional arrival-energy reference for the strong (right-foot) swing.
   float strong_swing_target_j=NAN;
+  // At a real ZERO the foot controller can replace the nominal pulse work
+  // with a bounded correction to the work of the already guarded pulse.
+  float foot_pulse_work_j=NAN;
 };
 
 // Bias acts on the energy gained during a pulse. At zero work its effect is zero.
@@ -126,6 +129,10 @@ inline bool computePeakWork(const lateral_energy::Geometry& geometry,
     if (in.side!=-1 || !(in.strong_swing_target_j>0 && in.strong_swing_target_j<out.target_j))
       return false;
     out.peak_correction_j=in.strong_swing_target_j-out.target_j;
+  }
+  if (in.event_energy && !std::isnan(in.foot_pulse_work_j)) {
+    if (!std::isfinite(in.foot_pulse_work_j) || in.foot_pulse_work_j<0) return false;
+    out.peak_correction_j=out.available_j+in.foot_pulse_work_j-out.target_j;
   }
   out.requestWork();
   out.coast_residual_q_mas=in.initial_current_ma*kCoastFallTauS;
@@ -442,6 +449,116 @@ inline uint16_t boundWidth(uint16_t baseline,uint16_t candidate,uint16_t envelop
 #include "gait_turn_observer.h"
 
 namespace gait_turn_energy {
+#if WALKING_EVENT_ENERGY
+constexpr float kFootWorkGainJPerDeg=30.6e-6f;
+inline float returnFootTarget(int side) {return side>0 ? 1.f : 2.9f;}
+
+inline float excursionLimit(int side) {return side>0?2.5f:5.f;}
+struct FootPrediction {float angle_deg=NAN,requested_j=0,change_j=0;};
+inline FootPrediction footWork(int side,float previous_deg,float previous_rate_dps,float previous_work_j,
+                               float rate_dps,float base_work_j,float previous_apex_deg) {
+  FootPrediction out;
+  if ((side!=1 && side!=-1) || !std::isfinite(previous_deg) ||
+      !(base_work_j>0 && base_work_j<= (side>0?382.e-6f:380.e-6f))) return out;
+  const float min_rate=side>0?1.99f:5.38f, max_rate=side>0?54.6f:45.1f;
+  if (!(rate_dps>=min_rate && rate_dps<=max_rate)) return out;
+  out.angle_deg=previous_deg;
+  if (side>0) {
+    if (!(previous_rate_dps>=min_rate && previous_rate_dps<=max_rate &&
+          previous_work_j>=0 && previous_work_j<=382.e-6f)) return {};
+    // Difference model fitted on earlier walks; work inputs in joules here.
+    out.angle_deg+=.006688f*(rate_dps-previous_rate_dps)+2081.887f*(base_work_j-previous_work_j);
+  }
+  const float limit=.25f*base_work_j;
+  const float error=returnFootTarget(side)-out.angle_deg;
+  const float beyond_noise=std::copysign(std::fmax(0.f,std::fabs(error)-(side>0?.2f:.5f)),error);
+  out.requested_j=std::fmax(-limit,std::fmin(limit,kFootWorkGainJPerDeg*beyond_noise));
+  out.change_j=out.requested_j;
+  // A foot that already swung too far and recoiled cannot be diagnosed as
+  // under-driven from its small retained angle. Keep the ordinary work there.
+  if (out.change_j>0 && !(previous_apex_deg<=excursionLimit(side))) out.change_j=0;
+  if (side<0 && out.change_j<0 && !(previous_apex_deg>excursionLimit(side))) out.change_j=0;
+  return out;
+}
+
+// At + ZERO the left foot swings. At the following - ZERO read that same
+// foot's retained angle. The two camera exposures must straddle this event.
+class FootAtReturnZero {
+ public:
+  struct Sample {uint32_t ms=0;float angle_deg=NAN,rate_dps=NAN,work_j=NAN,apex_deg=NAN;};
+  void reset() {
+    count_=0;head_=0;command_side_=0;pending_side_=0;
+    samples_[0]={};samples_[1]={};
+  }
+  void observe(const return_observation_policy::FootFrame& f,uint16_t run) {
+    if (!run || f.run_id!=run || !f.timestamp_valid) {count_=0;return;}
+    if (count_ && f.frame_ms<=frames_[head_].ms) return;
+    const bool valid=f.frame_valid && f.zero_ready &&
+        f.left_detected && f.right_detected && f.left_range_ok && f.right_range_ok &&
+        std::isfinite(f.left_deg) && std::isfinite(f.right_deg) &&
+        f.ready_ms>=f.frame_ms && f.ready_ms-f.frame_ms<=75;
+    head_=(head_+1)%kFrames;
+    auto& entry=frames_[head_];
+    entry.run=run;entry.ms=f.frame_ms;entry.left=valid?f.left_deg:NAN;entry.right=valid?f.right_deg:NAN;
+    if (count_<kFrames) ++count_;
+    if (pending_side_ && f.frame_ms>=samples_[pending_side_>0].ms) {
+      auto& s=samples_[pending_side_>0];
+      s.angle_deg=angleAt(pending_side_,s.ms);
+      pending_side_=0;
+    }
+  }
+  bool fresh(uint16_t run,uint32_t now) const {
+    const auto& f=frames_[head_];
+    return count_ && run && f.run==run && now>=f.ms && now-f.ms<=75 && std::isfinite(f.left);
+  }
+  // Physical crossing, including a coasting/guarded half. Never reuse the
+  // observation belonging to an older cycle if this crossing has no match.
+  void crossing(int side,uint32_t zero,uint32_t opposite_peak) {
+    const int receiving=-side;
+    auto& s=samples_[receiving>0];
+    s={};pending_side_=0;
+    if (command_side_==receiving && command_ms_<opposite_peak && opposite_peak<zero &&
+        zero-command_ms_<=1500) {
+      s.ms=zero;s.rate_dps=command_rate_;s.work_j=command_work_;
+      s.apex_deg=angleAt(receiving,opposite_peak);
+      if (count_ && frames_[head_].ms>=zero) s.angle_deg=angleAt(receiving,zero);
+      else pending_side_=receiving;
+    }
+    command_side_=0;
+  }
+  void commanded(int side,uint32_t zero,float rate,float work) {
+    command_side_=side;command_ms_=zero;command_rate_=rate;command_work_=work;
+  }
+  void interrupted(int side,uint32_t zero) {
+    if (command_side_==side && command_ms_==zero) command_side_=0;
+  }
+  const Sample& sample(int side) const {return samples_[side>0];}
+ private:
+  struct Frame {uint16_t run=0;uint32_t ms=0;float left=NAN,right=NAN;};
+  float angleAt(int side,uint32_t ms) const {
+    const Frame* after=nullptr;
+    for (unsigned i=0;i<count_;++i) {
+      const auto& f=frames_[(head_+kFrames-i)%kFrames];
+      const float angle=side>0?f.left:f.right;
+      if (f.ms==ms) return angle;
+      if (f.ms<ms) {
+        if (!after || after->run!=f.run || after->ms-f.ms>75) return NAN;
+        const float end=side>0?after->left:after->right;
+        return angle+(end-angle)*float(ms-f.ms)/float(after->ms-f.ms);
+      }
+      after=&f;
+    }
+    return NAN;
+  }
+  static constexpr unsigned kFrames=64;
+  Frame frames_[kFrames]{};
+  unsigned count_=0,head_=0;
+  Sample samples_[2]{};
+  int command_side_=0,pending_side_=0;
+  uint32_t command_ms_=0;
+  float command_rate_=NAN,command_work_=NAN;
+};
+#endif
 // With a faster entry than calibrated passive returns, the previous completed
 // right swing provides a measured peak reference. Its return to the opposite
 // peak is represented by the middle and end of the same observed gait cycle.

@@ -93,7 +93,12 @@ public:
   void RW_HOT_CODE update();
   void updateImuDynamicBetaContext();
 #if defined(WALKING_TRANSFER_V18) && WALKING_TRANSFER_V18
-  void observeReturnFootFrame(const return_observation_policy::FootFrame& frame){walking_return_frame_=frame;}
+  void observeReturnFootFrame(const return_observation_policy::FootFrame& frame){
+    walking_return_frame_=frame;
+#if WALKING_EVENT_ENERGY && WALKING_TURN_OBSERVER
+    walking_foot_at_return_.observe(frame,status_.run_id);
+#endif
+  }
 #endif
   void observeFootFrame(uint16_t run_id,uint32_t frame_ms,bool left_valid,bool right_valid,float left_deg,float right_deg,float left_px,float right_px,
                         bool phase_left_detected,bool phase_right_detected,float phase_left_x,float phase_right_x);
@@ -767,6 +772,9 @@ private:
 #endif
   float walking_energy_peaks_[2]={NAN,NAN};
   uint32_t walking_energy_peak_ms_[2]={0,0};
+#if WALKING_EVENT_ENERGY && WALKING_TURN_OBSERVER
+  gait_turn_energy::FootAtReturnZero walking_foot_at_return_;
+#endif
 #if SUPPORT_TRANSFER_CARRY2
   receiving_arc_aid::MainReserve walking_main_reserve_;
 #if WALKING_RETURN_HISTORY
@@ -796,6 +804,10 @@ private:
     uint16_t turn_base_ms=0, turn_candidate_ms=0;
     float turn_adjustment_j=0;
 #if WALKING_EVENT_ENERGY
+    float foot_target_deg=NAN,foot_measured_deg=NAN,foot_apex_deg=NAN,foot_predicted_deg=NAN,foot_requested_j=0;
+    uint32_t foot_measure_ms=0;
+    uint16_t foot_base_ms=0,foot_final_ms=0;
+    float foot_applied_j=0;
     float phase_arrival_j=NAN,phase_work_cut_j=0;
     uint8_t phase_base_ms=0;
 #endif
