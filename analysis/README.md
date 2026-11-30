@@ -84,7 +84,7 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 </details>
 
 <details>
-<summary>実測に基づくシミュレーション（32件）</summary>
+<summary>実測に基づくシミュレーション（33件）</summary>
 
 | ファイル | 役割 |
 | --- | --- |
@@ -117,6 +117,7 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 | [simulator/right_candidates.py](simulator/right_candidates.py) | 右向きの中心通過で選ぶ通電幅を、過去に近い条件で実行した例と比較する。 |
 | [simulator/simulate.py](simulator/simulate.py) | 基準走行を読み込み、各モデルの再生や新しいRWLOGの評価をまとめて実行する。 |
 | [simulator/startup_direction.py](simulator/startup_direction.py) | 最初のホイール電流を反転した場合の胴体の動きと、折り返しの認識を再生する。[実測との比較・再現手順](../docs/SUPPORT_TRANSFER_V39.md#reverse-start) |
+| [simulator/startup_turn.py](simulator/startup_turn.py) | 逆始動後の足振幅差を周期ごとに予測し、同じ側へ曲がる条件と逆へ曲がる条件を比較する。[検証方法と結果](../docs/SUPPORT_TRANSFER_V39.md#startup-turn-simulation) |
 | [simulator/walk7_detectors.cpp](simulator/walk7_detectors.cpp) | walk7の本体側観測判定を、実測データでPC上から動かす。 |
 | [simulator/contact_work_replay.py](simulator/contact_work_replay.py) | 床上の実測軌道で入力を変更し、中央への到達、床で失う仕事、電流・開始時点への感度を求める。 |
 | [simulator/steering_work_audit.py](simulator/steering_work_audit.py) | 6試行について左右の仕事配分と次周期の振り幅差を検証し、再配分できる実入力を数える。 |
