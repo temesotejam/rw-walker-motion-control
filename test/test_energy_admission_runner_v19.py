@@ -315,11 +315,110 @@ static void turn_main_response(){
   assert(r.walking_half_cycle_budget_.spentMs()==0 && !r.walking_half_cycle_budget_.mainUsed());}
  std::cout<<"turn feedback: signed ZERO work and duration, freshness, scope, failed write and completion PASS\n";
 }
+#if WALKING_EVENT_ENERGY
+enum class ReturnCase { Normal, ObserverOff, NoReachGap, AtFloor, ReversedPeaks, WrongSide,
+                        WrongTurn, Missing, StaleImage, OldCycle, SamePhase, Coast, TinyCharge };
+static decltype(ExperimentRunner::walking_energy_active_pulse_) runStrongZero(
+    ReturnCase mode,float rate,float target=8.f) {
+ ExperimentRunner r;
+ const float same=mode==ReturnCase::AtFloor?6.5f:7.35f;
+ ready19(r,same,mode==ReturnCase::ReversedPeaks?7.8f:4.32f);
+ r.event_energy=true;
+ if(target<8.f){
+  r.tilt_priority_.reset();r.tilt_priority_.peak(-1,1,4.5f);
+  for(unsigned n=0;n<32 && r.tilt_priority_.target()<target;++n){
+   const int side=n%2?-1:1;const unsigned t=10+25*n;
+   tilt_priority::Choice c;c.selected=true;c.direction=side;c.current_ma=1200;c.width_ms=1;
+   c.target_deg=r.tilt_priority_.target();r.tilt_priority_.crossing(side,t);
+   r.tilt_priority_.confirm(side,t,c,true,true,false);r.tilt_priority_.peak(side,t+10,c.target_deg);
+  }
+  r.tilt_priority_.peak(-1,900,4.32f);r.tilt_priority_.peak(1,925,same);
+ }
+ assert(r.tilt_priority_.target()==target);
+ r.energy_control_autonomous_last_peak_side_=1;
+ r.walking_energy_peaks_[0]=same;r.walking_energy_peak_ms_[0]=mode==ReturnCase::SamePhase?600:472;
+ confirmed_right_weak(r);
+ auto& state=r.gait_turn_run_.value;auto& c=state.latest;
+ state.enabled=mode!=ReturnCase::ObserverOff;
+ c.weak_side=mode==ReturnCase::WrongSide?1:-1;c.turn_sign=mode==ReturnCase::WrongTurn?-1:1;
+ c.left_swing_deg=.7f;c.right_swing_deg=5.9f;
+ c.left_deg=.5f;c.right_deg=mode==ReturnCase::NoReachGap?.4f:6.3f;
+ if(mode==ReturnCase::OldCycle){c.start_ms=430;c.mid_ms=480;c.end_ms=600;}
+ clock19(r,1200);
+ auto& packet=r.periodic_foot_packet_;
+ packet.count=48;packet.epoch_us=1;packet.published_us=mock_us-1000;
+ packet.left.sequence=23;packet.right.sequence=mode==ReturnCase::Missing?0:23;
+ packet.left.image_us=packet.right.image_us=mock_us-(mode==ReturnCase::StaleImage?90000:35000);
+ packet.left.measured=packet.left.estimated=.5f;packet.right.measured=packet.right.estimated=6.3f;
+ if(mode==ReturnCase::TinyCharge)r.simulated_goal_ma=1;
+ if(mode==ReturnCase::Coast)rate=85.f; // The predicted passive arrival already exceeds U(7.5).
+ main19(r,1200,-rate);
+ assert(r.walking_energy_count_==1);
+ const auto audit=r.walking_energy_audit_[0];
+ assert(audit.side==-1 && audit.ordinary_energy_zero && !audit.optional && !audit.return_event);
+ assert(r.roller_obj.writes==unsigned(audit.executed) && r.status_.pulse_active==audit.executed);
+ if(audit.executed){
+  assert(r.roller_obj.last_command==-1200 && r.last_finished_event.pulse_width_ms==audit.guarded_ms);
+  assert(near(r.last_finished_event.predicted_input_work_j,audit.decision.predicted_work_j));
+  clock19(r,audit.output_start_ms+audit.guarded_ms);r.updateEnergyControlAutonomousPulse(mock_ms);
+  assert(!r.status_.pulse_active && r.walking_half_cycle_budget_.spentMs()==audit.guarded_ms);
+ }
+ return audit;
+}
+static void returnCostResponse(){
+ const auto original=runStrongZero(ReturnCase::ObserverOff,43.37f);
+ const auto prior=runStrongZero(ReturnCase::NoReachGap,43.37f);
+ const auto both=runStrongZero(ReturnCase::Normal,43.37f);
+ assert(original.executed && prior.guarded_ms<original.guarded_ms && both.guarded_ms<prior.guarded_ms);
+ assert(both.turn_base_ms==original.guarded_ms && both.turn_candidate_ms==both.guarded_ms);
+ assert(near(both.turn_adjustment_j,both.decision.predicted_work_j-original.decision.predicted_work_j));
+ assert(both.turn_adjustment_j<prior.turn_adjustment_j && both.decision.charge_supported);
+ const float rate=40.4871f; // Within the negative wheel-work calibration.
+ const auto plain=runStrongZero(ReturnCase::ObserverOff,rate,7.5f);
+ const auto gentle=runStrongZero(ReturnCase::Normal,rate,7.5f);
+ assert(gentle.executed && gentle.guarded_ms<plain.guarded_ms && gentle.turn_base_ms==plain.guarded_ms);
+ assert(near(gentle.turn_adjustment_j,gentle.decision.predicted_work_j-plain.decision.predicted_work_j));
+ assert(gentle.decision.unmet_j<=1.e-9f && gentle.decision.charge_supported && gentle.decision.work_rate_supported);
+ for(auto mode:{ReturnCase::NoReachGap,ReturnCase::AtFloor,ReturnCase::ReversedPeaks,ReturnCase::WrongSide,
+                ReturnCase::WrongTurn,ReturnCase::Missing,ReturnCase::StaleImage,ReturnCase::OldCycle,ReturnCase::SamePhase}){
+  const auto a=runStrongZero(mode,rate,7.5f);
+  assert(a.executed && a.guarded_ms==plain.guarded_ms && near(a.decision.predicted_work_j,plain.decision.predicted_work_j));
+  assert(!a.turn_base_ms && !a.turn_candidate_ms && a.turn_adjustment_j==0);
+ }
+ const auto coast=runStrongZero(ReturnCase::Coast,rate,7.5f);
+ assert(coast.decision.coast && !coast.executed && !coast.guarded_ms && !coast.turn_candidate_ms && !coast.turn_adjustment_j);
+ const auto outside=runStrongZero(ReturnCase::TinyCharge,rate,7.5f);
+ assert(!outside.decision.charge_supported && !outside.turn_candidate_ms && !outside.turn_adjustment_j);
+ const auto low=runStrongZero(ReturnCase::Normal,34.f,6.5f);
+ const auto low_plain=runStrongZero(ReturnCase::ObserverOff,34.f,6.5f);
+ assert(low.guarded_ms==low_plain.guarded_ms && !low.turn_candidate_ms && !low.turn_adjustment_j);
+ std::cout<<"return-cost feedback: combined work audit, 7.5-degree target, eligibility and one command PASS\n";
+}
+static void recordedReturnCost(){
+ // Run 48249539, 9506 ms. Previously elapsed commands leave 58 ms.
+ // Match the ordinary-ZERO energy/charge calculation at that decision.
+ lateral_energy::CurrentTable table;assert(table.prepare(.031652f));
+ lateral_energy::Geometry geo;
+ walking_return_energy::Input in;
+ in.side=-1;in.event_energy=true;in.rate_dps=40.4871f;in.body_angle_deg=-.05264f;in.target_deg=7.5f;
+ in.previous_peak_deg=3.91461f;in.same_side_peak_deg=7.18121f;in.initial_current_ma=-8.2103f;
+ in.goal_current_ma=345.0051f;in.cap_ms=58;
+ gait_turn::Result cycle;cycle.left_deg=.4077f;cycle.right_deg=7.3565f;
+ const auto base=walking_return_energy::decide(geo,table,in);
+ assert(base.width_ms==58 && near(base.q_mas,10.61935f,.004f));
+ in.strong_swing_target_j=gait_turn_energy::balancedStrongTarget(in,cycle,base,geo);
+ const auto bounded=walking_return_energy::decide(geo,table,in);
+ assert(bounded.valid && !bounded.coast && bounded.width_ms==47 && bounded.charge_supported && bounded.work_rate_supported);
+ assert(bounded.predicted_work_j<base.predicted_work_j && bounded.unmet_j<=1.e-9f);
+}
+#endif
 #endif
 int main(){
 #if WALKING_EVENT_ENERGY
  smallAidCompletion();
 #if WALKING_TURN_OBSERVER
+ returnCostResponse();
+ recordedReturnCost();
  // At a fast negative ZERO with a verified left-swing deficit, cap projected
  // energy at the last returning negative peak; keep the physical target in the audit.
  for(unsigned variant=0;variant<5;++variant){

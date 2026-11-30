@@ -26,8 +26,8 @@ struct Input {
   uint16_t cap_ms=kMaxPulseMs;
   bool event_energy=false; // Fixed coast baseline plus work from the current pulse.
   float pulse_residual_j=0; // Previous matched same-side ordinary ZERO, after its dead band.
-  // Optional ceiling from the last completed alternating cycle, on the strong swing only.
-  float strong_swing_reference_deg=NAN;
+  // Optional arrival-energy reference for the strong (right-foot) swing.
+  float strong_swing_target_j=NAN;
 };
 
 // Bias acts on the energy gained during a pulse. At zero work its effect is zero.
@@ -122,10 +122,10 @@ inline bool computePeakWork(const lateral_energy::Geometry& geometry,
     out.extra_energy_j=std::fmin(in.extra_energy_j,.5f*out.target_j);
     out.extra_energy_clamped=out.extra_energy_j!=in.extra_energy_j;
   }
-  if (in.event_energy && std::isfinite(in.strong_swing_reference_deg)) {
-    if (in.side!=-1 || !(in.strong_swing_reference_deg>0 && in.strong_swing_reference_deg<in.target_deg))
+  if (in.event_energy && !std::isnan(in.strong_swing_target_j)) {
+    if (in.side!=-1 || !(in.strong_swing_target_j>0 && in.strong_swing_target_j<out.target_j))
       return false;
-    out.peak_correction_j=lateral_energy::potential(geometry,in.strong_swing_reference_deg)-out.target_j;
+    out.peak_correction_j=in.strong_swing_target_j-out.target_j;
   }
   out.requestWork();
   out.coast_residual_q_mas=in.initial_current_ma*kCoastFallTauS;
@@ -445,14 +445,33 @@ namespace gait_turn_energy {
 // With a faster entry than calibrated passive returns, the previous completed
 // right swing provides a measured peak reference. Its return to the opposite
 // peak is represented by the middle and end of the same observed gait cycle.
-inline bool usePreviousStrongPeak(const walking_energy_policy::Input& in,const gait_turn::Result& cycle,
-                                  uint32_t same_peak_ms,uint32_t source_peak_ms) {
+inline bool usePreviousStrongPeak(const walking_energy_policy::Input& in) {
   return in.event_energy && in.side==-1 && in.target_deg==8.f &&
       in.rate_dps>walking_energy_policy::passiveCoefficients(-1).rate_max_dps &&
       in.rate_dps<=lateral_energy::workCoefficients(-1,true).rate_max_dps &&
-      in.previous_peak_deg>0 && in.previous_peak_deg<in.same_side_peak_deg && in.same_side_peak_deg<in.target_deg &&
-      cycle.start_ms<same_peak_ms && same_peak_ms<=cycle.mid_ms &&
-      cycle.mid_ms<source_peak_ms && source_peak_ms<=cycle.end_ms;
+      in.previous_peak_deg>0 && in.previous_peak_deg<in.same_side_peak_deg && in.same_side_peak_deg<in.target_deg;
+}
+
+constexpr float kReachWorkJPerDegree=30.6e-6f;
+constexpr float kStrongPeakGain=1.0961082f; // Change in peak energy / change in wheel work.
+constexpr float kStrongReferenceDeg=6.5f;
+
+// Compute a new arrival-energy request from the work that the guarded pulse
+// can actually add. Both bounds use U(6.5 degrees), one on the last observed
+// peak and one on the predicted arrival. Neither assumes next contact is known.
+inline float balancedStrongTarget(const walking_energy_policy::Input& in,const gait_turn::Result& cycle,
+                                  const walking_energy_policy::Decision& base,const lateral_energy::Geometry& geometry) {
+  if (!in.event_energy || in.side!=-1 || !(in.target_deg>kStrongReferenceDeg && in.target_deg<=8.f) ||
+      !std::isfinite(in.same_side_peak_deg) ||
+      !(in.previous_peak_deg>0 && in.previous_peak_deg<in.same_side_peak_deg && in.same_side_peak_deg>kStrongReferenceDeg) ||
+      !base.valid || !base.work_rate_supported || !base.charge_supported || !(base.predicted_work_j>0) ||
+      !std::isfinite(cycle.right_deg) || !std::isfinite(cycle.left_deg) || !(cycle.right_deg>cycle.left_deg)) return NAN;
+  const float floor_j=lateral_energy::potential(geometry,kStrongReferenceDeg);
+  const float observed_margin=(lateral_energy::potential(geometry,in.same_side_peak_deg)-floor_j)/kStrongPeakGain;
+  const float reach_work=kReachWorkJPerDegree*(cycle.right_deg-cycle.left_deg);
+  const float arrival=base.available_j+base.predicted_work_j;
+  const float target=std::fmax(floor_j,arrival-std::fmin(reach_work,observed_margin));
+  return target<arrival && target<base.target_j ? target : NAN;
 }
 // One-step identification trial on the observed right-foot/negative-yaw pattern.
 // 0.20 deg is the size of the project's earlier side-target response trial.
