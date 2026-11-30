@@ -267,10 +267,14 @@ int main(){
  }
  // Reproduce the second failed field run. A 53 ms command actually ran
  // for 54 ms. Before the old 1.6 s timeout a distinct inward swing arose.
- for(int veto=0;veto<7;++veto){
+ for(int veto=0;veto<9;++veto){
    ExperimentRunner r;r.seed(1);
+   if(veto!=8) {
+     r.tick(1010,1,-1,-18);r.tick(1015,-1,1,20);
+     r.tick(1020,1,-1,-18);r.tick(1025,-1,1,24);
+   }
    r.energy_control_autonomous_last_peak_ms_=18542;
-   r.walking_reentry_.begin(18542,1);r.walking_reentry_deceleration_=veto==5?20.f:89.1666f;
+   r.walking_reentry_.begin(18542,1);r.walking_reentry_deceleration_=veto==5?500.f:(veto==7?8.f:89.1666f);
    auto& first=r.walking_restart_.attempt(18982,1);
    first.moving_return=true;r.walking_restart_.accepted(veto==5?20:53);
    r.walking_restart_.completed(veto==1 || veto==5?20:54);
@@ -286,7 +290,7 @@ int main(){
    CHECK(!r.bus.writes);
    r.tick(19465,-5.6f,-5.2f,12);
    CHECK(r.bus.writes==((!veto || veto==6)?1:0));
-   if(veto==5)CHECK(r.walking_restart_.remaining()==60); // rest can do more work
+   if(veto==5)CHECK(r.walking_restart_.remaining()==60); // short reversal window: waiting covers more of the target
    if(veto==6){
      CHECK(first.superseded_by_reentry==19465 && !r.walking_restart_.pending());
      r.tick(19470,-.1f,.1f,12);r.tick(19475,.1f,.6f,12);
@@ -295,11 +299,36 @@ int main(){
    if(!veto){
      const auto& retry=r.walking_restart_.records[1];
      CHECK(first.superseded_by_reentry==19465 && !first.cross && !first.timeout);
-     CHECK(retry.moving_return && retry.direction==1 && retry.width==26);
+     CHECK(retry.moving_return && retry.direction==1 && retry.width==26 && retry.reference_speed==22);
      const auto stationary=settled_walking_restart::excitationAtWidth(r.walking_energy_current_,1,0,0,325,26,false,true);
      CHECK(retry.predicted_j>stationary && retry.demand_j>retry.predicted_j);
      CHECK(r.walking_restart_.remaining()==0 && !r.walking_restart_.canAttempt(24000));
    }
+ }
+ // At 17.197 s of the 18:13 run, an inward rebound still had a 52 ms allowance.
+ // The 5 deg/s carry target bought too little work to compete with that entire
+ // stationary allowance. The last moving attempt now aims for the usual crossing.
+ {
+   ExperimentRunner r;
+   r.tick(995,-1,-1,20.38f);r.tick(1000,-.1f,.1f,20.38f);r.tick(1005,.1f,1,20.38f);
+   r.tick(1010,1,-1,-18);r.tick(1015,-1,1,18);
+   r.tick(1020,1,-1,-18);r.tick(1025,-1,1,25);
+   r.walking_energy_current_.prepare(.03165f);
+   r.energy_control_autonomous_last_peak_ms_=15897;
+   r.walking_reentry_.begin(15897,1);r.walking_reentry_deceleration_=43.64f;
+   auto& first=r.walking_restart_.attempt(16593,1);
+   first.moving_return=true;r.walking_restart_.accepted(28);r.walking_restart_.completed(28);
+   r.walking_reentry_.watchNextRebound();
+   r.tick(17172,-4.8f,-4.8f,-9);r.tick(17177,-4.8f,-5.60f,-9);
+   r.tick(17182,-5.60f,-5.65f,-6);r.tick(17187,-5.65f,-5.30f,12);
+   r.tick(17197,-5.30f,-5.02f,15.124f);
+   const auto& retry=r.walking_restart_.records[1];
+   CHECK(r.bus.writes==1 && retry.moving_return && first.superseded_by_reentry==17197);
+   CHECK(retry.reference_speed>20.37f && retry.reference_speed<20.39f);
+   CHECK(retry.width>=45 && retry.width<=47 && retry.predicted_j>=retry.demand_j);
+   CHECK(retry.demand_j>63.e-6f && retry.demand_j<65.e-6f);
+   r.tick(17207,-5.02f,-4.96f,-1);
+   CHECK(!r.status_.pulse_active && !r.bus.command && retry.elapsed==10);
  }
  ExperimentRunner end;end.seed(1);end.settle(1,29500,31000);CHECK(end.bus.writes==0);
  std::puts("startup A/B: signed commands, 100 ms cutoff, outward first peak and vetoes PASS");
@@ -377,7 +406,10 @@ int main() {
                     str(ROOT / "src"), str(test), "-o", str(binary)], check=True)
     metadata = json.loads(subprocess.check_output([str(binary)], stdin=subprocess.DEVNULL))
     block = metadata["walking_restart"]
-    assert block["revision"] == 3 and block["retry_policy"]
+    assert block["revision"] == 3
+    assert block["retry_policy"] == "same_goal_and_remaining_episode_compare_fraction_of_work_demand"
+    assert block["reference"] == ("settled_or_rebound_retry:median_recent_crossing_speed;"
+                                  "first_moving_return:carry_speed_at_mechanical_zero")
     assert write_walking_restart(metadata, Path(tmp)) == 2
     with (Path(tmp) / "walking_restart.csv").open(newline="", encoding="utf8") as stream:
         row, retry = csv.DictReader(stream)

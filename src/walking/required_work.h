@@ -501,6 +501,7 @@ inline float yawWork(const YawCycle& y,float room_j) {
 constexpr float kFootWorkGainJPerDeg=30.6e-6f;
 constexpr float kLeftReturnDegPerJ=2081.887f;
 constexpr float kLeftPlacementGain=.25f/kLeftReturnDegPerJ;
+constexpr float kLeftPeakGain=.5788042f; // Change in body peak energy per joule of left-swing wheel work.
 constexpr float kLeftPlacementMaxJ=382.e-6f;
 inline float returnFootTarget(int side) {return side>0 ? 1.f : 2.9f;}
 
@@ -533,19 +534,38 @@ inline FootPrediction footWork(int side,float previous_deg,float previous_rate_d
 }
 
 // The angle forecast already includes the work of the guarded body command.
-// Close one quarter of the remaining left-foot error per measured swing.
-inline float leftPlacementWork(float predicted_deg,float base_work_j,float arrival_room_j) {
-  if (!std::isfinite(predicted_deg) || !std::isfinite(base_work_j) || !std::isfinite(arrival_room_j)) return 0;
+// A matching measured peak supplies its own local work gain and body-energy
+// limit. The earlier quarter-error gain remains available without that match.
+inline float leftPlacementWork(float predicted_deg,float base_work_j,float work_room_j,
+                              float gain=kLeftPlacementGain) {
+  if (!std::isfinite(predicted_deg) || !std::isfinite(base_work_j) || !std::isfinite(work_room_j)) return 0;
   const float deficit_deg=returnFootTarget(1)-.2f-predicted_deg;
-  return std::max(0.f,std::min({kLeftPlacementGain*deficit_deg,
-                               kLeftPlacementMaxJ-base_work_j,arrival_room_j}));
+  return std::max(0.f,std::min({gain*deficit_deg,kLeftPlacementMaxJ-base_work_j,work_room_j}));
+}
+
+inline float leftPeakArrival(const lateral_energy::Geometry& geometry,float previous_peak_deg,
+                             float previous_work_j,float work_j) {
+  if (!(previous_peak_deg>0.f) || !std::isfinite(previous_peak_deg) ||
+      !(previous_work_j>0 && previous_work_j<=kLeftPlacementMaxJ) ||
+      !(work_j>0 && work_j<=kLeftPlacementMaxJ)) return NAN;
+  const float peak_j=lateral_energy::potential(geometry,previous_peak_deg);
+  return std::isfinite(peak_j)?std::max(0.f,peak_j+kLeftPeakGain*(work_j-previous_work_j)):NAN;
 }
 
 // At + ZERO the left foot swings. At the following - ZERO read that same
 // foot's retained angle. The two camera exposures must straddle this event.
 class FootAtReturnZero {
  public:
-  struct Sample {uint32_t ms=0;float angle_deg=NAN,rate_dps=NAN,work_j=NAN,apex_deg=NAN;};
+  struct Sample {
+    uint32_t ms=0,command_ms=0,end_ms=0,peak_ms=0;
+    uint16_t width_ms=0;
+    float angle_deg=NAN,rate_dps=NAN,work_j=NAN,apex_deg=NAN;
+    bool matchesPeak(uint32_t latest_peak,uint32_t now) const {
+      return command_ms && width_ms && end_ms>=command_ms && end_ms-command_ms>=width_ms &&
+          end_ms<peak_ms && peak_ms==latest_peak && peak_ms-command_ms<=520 &&
+          peak_ms<ms && ms<=now && now-command_ms<=1500;
+    }
+  };
   void reset() {
     count_=0;head_=0;command_side_=0;pending_side_=0;
     samples_[0]={};samples_[1]={};
@@ -579,15 +599,21 @@ class FootAtReturnZero {
     s={};pending_side_=0;
     if (command_side_==receiving && command_ms_<opposite_peak && opposite_peak<zero &&
         zero-command_ms_<=1500) {
-      s.ms=zero;s.rate_dps=command_rate_;s.work_j=command_work_;
+      s.ms=zero;s.command_ms=command_ms_;s.end_ms=command_end_ms_;s.peak_ms=opposite_peak;s.width_ms=command_width_ms_;
+      s.rate_dps=command_rate_;s.work_j=command_work_;
       s.apex_deg=angleAt(receiving,opposite_peak);
       if (count_ && frames_[head_].ms>=zero) s.angle_deg=angleAt(receiving,zero);
       else pending_side_=receiving;
     }
     command_side_=0;
   }
-  void commanded(int side,uint32_t zero,float rate,float work) {
-    command_side_=side;command_ms_=zero;command_rate_=rate;command_work_=work;
+  void commanded(int side,uint32_t zero,float rate,float work,uint16_t width_ms=0) {
+    command_side_=side;command_ms_=zero;command_rate_=rate;command_work_=work;command_width_ms_=width_ms;
+    command_end_ms_=0;
+  }
+  void completed(int side,uint32_t zero,uint32_t start,uint32_t end) {
+    if (command_side_==side && command_ms_==zero && start>=zero && end>=start &&
+        command_width_ms_ && end-start>=command_width_ms_) command_end_ms_=end;
   }
   void interrupted(int side,uint32_t zero) {
     if (command_side_==side && command_ms_==zero) command_side_=0;
@@ -615,7 +641,8 @@ class FootAtReturnZero {
   unsigned count_=0,head_=0;
   Sample samples_[2]{};
   int command_side_=0,pending_side_=0;
-  uint32_t command_ms_=0;
+  uint32_t command_ms_=0,command_end_ms_=0;
+  uint16_t command_width_ms_=0;
   float command_rate_=NAN,command_work_=NAN;
 };
 #endif
@@ -632,6 +659,19 @@ inline bool usePreviousStrongPeak(const walking_energy_policy::Input& in) {
 constexpr float kReachWorkJPerDegree=30.6e-6f;
 constexpr float kStrongPeakGain=1.0961082f; // Change in peak energy / change in wheel work.
 constexpr float kStrongReferenceDeg=6.5f;
+#if WALKING_EVENT_ENERGY
+constexpr float kLeftSwingReferenceDeg=3.9f; // Observed lateral body peak associated with left-foot swing.
+// Translate the last right peak's energy above the reference into unused
+// time that can be lent. Its work and width refer to the same right command.
+inline uint16_t rightSurplusCredit(const lateral_energy::Geometry& geometry,const FootAtReturnZero::Sample& right,
+                                   uint32_t zero,uint32_t peak,float peak_deg,uint16_t unused_ms) {
+  if (!unused_ms || right.ms!=zero || !right.matchesPeak(peak,zero) ||
+      !(right.work_j>0 && right.work_j<=380.e-6f) || !(peak_deg>kStrongReferenceDeg)) return 0;
+  const float surplus=lateral_energy::potential(geometry,peak_deg)-lateral_energy::potential(geometry,kStrongReferenceDeg);
+  if (!(surplus>0)) return 0;
+  return static_cast<uint16_t>(std::fmin(unused_ms,surplus*right.width_ms/(kStrongPeakGain*right.work_j)));
+}
+#endif
 
 // Two observed fast negative ZERO approaches bracket this part of the six-run
 // fit. The shortest admissible phase at each speed is interpolated in omega².

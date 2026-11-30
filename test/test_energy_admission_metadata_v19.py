@@ -119,6 +119,7 @@ fixture = fixture.replace(marker, marker + r'''
     }
 #if WALKING_EVENT_ENERGY
     if(i==3) {
+      a.left_peak_base_j=.00028f;
       a.foot_target_deg=2.9f;a.foot_measure_ms=600;a.foot_measured_deg=3.5f;a.foot_apex_deg=6.2f;
       a.foot_predicted_deg=3.5f;a.foot_requested_j=-18.36e-6f;
       a.foot_base_ms=68;a.foot_final_ms=65;a.foot_applied_j=-16.e-6f;
@@ -263,12 +264,14 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 [str(exe), 'mixed-first', '954133']).splitlines()
             assert first == retry and int(first_crc) == int(retry_crc) == zlib.crc32(retry)
             packed = parse(retry)
-            assert packed['walking_energy']['control_math_revision'] == 15
+            assert packed['walking_energy']['control_math_revision'] == 16
             assert packed['walking_energy']['below_fit_first_aid_loss'] == 'observed_to_zero_minimum_of_first_and_observed_beyond_zero'
             assert packed['walking_energy']['left_swing_zero_width_limit'] == 'minimum_of_wheel_time_and_supported_charge'
             budget = packed['walking_energy']
             assert abs(budget['foot_work_gain_J_per_deg'] - 30.6e-6) < 1e-9
             assert abs(budget['aligned_left_placement_gain_J_per_deg']-.25/2081.887)<1e-9
+            assert abs(budget['left_peak_work_gain']-.5788042)<1e-6
+            assert abs(budget['left_peak_placement_gain_J_per_deg']-1/2081.887)<1e-9
             assert abs(budget['aligned_left_work_max_J']-382e-6)<1e-9 and budget['aligned_left_arrival_limit']=='current_stage_target'
             assert abs(budget['yaw_work_gain_J_per_deg'] - 6e-6) < 1e-9 and abs(budget['yaw_work_fraction']-.1) < 1e-8
             assert (budget['yaw_deadband_deg'],budget['yaw_arrival_floor_deg']) == (1.5,6.5)
@@ -291,6 +294,8 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
             assert exported[1]['arc_main_reserve_ms'] == '50'
             assert abs(float(exported[1]['arc_post_release_decel_dps2'])-172.43) < 1.e-4
             assert exported[0]['right_phase_arrival_j'] == ''
+            assert exported[0]['left_peak_base_j'] == ''
+            assert abs(float(exported[3]['left_peak_base_j'])-.00028)<1e-9
             assert exported[3]['right_phase_base_ms'] == '78'
             assert exported[3]['foot_measure_ms'] == '600' and float(exported[3]['foot_predicted_deg']) == 3.5
             assert abs(float(exported[3]['foot_requested_j'])+18.36e-6) < 1.e-9
@@ -315,7 +320,7 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 raw, _ = map(parse, payload.splitlines())
                 model = raw['walking_energy']
                 assert raw['walking_profile'] == 'event_energy_v1'
-                assert model['control_math_revision'] == 15 and model['total'] == expected
+                assert model['control_math_revision'] == 16 and model['total'] == expected
                 assert raw['energy_model'] == raw['wheel_work_model_revision'] == model['selector_revision'] == 'event_energy_v1'
                 assert raw['early_energy_main']['active'] is False
                 assert all(e['free_model_revision'] == 'event_energy_v1' for e in raw['event_revision_checks'] if e['branch'] == 24)

@@ -1,12 +1,12 @@
 # RW Walker Motion Control
 
-リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。現在の配布版は **`walking-support-transfer-v39-walk8-phase1-start1`** です。
+リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。現在の配布版は **`walking-support-transfer-v39-walk8-phase2-start1`** です。
 
-毎回の始動前に左右の足を前後にそろえてください。その姿勢を基準に左右の前振れを比較し、一往復ごとの旋回をジャイロで測ります。通常歩行では胴体の揺れを維持する仕事を求め、次の中央通過までに左足に残したい角度から、追加の通電幅を決めます。失速時には胴体が再び中央へ動く瞬間を復帰に使います。[今回の制御式と実測ログでの検証](docs/SUPPORT_TRANSFER_V39.md#phase1) · [旋回の検出](docs/SUPPORT_TRANSFER_V39.md#yaw-energy) · [5つの計算と入出力](src/README.md#walking-control) · [本体120ファイルの内訳](src/README.md#ファイル別の役割) · [全ファイルの案内](#ファイル別の役割)
+毎回の始動前に左右の足を前後にそろえてください。その姿勢を基準に左右の前振れを比較し、一往復ごとの旋回をジャイロで測ります。左足の振りが小さいときは、同じ向きに揺れた前回の胴体ピークと通電の仕事から、次の振り出しに使う通電幅を決めます。失速後の2回目の復帰では、再び中央へ動き始めたときに使える仕事と、静止してから使える仕事を比較します。[今回の制御式と実測ログでの検証](docs/SUPPORT_TRANSFER_V39.md#phase2) · [旋回の検出](docs/SUPPORT_TRANSFER_V39.md#yaw-energy) · [5つの計算と入出力](src/README.md#walking-control) · [本体120ファイルの内訳](src/README.md#ファイル別の役割) · [全ファイルの案内](#ファイル別の役割)
 
 ## 歩行実験で使うもの
 
-1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk8-phase1-start1)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
+1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk8-phase2-start1)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
 2. **測定とログ保存**　USBを外してバッテリー給電に切り替え、機体のWi-Fiに接続します。[測定画面](http://192.168.4.1/)で通常始動か逆始動を選んで「歩行を開始（±8°・30秒）」を押します。終了後は「RWLOGを取得・再開」で各走を保存します。[足目標と実験手順](docs/SUPPORT_TRANSFER_V39.md#foot-placement)
 
 保存したログをCSVに展開するときは `python tools/convert_rwlog_to_csv.py run.rwlog --out analysis/local/my-run` を実行します。直近で実機確認した版・結果・未確認点は[研究の引き継ぎ](CURRENT_STATUS_20261109.md)にあります。
@@ -44,7 +44,7 @@ python tools/prepare_foot_periodic40_flasher.py
 
 ## ファイル別の役割
 
-一覧は通常歩行版 `walk8-phase1-start1` の現行ソースに対応します。実機の自作コードは120件です。ビルド生成物と各自の測定データは集計の対象外です。
+一覧は通常歩行版 `walk8-phase2-start1` の現行ソースに対応します。実機の自作コードは120件です。ビルド生成物と各自の測定データは集計の対象外です。
 
 | 場所 | 件数 | どこで使うか |
 | --- | ---: | --- |

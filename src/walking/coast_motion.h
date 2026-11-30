@@ -1155,7 +1155,8 @@ class Detector {
   // outward/inward reversal on the same side. Spend only this episode's
   // remaining time while inward motion can still turn torque into work.
   bool canRetryOnReentry(uint32_t now,int8_t direction)const {
-    if(count!=1 || write_failed_ || pending_!=direction || bracket_ || !remaining())return false;
+    if(count!=1 || write_failed_ || pending_!=direction || bracket_ || !remaining() ||
+        reference_[direction>0].size<3)return false;
     const auto& first=records[0];
     return first.moving_return && first.queued && first.elapsed>=first.width &&
         now>first.start && now-first.start<retry_ms;

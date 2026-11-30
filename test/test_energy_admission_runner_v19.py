@@ -369,7 +369,8 @@ static void camera(ExperimentRunner& r,unsigned t,float left,float right,bool va
 static void previousFoot(ExperimentRunner& r,int side,ReturnCase mode,float rate,float work) {
  if(mode==ReturnCase::NoCamera) return;
  auto& h=r.walking_foot_at_return_;
- h.commanded(mode==ReturnCase::WrongCommand?-side:side,200,rate,work);
+ h.commanded(mode==ReturnCase::WrongCommand?-side:side,200,rate,work,40);
+ h.completed(side,200,205,245);
  float reach=(mode==ReturnCase::Recoil || (mode==ReturnCase::HighReturn && side<0))?7.f:2.f;
  float retained=mode==ReturnCase::HighReturn?6.f:.2f;
  if(mode==ReturnCase::AtTarget){reach=7.f;retained=gait_turn_energy::returnFootTarget(side);}
@@ -385,7 +386,7 @@ static decltype(ExperimentRunner::walking_energy_active_pulse_) runFootZero(
     int side,ReturnCase mode,float rate=34.f,float target=8.f,unsigned phase_ms=300,bool aided=false,
     float previous_work=190.e-6f,bool legacy=false,int yaw_dir=0,unsigned gyro_age_us=0,float yaw_same_peak=7.35f,
     bool aligned=true,bool recent_comparison=true,unsigned donor_ms=60,bool align_placement=false,
-    float previous_wheel_rpm=NAN) {
+    float previous_wheel_rpm=NAN,float matched_peak_deg=NAN,float right_peak_deg=NAN) {
  ExperimentRunner r;ready19(r,7.35f,4.32f);r.event_energy=true;
  if(target<8.f){
   r.tilt_priority_.reset();r.tilt_priority_.peak(-1,1,4.5f);
@@ -411,6 +412,11 @@ static decltype(ExperimentRunner::walking_energy_active_pulse_) runFootZero(
  assert(budget.complete(donor_ms));assert(budget.sourcePeak(1200-phase_ms,-side,true));
  if(aided){assert(budget.accepted(half_cycle_energy_budget::Kind::ReturnAid,55));assert(budget.complete(55));}
  previousFoot(r,side,mode,rate,previous_work);
+ if(std::isfinite(right_peak_deg)) {
+  r.energy_control_autonomous_last_peak_amplitude_deg_=right_peak_deg;
+  r.walking_foot_at_return_.commanded(-1,600,30.f,180.e-6f,donor_ms);
+  r.walking_foot_at_return_.completed(-1,600,605,605+donor_ms);
+ }
  if(std::isfinite(previous_wheel_rpm)) r.wheel_cycle_guard_.limit(-side,previous_wheel_rpm,true,600,50);
  if(legacy) {
   confirmed_right_weak(r);auto& cycle=r.gait_turn_run_.value.latest;
@@ -436,6 +442,9 @@ static decltype(ExperimentRunner::walking_energy_active_pulse_) runFootZero(
   r.gyro_heading_diagnostic_.start(0,0,-1,mock_us-gyro_age_us,true,true);
   r.walking_energy_peaks_[side>0]=yaw_same_peak;r.walking_energy_peak_ms_[side>0]=600;
  }
+ if(std::isfinite(matched_peak_deg)){
+  r.walking_energy_peaks_[side>0]=matched_peak_deg;r.walking_energy_peak_ms_[side>0]=400;
+ }
  main19(r,1200,side*rate);
  assert(r.walking_energy_count_==1);
  const auto a=r.walking_energy_audit_[0];
@@ -445,6 +454,12 @@ static decltype(ExperimentRunner::walking_energy_active_pulse_) runFootZero(
   assert(r.roller_obj.last_command==side*1200 && r.last_finished_event.pulse_width_ms==a.guarded_ms);
   clock19(r,a.output_start_ms+a.guarded_ms);r.updateEnergyControlAutonomousPulse(mock_ms);
   assert(!r.status_.pulse_active && budget.spentMs()==a.guarded_ms+(aided?55u:0u));
+  if(std::isfinite(a.left_peak_base_j)) {
+   const auto end=a.output_start_ms+a.guarded_ms;
+   r.walking_foot_at_return_.crossing(-side,end+100,end+50);
+   const auto& sample=r.walking_foot_at_return_.sample(side);
+   assert(sample.end_ms==end && sample.matchesPeak(end+50,end+100));
+  }
  }
  return a;
 }
@@ -503,6 +518,61 @@ static void footEnergyResponse(){
  assert(stage.decision.predicted_arrival_j<=stage.decision.target_j+1.e-9f);
  const auto unconfirmed=runFootZero(1,ReturnCase::Normal,19,6.5f,300,true,190.e-6f,false,0,0,7.35f,true,true,18,true);
  assert(unconfirmed.executed && unconfirmed.guarded_ms<=45);
+ // A completed left pulse is paired to its own measured apex. No more than
+ // its measured adjacent credit can leave this half, after wheel derating.
+ const auto matched=runFootZero(1,ReturnCase::Normal,19,8,300,true,190.e-6f,true,0,0,7.35f,true,true,38,true,1100.f,5.f);
+ const auto stale_peak=runFootZero(1,ReturnCase::Normal,19,8,300,true,190.e-6f,true,0,0,7.35f,true,true,38,true,1100.f);
+ assert(!std::isfinite(stale_peak.left_peak_base_j) && std::isfinite(matched.left_peak_base_j));
+ const float base=matched.decision.predicted_work_j-matched.foot_applied_j;
+ lateral_energy::Geometry geometry;
+ assert(near(matched.left_peak_base_j,gait_turn_energy::leftPeakArrival(geometry,5.f,190.e-6f,base)));
+ assert(!std::isfinite(gait_turn_energy::leftPeakArrival(geometry,30.f,190.e-6f,base)));
+ assert(matched.decision.charge_supported && matched.guarded_ms>matched.foot_base_ms);
+ assert(matched.requested_ms==80 && matched.guarded_ms==60 && matched.foot_applied_j>0);
+ assert(matched.left_peak_base_j+gait_turn_energy::kLeftPeakGain*matched.foot_applied_j<=matched.decision.target_j);
+ const auto time_limited=runFootZero(1,ReturnCase::Normal,19,8,300,true,190.e-6f,true,0,0,7.35f,true,true,53,true,1100.f,5.f);
+ assert(time_limited.requested_ms==80 && time_limited.guarded_ms==52);
+ assert(time_limited.guarded_ms==25+(80-53) && time_limited.decision.charge_supported);
+ const auto already_full=runFootZero(1,ReturnCase::Normal,19,8,300,true,190.e-6f,true,0,0,7.35f,true,true,38,true,1100.f,12.f);
+ assert(already_full.left_peak_base_j>already_full.decision.target_j && !already_full.foot_requested_j &&
+        already_full.guarded_ms==already_full.foot_base_ms);
+ gait_turn_energy::FootAtReturnZero::Sample sample;
+ sample.command_ms=300;sample.end_ms=345;sample.width_ms=40;sample.peak_ms=460;sample.ms=750;
+ assert(sample.matchesPeak(460,1250) && !sample.matchesPeak(461,1250) && !sample.matchesPeak(460,1801));
+ sample.peak_ms=821;sample.ms=1100;
+ assert(!sample.matchesPeak(821,1250));
+ // A delayed start, late stop, or unresolved output cannot explain an apex
+ // that occurred while power was still being applied. Keep raw foot data.
+ gait_turn_energy::FootAtReturnZero history;
+ auto ended=[&](uint32_t start,uint32_t end,unsigned width) {
+  history.commanded(1,200,30.f,180.e-6f,width);
+  if(end) history.completed(1,200,start,end);
+  history.crossing(-1,650,400);
+  const auto& observed=history.sample(1);assert(observed.ms==650 && observed.work_j==180.e-6f);
+  return observed.matchesPeak(400,1100);
+ };
+ assert(ended(205,399,40) && !ended(360,400,40) && !ended(370,410,40));
+ assert(!ended(380,399,40) && !ended(199,399,40) && !ended(240,0,40) && !ended(240,280,0));
+ // When the left candidate still falls short of the swing region, only the
+ // matched right main's measured excess above 6.5 degrees may be borrowed.
+ auto short_left=[](float right_peak) {return runFootZero(1,ReturnCase::Normal,19,8,300,true,190.e-6f,
+     true,0,0,7.35f,true,true,38,true,1100.f,3.5f,right_peak);};
+ const auto missing=short_left(NAN),weak=short_left(6.5f),partial=short_left(7.6f),strong=short_left(8.f);
+ assert(missing.executed && missing.guarded_ms==missing.foot_base_ms);
+ assert(weak.executed && weak.guarded_ms==weak.foot_base_ms);
+ assert(strong.executed && strong.guarded_ms>strong.foot_base_ms);
+ gait_turn_energy::FootAtReturnZero::Sample donor;
+ donor.command_ms=600;donor.end_ms=640;donor.peak_ms=900;donor.ms=1200;donor.width_ms=38;donor.work_j=180.e-6f;
+ auto credit=[&](float angle,unsigned peak,unsigned unused){return gait_turn_energy::rightSurplusCredit(
+     geometry,donor,1200,peak,angle,unused);};
+ assert(credit(8,900,42)==37 && credit(8,900,12)==12 && credit(6.5f,900,42)==0);
+ assert(partial.executed && partial.guarded_ms==25+credit(7.6f,900,42) &&
+        partial.guarded_ms>partial.foot_base_ms && partial.guarded_ms<strong.guarded_ms && partial.decision.charge_supported);
+ assert(credit(8,910,42)==0 && credit(30,900,42)==0);
+ donor.end_ms=900;assert(credit(8,900,42)==0);
+ donor.end_ms=901;assert(credit(8,900,42)==0);
+ donor.end_ms=640;
+ donor.work_j=NAN;assert(credit(8,900,42)==0);
  // Once the right body target is filled, a short returning foot keeps the ordinary pulse.
  auto right=[](ReturnCase mode,float rate,bool aligned,float rpm) {
   return runFootZero(-1,mode,rate,8,300,false,190.e-6f,false,0,0,7.35f,aligned,true,60,true,rpm);

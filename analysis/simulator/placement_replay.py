@@ -1,6 +1,6 @@
-"""Replay one left placement decision at a time on decoded foot1/align1 RWLOGs.
+"""Replay one left placement decision at a time on decoded walking RWLOGs.
 
-    python analysis/simulator/placement_replay.py analysis/local/81979184/decoded --output result.json
+    python analysis/simulator/placement_replay.py analysis/local/67404713/decoded --left-arrival --output result.json
 
 Compile the firmware work, inverse and wheel guard with a C++17 compiler. All
 decisions start from the recorded body command, earlier camera forecast and
@@ -10,19 +10,25 @@ A local right peak estimate holds the observed disturbance fixed. Later
 commands, contact, travel and heading are not simulated. The right pulse clip is
 the maximum permitted by the changed budget while holding all other requests
 fixed. Actual wheel and body feedback could require a shorter pulse.
+
+With --left-arrival, the dwell estimate holds the observed roll waveform
+and timing fixed and rescales its amplitude by the modeled peak change.
 """
 import argparse
 import csv
 import json
+import math
 import subprocess
 import tempfile
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
+
 from arrival_calibration import angle, potential
 from foot_placement import aligned_start, events as placement_events
-from foot_release_phase import CAMERA_FLAGS, events as release_events
+from foot_release_phase import CAMERA_FLAGS, RELEASE_DEG, events as release_events, read_samples
 from foot_work_balance import PEAK_GAIN
 
 
@@ -65,12 +71,17 @@ int main() {
                <<lateral_energy::chargeSupported(c,q,true)<<'\n';
       continue;
     }
-    int base,observed,remaining,timing,surplus,assisted;
-    float foot_forecast,prior_boost,old_request,available,target;
+    int base,observed,remaining,timing,surplus,assisted,zero,opposite_peak;
+    gait_turn_energy::FootAtReturnZero::Sample previous_right;
+    float foot_forecast,prior_boost,old_request,available,target,previous_work;
     std::cin>>ms>>base>>observed>>remaining>>timing>>surplus>>assisted>>rpm
             >>in.rate_dps>>in.body_angle_deg>>in.target_deg>>in.previous_peak_deg>>in.same_side_peak_deg
             >>in.initial_current_ma>>in.goal_current_ma>>tau>>in.pulse_residual_j
-            >>foot_forecast>>old_request>>prior_boost>>available>>target;
+            >>foot_forecast>>old_request>>prior_boost>>available>>target>>previous_work
+            >>zero>>opposite_peak>>previous_right.command_ms>>previous_right.width_ms
+            >>previous_right.work_j>>previous_right.end_ms;
+    previous_right.ms=zero;
+    previous_right.peak_ms=opposite_peak;
     in.side=1; in.event_energy=true; in.cap_ms=std::max(base,std::min(remaining,timing));
     current.prepare(tau);
     auto nominal=decide(geometry,current,in);
@@ -79,29 +90,52 @@ int main() {
     const auto baseline=workAt(base);
     const float w0=baseline.predicted_work_j;
     const float request=gait_turn_energy::leftPlacementWork(foot_forecast,w0,target-available-w0);
-    const auto command=[&](float delta,bool placement) {
+    const float peak=gait_turn_energy::leftPeakArrival(geometry,in.same_side_peak_deg,previous_work,w0);
+    const bool matched_peak=std::isfinite(peak);
+    const float peak_request=matched_peak?gait_turn_energy::leftPlacementWork(foot_forecast,w0,
+        (target-peak)/gait_turn_energy::kLeftPeakGain,1.f/gait_turn_energy::kLeftReturnDegPerJ):request;
+    const auto command=[&](float delta,bool placement,bool anchored=false) {
       if (!(delta>0 && baseline.valid && baseline.work_rate_supported && baseline.q_mas>0))return base;
       auto adjusted=in;
       const int credit=assisted && baseline.charge_supported?(placement?surplus:std::min(20,surplus)):0;
+      int delivery_cap=in.cap_ms;
       if (placement || assisted)
-        adjusted.cap_ms=half_cycle_energy_budget::supportedMainWidth(base,baseline.q_mas,
+        delivery_cap=half_cycle_energy_budget::supportedMainWidth(base,baseline.q_mas,
             in.initial_current_ma,in.goal_current_ma,std::min(timing,remaining+credit));
+      adjusted.cap_ms=anchored?timing:delivery_cap;
       adjusted.foot_pulse_work_j=w0+delta;
       const auto trial=decide(geometry,current,adjusted);
       auto guard=wheel;
-      const int guarded=guard.limit(1,rpm,true,ms,trial.width_ms);
-      const auto result=evaluateWidth(geometry,current,adjusted,guarded);
+      const int wheel_width=guard.limit(1,rpm,true,ms,trial.width_ms);
+      int guarded=anchored?std::min(wheel_width,delivery_cap):wheel_width;
+      auto result=evaluateWidth(geometry,current,adjusted,guarded);
+      if (anchored && result.valid && guarded>std::max(base,remaining) &&
+          peak+gait_turn_energy::kLeftPeakGain*(result.predicted_work_j-w0)<
+              lateral_energy::potential(geometry,gait_turn_energy::kLeftSwingReferenceDeg)) {
+        const int safe=gait_turn_energy::rightSurplusCredit(geometry,previous_right,zero,opposite_peak,
+                                                          in.previous_peak_deg,credit);
+        const int limit=std::max(base,remaining+safe);
+        if (guarded>limit) {
+          guarded=limit;
+          result=evaluateWidth(geometry,current,adjusted,guarded);
+        }
+      }
       const float change=result.predicted_work_j-w0;
       if (!trial.valid || trial.coast || !guarded || !result.valid || !result.charge_supported ||
           !(change>0 && std::fabs(delta-change)<delta)) return base;
+      const float arrival=anchored?peak+gait_turn_energy::kLeftPeakGain*change:available+result.predicted_work_j;
       if (placement && (result.predicted_work_j>gait_turn_energy::kLeftPlacementMaxJ ||
-          available+result.predicted_work_j>target+walking_energy_policy_v15::kEnergyRoundoffJ))return base;
+          arrival>target+walking_energy_policy_v15::kEnergyRoundoffJ))return base;
+      if (anchored && foot_forecast+gait_turn_energy::kLeftReturnDegPerJ*change>
+          gait_turn_energy::returnFootTarget(1)+.2f)return base;
       return guarded;
     };
     const int old=prior_boost>0?base:command(old_request,false);
-    const int next=command(request,true);
-    std::cout<<ms<<' '<<old<<' '<<next<<' '<<w0*1e6f<<' '<<workAt(observed).predicted_work_j*1e6f
-             <<' '<<workAt(next).predicted_work_j*1e6f<<' '<<request*1e6f<<'\n';
+    const int phase1=command(request,true);
+    const int phase2=matched_peak?command(peak_request,true,true):phase1;
+    std::cout<<ms<<' '<<old<<' '<<phase1<<' '<<phase2<<' '<<w0*1e6f<<' '<<workAt(observed).predicted_work_j*1e6f
+             <<' '<<workAt(phase1).predicted_work_j*1e6f<<' '<<workAt(phase2).predicted_work_j*1e6f
+             <<' '<<request*1e6f<<' '<<peak_request*1e6f<<' '<<peak*1e6f<<'\n';
   }
 }
 """
@@ -118,6 +152,12 @@ def evaluate(exe, messages):
 
 def ordinary(row):
     return not any(row[k] for k in ('return_event', 'optional', 'rescue'))
+
+
+def finished_before_peak(row,command_ms,peak_ms):
+    start,end,width=row.get('output_start_ms'),row.get('output_end_ms'),row['guarded_ms']
+    return (row['executed'] and row['completion_work_valid'] and row['planned_duration_completed'] and width>0 and
+            start is not None and end is not None and command_ms<=start and end-start>=width and end<peak_ms)
 
 
 def peak_forecasts(folder):
@@ -144,7 +184,7 @@ def peak_forecasts(folder):
         if not peak or peak['physical_peak_side']!=side or peak['peak_time_ms']-t>520:
             continue
         end=peak['peak_time_ms']
-        if (any(t<r<=end for r in restart_times) or
+        if (not finished_before_peak(pulse,zeros[pulse['peak_ms']],end) or any(t<r<=end for r in restart_times) or
                 any(p['executed'] and t<p['time_ms']<end for p in records)):
             continue
         pwork=pulse['output_work_pred_j']
@@ -185,6 +225,40 @@ def measured_left(frames, times, t):
     return a['left_deg']+(b['left_deg']-a['left_deg'])*(t-lo)/(hi-lo)
 
 
+def add_left_dwell(folder, metadata, decisions, zeros, mains, restart_times):
+    """Local sensitivity of time above the release angle on complete, unassisted excursions."""
+    changed=[r for r in decisions if r['added_left_uJ']>0]
+    if not changed:
+        return
+    try:
+        _,excursions=release_events(folder)
+    except ValueError as err:
+        if str(err).startswith('No eligible rightward excursions in '):
+            return
+        raise
+    trace={e['zero_ms']:e for e in excursions}
+    by_time={w['time_ms']:zeros[key]['zero_cross_time_ms'] for key,w in mains.items() if key in zeros}
+    returns=sorted(z['zero_cross_time_ms'] for z in zeros.values() if z['physical_next_peak_side']==-1)
+    pulses=sorted(w['time_ms'] for w in metadata['walking_energy']['records'] if w['executed'])
+    _,(times,roll,*_)=read_samples(folder,metadata)
+    for r in changed:
+        t=r['time_ms']; z=by_time[t]; e=trace.get(z)
+        if not e:
+            continue
+        apex=e['body_peak_ms']
+        pos=bisect_right(returns,z)
+        if (pos==len(returns) or not 0<returns[pos]-apex<=520 or
+                any(z<=j<returns[pos] for j in restart_times) or bisect_right(pulses,t)<bisect_left(pulses,apex)):
+            continue
+        observed=e['body_peak_deg']
+        estimate=angle(potential(observed)+PEAK_GAIN[1]*r['added_left_uJ']*1e-6)
+        grid=np.arange(z,e['body_window_end_ms'],5.)
+        wave=np.interp(grid,times,roll)
+        r['left_dwell']=dict(observed_peak_deg=observed,estimated_peak_deg=estimate,
+                             observed_ms=round(e['dwell_s']*1000),
+                             estimated_ms=5*int(np.count_nonzero(wave*estimate/observed>=RELEASE_DEG)))
+
+
 def matched_work_pairs(folder):
     """Pair observed left swings within one recording, without reusing outcomes."""
     metadata=json.loads((folder/'metadata.json').read_bytes())
@@ -220,7 +294,7 @@ def matched_work_pairs(folder):
     return pairs
 
 
-def replay(folder, exe):
+def replay(folder, exe, compare_peak_arrival=False):
     metadata=json.loads((folder/'metadata.json').read_bytes())
     energy=metadata['walking_energy']
     if (energy['truncated'] or len(energy['records'])!=energy['total'] or
@@ -242,6 +316,8 @@ def replay(folder, exe):
     with (folder/'timeseries.csv').open(encoding='utf-8-sig',newline='') as f:
         imu=[(float(r['t_test_ms']),r['gyro_heading_valid']=='1') for r in csv.DictReader(f) if r['state_id']=='3']
     imu_times=[r[0] for r in imu]
+    restarts=metadata['walking_restart']
+    restart_times=[v[restarts['columns'].index('start_ms')] for v in restarts['rows']]
     stream=[]; decisions={}; last_peak={}; last_timing={}
     for i,p in enumerate(peaks):
         pt=p['peak_time_ms']; side=p['physical_peak_side']; matched=p['pending_command_matched']
@@ -274,11 +350,35 @@ def replay(folder, exe):
             ref_work=(w['output_work_pred_j']-w['foot_commanded_j'])*1e6
             if w['foot_final_ms']!=old or w.get('yaw_commanded_j'):
                 raise ValueError(f'Unexpected concurrent yaw action at {t} in {folder}')
+            # The camera return at the previous negative ZERO belongs to the matched
+            # left main two peaks back; its positive peak must have occurred before that ZERO.
+            source=peaks[i-2]['peak_time_ms'] if i>=2 else None
+            earlier=mains.get(source)
+            earlier_zero=zeros.get(source)
+            previous_work=-1.
+            if (earlier and earlier_zero and prev_z and prev and prev['physical_peak_side']==1 and
+                    earlier['side']==1 and finished_before_peak(earlier,earlier_zero['zero_cross_time_ms'],prev_pt) and
+                    w['foot_measure_ms']==prev_z['zero_cross_time_ms']):
+                previous_t=earlier_zero['zero_cross_time_ms']
+                if (0<prev_pt-previous_t<=520 and prev_pt<w['foot_measure_ms']<t<=previous_t+1500 and
+                        not any(previous_t<r<=t for r in restart_times)):
+                    previous_work=earlier['output_work_pred_j']
+            # Only the completed right main in the adjacent half can lend time.
+            right_t=right_width=right_end=0
+            right_work=0.
+            if (prev_main and prev_z and prev_main['side']==-1 and
+                    finished_before_peak(prev_main,prev_z['zero_cross_time_ms'],pt) and
+                    not any(prev_z['zero_cross_time_ms']<r<=t for r in restart_times)):
+                right_t=prev_z['zero_cross_time_ms']
+                right_width=prev_main['guarded_ms']
+                right_work=prev_main['output_work_pred_j']
+                right_end=prev_main['output_end_ms']
             args=[t,base,old,w['envelope_before_ms'],cap,credit,int(w['assisted_cycle']),rpm,
                   z['zero_cross_abs_rate_dps'],z['detector_angle_after_deg'],target,p['peak_amplitude_deg'],
                   last_peak[side],z['aligned_initial_current_mA'],z['predicted_current_goal_mA'],
                   z['predicted_current_rise_tau_s'],w['arrival_bias_j'] or 0,beta,w['foot_requested_j'],
-                  w['turn_adjustment_j'] or 0,w['available_j'],w['target_j']]
+                  w['turn_adjustment_j'] or 0,w['available_j'],w['target_j'],previous_work,
+                  z['zero_cross_time_ms'],pt,right_t,right_width,right_work,right_end]
             stream.append(line('Z',args))
             decisions[t]=dict(time_ms=t,stage_deg=target,base_ms=base,old_ms=old,peak_index=i,
                               assisted=w['assisted_cycle'],predicted_left_deg=beta,prior_left_apex_deg=apex,
@@ -287,17 +387,23 @@ def replay(folder, exe):
             stream.append(line('U',[side,t,rpm,w['requested_ms']]))
     frames=[f for f in metadata['foot_frames'] if f['state_id']==3 and f['measurement_time_us']>=0 and f['control_observed_us']]
     frame_times=[f['measurement_time_us']/1000 for f in frames]
-    restarts=metadata['walking_restart']
-    restart_times=[v[restarts['columns'].index('start_ms')] for v in restarts['rows']]
     results=evaluate(exe,stream)
     if len(results)!=len(decisions): raise ValueError('Incomplete replay')
     for result in results:
-        ms,old,new,bw,ow,nw,demand=map(float,result.split())
+        ms,legacy,phase1,phase2,bw,ow,p1work,p2work,p1request,p2request,peak=map(float,result.split())
         r=decisions[int(ms)]
+        revision=energy['control_math_revision']
+        if revision>16:
+            raise ValueError(f'Unknown control revision {revision}')
+        old=phase2 if revision==16 else phase1 if revision==15 else legacy
+        new,nw,demand=(phase2,p2work,p2request) if compare_peak_arrival else (phase1,p1work,p1request)
         if (int(old)!=r['old_ms'] or abs(bw-r['observed_base_uJ'])>.1 or abs(ow-r['observed_work_uJ'])>.1):
             raise ValueError(f"Baseline mismatch {folder} at {ms} ms: {result}")
         r.update(replayed_old_ms=int(old),new_ms=int(new),added_left_uJ=nw-ow,requested_uJ=demand,
                  replayed_old_uJ=ow)
+        if compare_peak_arrival:
+            r.update(phase1_ms=int(phase1),phase1_uJ=p1work,phase2_minus_phase1_uJ=p2work-p1work,
+                     anchored_base_peak_uJ=peak if math.isfinite(peak) else None)
         i=r.pop('peak_index')
         if int(new)==int(old) or i+1>=len(peaks): continue
         source=peaks[i+1]
@@ -326,6 +432,8 @@ def replay(folder, exe):
             amp=peaks[i+2]['peak_amplitude_deg']
             r['right'].update(observed_peak_deg=amp,
                               local_peak_estimate_deg=angle(max(0,potential(amp)-1.0961082e-6*loss)))
+    if compare_peak_arrival:
+        add_left_dwell(folder,metadata,decisions.values(),zeros,mains,restart_times)
     left_zeros=[z for z in zeros.values() if z['physical_next_peak_side']==1]
     return dict(alignment=ref,ordinary_left=len(left_zeros),
                 ordinary_left_before_6s=sum(z['zero_cross_time_ms']<6000 for z in left_zeros),
@@ -342,6 +450,8 @@ def main():
                    help='Compare observed left swings with similar entry states in each recording')
     comparisons.add_argument('--peak-forecasts',action='store_true',
                    help='Score body peak estimates on ordinary commands between seconds 6 and 14')
+    comparisons.add_argument('--left-arrival',action='store_true',
+                   help='Replay phase2 and compare against both the recorded width and phase1')
     args=p.parse_args()
     root=Path(__file__).resolve().parents[2]
     if args.match_work:
@@ -353,7 +463,7 @@ def main():
             temp=Path(temp); source=temp/'replay.cpp'; exe=temp/'replay.exe'
             source.write_text(CPP,encoding='utf8')
             subprocess.run([args.compiler,'-std=c++17','-O2','-I'+str(root/'src'),str(source),'-o',str(exe)],check=True)
-            result={str(folder):replay(folder,exe) for folder in args.decoded}
+            result={str(folder):replay(folder,exe,args.left_arrival) for folder in args.decoded}
     content=json.dumps(result,indent=2,allow_nan=False)+'\n'
     if args.output: args.output.write_text(content,encoding='utf8')
     else: print(content,end='')

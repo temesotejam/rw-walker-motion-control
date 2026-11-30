@@ -813,7 +813,7 @@ private:
     float foot_target_deg=NAN,foot_measured_deg=NAN,foot_apex_deg=NAN,foot_predicted_deg=NAN,foot_requested_j=0;
     uint32_t foot_measure_ms=0;
     uint16_t foot_base_ms=0,foot_final_ms=0;
-    float foot_applied_j=0;
+    float foot_applied_j=0,left_peak_base_j=NAN;
     gait_turn_energy::YawCycle yaw_cycle{};
     float yaw_room_j=0,yaw_requested_j=0,yaw_applied_j=0;
     float phase_arrival_j=NAN,phase_work_cut_j=0;
