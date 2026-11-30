@@ -661,6 +661,38 @@ constexpr float kStrongPeakGain=1.0961082f; // Change in peak energy / change in
 constexpr float kStrongReferenceDeg=6.5f;
 #if WALKING_EVENT_ENERGY
 constexpr float kLeftSwingReferenceDeg=3.9f; // Observed lateral body peak associated with left-foot swing.
+constexpr float kTransferWorkFraction=.25f;
+constexpr float kTransferReferenceDeg=7.f; // Allow 0.5 degree of forecast error above 6.5.
+// Reduce the strong right swing only. Unused time is already carried to the
+// following left main by the adjacent-half ledger when the right pulse finishes.
+struct RightWorkTransfer {
+  uint32_t cycle_end_ms=0;
+  float applied_j=0.f;
+  float request(const lateral_energy::Geometry& geometry,const gait_turn::Result& cycle,
+                const FootAtReturnZero::Sample& right,uint32_t right_peak_ms,uint32_t now,
+                float right_peak_deg,float original_work_j,float current_work_j) const {
+    if (cycle.reason!=gait_turn::Reason::Confirmed || cycle.turn_sign!=1 || cycle.weak_side!=-1 ||
+        gait_turn::footTurnSign(cycle)!=1 || !cycle.start_ms || cycle.end_ms<=cycle.start_ms ||
+        now<cycle.end_ms || now-cycle.end_ms>cycle.end_ms-cycle.start_ms || cycle_end_ms==cycle.end_ms ||
+        !right.matchesPeak(right_peak_ms,now) || !(right.apex_deg>excursionLimit(-1)) ||
+        !(right.work_j>0 && right.work_j<=380.e-6f && current_work_j>0 &&
+          original_work_j>=current_work_j && original_work_j<=380.e-6f) ||
+        !(right_peak_deg>kTransferReferenceDeg)) return 0;
+    const float observed_room=(lateral_energy::potential(geometry,right_peak_deg)-
+        lateral_energy::potential(geometry,kTransferReferenceDeg))/kStrongPeakGain;
+    // The preceding right peak and this command must both have excess energy.
+    const float room=observed_room+std::fmin(0.f,current_work_j-right.work_j);
+    if (!(room>0)) return 0;
+    const float carry=cycle.start_ms==cycle_end_ms ? applied_j : 0.f;
+    const float increment=kTransferWorkFraction*kReachWorkJPerDegree*
+        (cycle.aligned_reach_right_minus_left_deg-gait_turn::minimum_reach_difference_deg);
+    return std::min({carry+increment,kTransferWorkFraction*original_work_j,
+                     original_work_j-current_work_j+room});
+  }
+  // Only a realized reduction can become the starting value for the next
+  // completed cycle; unmet requests cannot accumulate at an actuator bound.
+  void completed(uint32_t end,float reduction_j) {cycle_end_ms=end;applied_j=reduction_j;}
+};
 // Translate the last right peak's energy above the reference into unused
 // time that can be lent. Its work and width refer to the same right command.
 inline uint16_t rightSurplusCredit(const lateral_energy::Geometry& geometry,const FootAtReturnZero::Sample& right,

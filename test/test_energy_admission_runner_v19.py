@@ -598,6 +598,59 @@ static void footEnergyResponse(){
  }
  std::cout<<"bilateral return-ZERO angle feedback, recoil, fresh exposure pair, guarded work and positive assisted pulse PASS\n";
 }
+static void transferredRightWork() {
+ auto run=[](unsigned now,float right_peak,float last_transfer,bool current_foot,bool confirmed) {
+  ExperimentRunner r;ready19(r,3.2f,3.2f);r.event_energy=true;r.simulated_goal_ma=320;clock19(r,now);
+  const auto start=now-1000,peak=now-800,return_zero=now-600;
+  const auto opposite=now-200;
+  r.energy_control_autonomous_last_peak_side_=1;
+  r.energy_control_autonomous_last_peak_ms_=opposite;
+  r.walking_energy_peaks_[0]=right_peak;r.walking_energy_peak_ms_[0]=peak;
+  r.walking_half_cycle_budget_.reset();
+  assert(r.walking_half_cycle_budget_.sourcePeak(opposite,1));
+  confirmed_right_weak(r);
+  auto& c=r.gait_turn_run_.value.latest;
+  c.start_ms=now-1100;c.mid_ms=now-650;c.end_ms=now-180;
+  c.reason=confirmed?gait_turn::Reason::Confirmed:gait_turn::Reason::Waiting;
+  c.weak_side=-1;c.turn_sign=1;c.left_swing_deg=.5f;c.right_swing_deg=6.8f;
+  c.aligned_reach_right_minus_left_deg=5.f;
+  r.walking_right_transfer_.completed(c.start_ms,last_transfer);
+  for(unsigned i=1;i<=5;++i)r.gait_turn_run_.alignment.observe(1,i*20000,i*20000+1000,true,0,0);
+  auto& feet=r.walking_foot_at_return_;
+  feet.commanded(-1,start,30.f,170.e-6f,46);feet.completed(-1,start,start+3,start+49);
+  camera(r,peak-10,.4f,6.7f);camera(r,peak+10,.4f,6.7f);
+  camera(r,return_zero-10,.4f,2.9f);feet.crossing(1,return_zero,peak);
+  camera(r,return_zero+10,.4f,2.9f);camera(r,now-(current_foot?25:90),.4f,2.9f);
+  auto& p=r.periodic_foot_packet_;p.count=80;p.epoch_us=1;p.published_us=mock_us-1000;
+  p.left.sequence=p.right.sequence=18;p.left.image_us=p.right.image_us=mock_us-25000;
+  p.left.measured=p.left.estimated=.5f;p.right.measured=p.right.estimated=6.f;
+  main19(r,now,-29.f);
+  assert(r.walking_energy_count_==1);
+  const auto a=r.walking_energy_audit_[0];
+  assert(a.executed && r.roller_obj.last_command==-1200 && !a.assisted_cycle);
+  clock19(r,a.output_start_ms+a.guarded_ms);r.updateEnergyControlAutonomousPulse(mock_ms);
+  assert(!r.status_.pulse_active && r.walking_half_cycle_budget_.spentMs()==a.guarded_ms);
+  assert(r.walking_right_transfer_.applied_j<=a.right_transfer_state_j);
+  return a;
+ };
+ const auto start=run(4000,8.f,0,true,true), weak=run(10000,7.f,45.e-6f,true,true),
+            stale=run(10000,8.f,45.e-6f,false,true),mixed=run(10000,8.f,45.e-6f,true,false);
+ for (auto a:{start,weak,stale,mixed})assert(a.right_transfer_state_j==0 && a.right_transfer_cut_ms==0);
+ const auto first=run(10000,8.f,0,true,true), repeated=run(10000,8.f,30.e-6f,true,true);
+ assert(first.right_transfer_state_j>0 && repeated.right_transfer_state_j>first.right_transfer_state_j);
+ // The existing right-turn response has already reduced this pulse more than
+ // either request. Do not cut again until accumulated demand exceeds that cut.
+ assert(-start.turn_adjustment_j>repeated.right_transfer_state_j &&
+        !first.right_transfer_cut_ms && !repeated.right_transfer_cut_ms);
+ const auto saturated=run(10000,8.f,1.f,true,true);
+ const float original_work=start.decision.predicted_work_j-start.turn_adjustment_j;
+ assert(near(saturated.right_transfer_state_j,.25f*original_work));
+ assert(saturated.right_transfer_cut_ms>0 && saturated.guarded_ms<start.guarded_ms &&
+        start.guarded_ms-saturated.guarded_ms==saturated.right_transfer_cut_ms);
+ assert(near(start.decision.predicted_work_j-saturated.decision.predicted_work_j,saturated.right_transfer_cut_j));
+ assert(saturated.right_transfer_cut_j-start.turn_adjustment_j<=saturated.right_transfer_state_j &&
+        saturated.guarded_ms>0 && saturated.decision.charge_supported);
+}
 static void yawEnergyResponse() {
  for (int turn:{-1,1}) {
   // Identical ordinary right-swing commands. Only gyro exposure age differs.
@@ -770,6 +823,7 @@ int main(){
 #if WALKING_TURN_OBSERVER
  returnCostResponse();
  footEnergyResponse();
+ transferredRightWork();
  cycleYawWork();
  yawEnergyResponse();
  recordedReturnCost();

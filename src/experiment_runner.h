@@ -779,6 +779,7 @@ private:
   uint32_t walking_energy_peak_ms_[2]={0,0};
 #if WALKING_EVENT_ENERGY && WALKING_TURN_OBSERVER
   gait_turn_energy::FootAtReturnZero walking_foot_at_return_;
+  gait_turn_energy::RightWorkTransfer walking_right_transfer_;
   gait_turn_energy::YawAtZero walking_yaw_at_zero_;
 #endif
 #if SUPPORT_TRANSFER_CARRY2
@@ -814,6 +815,8 @@ private:
     uint32_t foot_measure_ms=0;
     uint16_t foot_base_ms=0,foot_final_ms=0;
     float foot_applied_j=0,left_peak_base_j=NAN;
+    float right_transfer_state_j=0,right_transfer_cut_j=0;
+    uint16_t right_transfer_cut_ms=0;
     gait_turn_energy::YawCycle yaw_cycle{};
     float yaw_room_j=0,yaw_requested_j=0,yaw_applied_j=0;
     float phase_arrival_j=NAN,phase_work_cut_j=0;
