@@ -345,12 +345,205 @@ def heading_by_phase(folders):
                 by_run={run: summarize([r for r in rows if r[0] == run]) for run in folders})
 
 
+def aligned_start(folder):
+    """Use the device reference, or reconstruct a legacy run from stationary START_SYNC rows."""
+    meta = json.loads((folder / "metadata.json").read_bytes())
+    header = json.loads((folder / "header.json").read_bytes())
+    saved = meta.get("gait_turn", {}).get("aligned_start")
+    if saved is not None:
+        recorded = dict(saved, source="firmware")
+        d0 = saved.get("right_minus_left_deg")
+        recorded["valid"] = (saved.get("valid") is True and saved.get("run_id") == header["run_id"]
+                             and isinstance(d0, (float, int)) and bool(np.isfinite(d0)))
+        return recorded
+    epoch = header["run_start_us"]
+    with (folder / "timeseries.csv").open(encoding="utf-8-sig", newline="") as stream:
+        sync = [r for r in csv.DictReader(stream) if r["state_id"] == "6"]
+    unavailable = dict(valid=False, source="legacy_replay")
+    if (not sync or any(not r.get("body_rate_sample_time_us") or not r.get("imu_sample_age_us")
+                        or int(r["motor_cmd_mA"]) or int(r["pulse_active"]) for r in sync)):
+        return unavailable
+    t = np.asarray([relative_ms(int(r["body_rate_sample_time_us"]), epoch) for r in sync])
+    if np.any(np.diff(t) < 0):
+        return unavailable
+    ref = (meta["upright_reference_normalized_ax"] if meta.get("upright_reference_valid")
+           else 0.021626 / np.linalg.norm([0.021626, 0.033568, -0.999202]))
+    acc = np.array([[float(r[k]) for k in ("ax_g", "ay_g", "az_g")] for r in sync])
+    gyro = np.array([[float(r[k]) for k in ("gx_dps", "gy_dps", "gz_dps")] for r in sync])
+    norm = np.linalg.norm(acc, axis=1)
+    pitch = np.rad2deg(np.arcsin(np.clip(acc[:,0] / np.maximum(norm, 1e-9), -1, 1)) - np.arcsin(ref))
+    still = ((abs(norm - 1) <= 0.03) & (acc[:,2] < 0) & (abs(pitch) <= 5) &
+             (np.linalg.norm(gyro, axis=1) <= 1.5) &
+             (np.array([int(r["imu_sample_age_us"]) for r in sync]) <= 10000))
+    window = []
+    previous_cam = None
+    for f in meta.get("foot_frames", []):
+        if f["state_id"] != 6 or f.get("run_id") != header["run_id"] or not f.get("control_observed_us"):
+            continue
+        cam, received = (relative_ms(f[k], epoch) for k in ("frame_us", "control_observed_us"))
+        if previous_cam is not None and cam <= previous_cam:
+            continue
+        lo, hi = np.searchsorted(t, [cam, received], side="right") - 1
+        valid = (0 <= cam <= received <= cam + 75 and hi >= 0 and received-t[hi] <= 10
+                 and still[max(lo,0):hi+1].all() and all(f.get(k) for k in CAMERA_FLAGS))
+        if window and previous_cam is not None:
+            prev = max(0, np.searchsorted(t, previous_cam, side="right") - 1)
+            if not still[prev:hi+1].all():
+                window.clear()
+        if not valid:
+            window.clear()
+        else:
+            pair = [f["left_deg"], f["right_deg"]]
+            if window and (cam-previous_cam > 75 or np.ptp([*window, pair], axis=0).max() > .45):
+                window.clear()
+            window.append(pair)
+            if len(window) == 5:
+                left, right = np.mean(window, axis=0)
+                return dict(valid=True, source="legacy_replay", samples=5, left_deg=float(left),
+                            right_deg=float(right), right_minus_left_deg=float(right-left))
+        previous_cam = cam
+    return unavailable
+
+
+def turn_from_feet(folders, following, references):
+    """Classify from feet alone, then score against gyro at the same or next cycle."""
+    matched = []
+    for folder in folders:
+        reference = references[folder]
+        if not reference["valid"]:
+            continue
+        with (folder / "gait_turn.csv").open(encoding="utf-8-sig", newline="") as stream:
+            cycles = list(csv.DictReader(stream))
+        outcomes = cycles[1:] if following else cycles
+        for foot, outcome in zip(cycles, outcomes):
+            if following and foot["end_ms"] != outcome["start_ms"]:
+                continue
+            feet = ("left_swing_deg", "right_swing_deg", "left_deg", "right_deg")
+            if not all(foot[name] for name in feet) or not outcome["yaw_delta_deg"]:
+                continue
+            left, right, left_reach, right_reach = (float(foot[name]) for name in feet)
+            swing = right - left
+            if "aligned_reach_right_minus_left_deg" in foot:
+                if not foot["aligned_reach_right_minus_left_deg"]:
+                    continue
+                reach = float(foot["aligned_reach_right_minus_left_deg"])
+            else:
+                reach = right_reach - left_reach - reference["right_minus_left_deg"]
+            signal = 0
+            if swing >= 1.5 and reach >= 2.0:
+                signal = 1
+            elif swing <= -1.5 and reach <= -2.0:
+                signal = -1
+            yaw = float(outcome["yaw_delta_deg"])
+            truth = int(yaw >= 1.5) - int(yaw <= -1.5)
+            matched.append((swing, yaw, signal, truth))
+    return matched
+
+
+def turns_after_right_peak(folder, reference):
+    """Use the last camera frame already received at each accepted torso peak."""
+    meta = json.loads((folder / "metadata.json").read_bytes())
+    frames = [f for f in meta.get("foot_frames", []) if f["state_id"] == 3
+              and f["measurement_time_us"] >= 0 and f.get("control_observed_us")
+              and all(f.get(k) for k in CAMERA_FLAGS)]
+    if not frames:
+        return []
+    epoch = frames[0]["frame_us"] - frames[0]["measurement_time_us"]
+    frames.sort(key=lambda f: relative_ms(f["control_observed_us"], epoch))
+    received = [relative_ms(f["control_observed_us"], epoch) for f in frames]
+    with (folder / "timeseries.csv").open(encoding="utf-8-sig", newline="") as stream:
+        gyro = [(float(r["t_test_ms"]), float(r["gyro_heading_deg"])) for r in csv.DictReader(stream)
+                if r["state_id"] == "3" and r.get("gyro_heading_valid") == "1" and r.get("gyro_heading_deg")]
+    if not gyro:
+        return []
+    times, yaw = np.asarray(gyro).T
+    zeros = {z["previous_peak_time_ms"]: z for z in meta["energy_control_autonomous_zero_cross_events"]
+             if z["event_kind"] == "energy_control_zero_cross"}
+    left, rows = None, []
+    for peak in meta["energy_control_autonomous_peak_events"]:
+        known = peak.get("peak_telemetry_capture_time_ms")
+        if not known or not 0 <= known - peak["peak_time_ms"] <= 50:
+            left = None
+            continue
+        i = int(np.searchsorted(received, known, side="right")) - 1
+        if i < 0 or not 0 <= known - frames[i]["measurement_time_us"] / 1000 <= 75:
+            left = None
+            continue
+        if peak["physical_peak_side"] == 1:
+            left = (known, frames[i]["left_deg"])
+            continue
+        before, left = left, None
+        zero = zeros.get(peak["peak_time_ms"])
+        if (peak["physical_peak_side"] != -1 or before is None or not 150 <= known - before[0] <= 850
+                or not zero or zero["physical_next_peak_side"] != 1):
+            continue
+        end = zero["zero_cross_time_ms"]
+        if not 50 <= end-known <= 520 or known < times[0] or end > times[-1]:
+            continue
+        lo = np.searchsorted(times, known, side="right") - 1
+        hi = np.searchsorted(times, end)
+        if np.max(np.diff(times[lo:hi+1])) > 25:
+            continue
+        rotation = np.interp(end, times, yaw) - np.interp(known, times, yaw)
+        rows.append((frames[i]["right_deg"]-before[1]-reference, rotation, end-known))
+    return rows
+
+
+def score_turn_from_feet(training, holdout):
+    references = {folder: aligned_start(folder) for folder in [*training, *holdout]}
+    result = {"aligned_start": {str(p): r for p, r in references.items()}}
+    for following in (False, True):
+        train = turn_from_feet(training, following, references)
+        test = turn_from_feet(holdout, following, references)
+        key = "next_cycle" if following else "same_cycle"
+        # Rows are foot estimates and columns are gyro classes, left / small / right.
+        matrix = [[sum(r[2] == a and r[3] == b for r in test) for b in (1, 0, -1)]
+                  for a in (1, 0, -1)]
+        score = dict(training_cycles=len(train), holdout_cycles=len(test),
+                     foot_by_gyro_left_small_right=matrix)
+        if test and len({r[0] for r in train}) > 1:
+            design = [[1, r[0]] for r in train]
+            y = [r[1] for r in train]
+            bias, gain = np.linalg.lstsq(design, y, rcond=None)[0]
+            baseline = np.median(y)
+            score.update(intercept_deg=float(bias), swing_gain=float(gain),
+                         holdout_mae_deg=float(np.mean([abs(bias + gain*r[0] - r[1]) for r in test])),
+                         training_median_holdout_mae_deg=float(np.mean([abs(baseline - r[1]) for r in test])))
+        result[key] = score
+    def intervals(folders):
+        return [r for p in folders if references[p]["valid"]
+                for r in turns_after_right_peak(p, references[p]["right_minus_left_deg"])]
+    train, test = intervals(training), intervals(holdout)
+    phase = dict(training_intervals=len(train), holdout_intervals=len(test))
+    if test and len({r[0] for r in train}) > 1:
+        delta, yaw, lead = np.asarray(test).T
+        train_yaw = [r[1] for r in train]
+        bias, gain = np.linalg.lstsq([[1, r[0]] for r in train], train_yaw, rcond=None)[0]
+        phase.update(intercept_deg=float(bias), foot_difference_gain=float(gain),
+                     holdout_mae_deg=float(np.mean(abs(bias+gain*delta-yaw))),
+                     training_mean_holdout_mae_deg=float(np.mean(abs(np.mean(train_yaw)-yaw))),
+                     lead_ms_p10_p50_p90=np.percentile(lead, [10,50,90]).tolist())
+    result["right_peak_to_return_zero"] = phase
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train", type=Path, nargs="+", required=True)
     parser.add_argument("--holdout", type=Path, nargs="+", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--turn-only", action="store_true",
+                        help="Score turn detection from foot angles against onboard gyro in decoded logs")
     args = parser.parse_args()
+    if args.turn_only:
+        train_paths = [p.resolve() for p in args.train]
+        test_paths = [p.resolve() for p in args.holdout]
+        if len(set(train_paths + test_paths)) != len(train_paths + test_paths):
+            parser.error("Supply each decoded trial once, in training or holdout")
+        result = score_turn_from_feet(train_paths, test_paths)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf8")
+        return
     train, held = (dict(events(folder) for folder in folders) for folders in (args.train, args.holdout))
     if len(train) != len(args.train) or len(held) != len(args.holdout):
         raise ValueError("Duplicate run IDs in the supplied data")

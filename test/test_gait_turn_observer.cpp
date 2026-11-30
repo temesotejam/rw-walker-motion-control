@@ -40,6 +40,7 @@ static const auto unchanged = [](unsigned, Packet&) {};
 
 static void persistenceAndSigns() {
   Observer observer;
+  observer.setAlignedStartDifference(0.f);
   assert(!observer.peak(-1, 50, 0)); // Can't start in the middle.
   assert(!observer.peak(1, 100, 0));
   auto first = cycle(observer, 100, -4, unchanged);
@@ -50,8 +51,10 @@ static void persistenceAndSigns() {
   assert(second.left_deg == 6 && second.right_deg == 1 && second.yaw_delta_deg == -2);
   assert(second.pair_yaw_delta_deg == -6);
   assert(second.left_swing_deg == 6 && second.right_swing_deg == 1);
+  assert(gait_turn::footTurnSign(second) == -1);
   auto reversed_yaw = cycle(observer, 1700, 3, unchanged);
   assert(reversed_yaw.reason == Reason::Pending && reversed_yaw.streak == 1);
+  assert(gait_turn::footTurnSign(reversed_yaw) == -1);
   assert(reversed_yaw.pair_yaw_delta_deg == 7); // Opposite 2° prevents a turn call.
   auto reversed_foot = cycle(observer, 2500, 7, [](unsigned, Packet& p) {
     const float left = p.left.measured;
@@ -60,6 +63,7 @@ static void persistenceAndSigns() {
   });
   assert(reversed_foot.reason == Reason::Pending && reversed_foot.weak_side == -1);
   assert(reversed_foot.turn_sign == 1 && reversed_foot.streak == 1);
+  assert(gait_turn::footTurnSign(reversed_foot) == 1);
   assert(!std::isfinite(reversed_foot.pair_yaw_delta_deg));
   observer.reset();
   assert(observer.latest().reason == Reason::Waiting && !observer.latest().streak);
@@ -68,11 +72,36 @@ static void persistenceAndSigns() {
 template<typename Edit>
 static gait_turn::Result one(Edit edit, float end_yaw = 4) {
   Observer observer;
+  observer.setAlignedStartDifference(0.f);
   assert(!observer.peak(1, 100, 0));
   return cycle(observer, 100, end_yaw, edit);
 }
 
 static void imageEvidence() {
+  gait_turn::AlignedStart baseline;
+  constexpr uint64_t quiet=100000;
+  auto exposure=[&](uint64_t t,float left,uint64_t lag=15000) {
+    baseline.observe(quiet,t,t+lag,true,left,3.f);
+  };
+  exposure(quiet-1,1);
+  exposure(quiet,1,periodic_foot::maximum_age_us+1);
+  assert(!baseline.count);
+  for(unsigned i=0;i<4;++i) exposure(quiet+i*25000,1.f);
+  exposure(quiet+100000,2.f); // A moving foot starts a new set of five.
+  assert(baseline.count==1 && !baseline.valid());
+  for(unsigned i=1;i<=4;++i) exposure(quiet+100000+i*25000,2.f);
+  assert(baseline.valid() && baseline.difference()==1.f);
+  Observer shifted;
+  shifted.setAlignedStartDifference(5.f);
+  assert(!shifted.peak(1,100,0));
+  const auto aligned=cycle(shifted,100,-4,[](unsigned,Packet& p){p.right.measured+=5.f;});
+  assert(aligned.left_deg==aligned.right_deg && aligned.aligned_reach_right_minus_left_deg==-5.f);
+  assert(gait_turn::footTurnSign(aligned)==-1);
+  Observer unreferenced;
+  assert(!unreferenced.peak(1,100,0));
+  const auto missing=cycle(unreferenced,100,-4,unchanged);
+  assert(missing.reason==Reason::NoAlignedStart && !std::isfinite(missing.aligned_reach_right_minus_left_deg));
+  assert(missing.yaw_delta_deg==-4 && !gait_turn::footTurnSign(missing));
   assert(one([](unsigned t, Packet& p) {
     p.left.measured = t == 125 ? 20.f : 0.f; // Isolated recognition spike.
   }).reason == Reason::Balanced);
@@ -100,6 +129,7 @@ static void imageEvidence() {
 
 static void phaseAndGyro() {
   Observer observer;
+  observer.setAlignedStartDifference(0.f);
   assert(!observer.peak(1, 100, 0));
   assert(cycle(observer, 100, 3, unchanged).reason == Reason::Pending);
   assert(cycle(observer, 900, 6, unchanged, NAN).reason == Reason::GyroUnavailable);
@@ -124,6 +154,7 @@ static void phaseAndGyro() {
 
 static void unevenTurnAcrossTwoCycles() {
   Observer observer;
+  observer.setAlignedStartDifference(0.f);
   observer.peak(1, 100, 0);
   assert(cycle(observer, 100, -1, unchanged).reason == Reason::NoTurn);
   const auto turning = cycle(observer, 900, 5, unchanged);
@@ -145,6 +176,7 @@ static void twoCycleFootMotion() {
   // Strict cycle has left/right excursions of 6/1 degrees; borderline is 2.5/1.
   const auto borderline = [](unsigned, Packet& p) { p.left.measured *= 2.5f/6.f; };
   Observer observer;
+  observer.setAlignedStartDifference(0.f);
   observer.peak(1, 100, 0);
   cycle(observer, 100, -3, unchanged);
   auto joined = cycle(observer, 900, -6, borderline);
@@ -162,6 +194,7 @@ static void twoCycleFootMotion() {
   cycle(observer, 6500, -3, unchanged);
   const auto balanced = cycle(observer, 7300, 0, [](unsigned, Packet& p) { p.left.measured /= 6.f; });
   assert(balanced.reason == Reason::Balanced && !std::isfinite(balanced.paired_swing_asymmetry));
+  assert(!gait_turn::footTurnSign(balanced));
 }
 
 int main() {

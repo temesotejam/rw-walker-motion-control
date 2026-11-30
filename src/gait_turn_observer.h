@@ -16,8 +16,40 @@ constexpr float minimum_swing_difference_deg = 1.5f;
 constexpr float minimum_yaw_deg = 1.5f;
 constexpr float minimum_pair_yaw_deg = 2 * minimum_yaw_deg;
 
+// Only the first quiet group of simultaneous camera measurements in START_SYNC
+// is used. Aligning both feet constrains their difference, not their pitch.
+class AlignedStart {
+ public:
+  static constexpr unsigned required_samples=5;
+  bool valid() const {return count==required_samples;}
+  float left() const {return valid()?sum_left_/required_samples:NAN;}
+  float right() const {return valid()?sum_right_/required_samples:NAN;}
+  float difference() const {return right()-left();}
+  void observe(uint64_t since,uint64_t image,uint64_t received,bool qualified,float l,float r) {
+    if (valid()) return;
+    if (!since || !qualified || image<since || !image || image>received ||
+        received-image>periodic_foot::maximum_age_us || !std::isfinite(l) || !std::isfinite(r)) {
+      count=0;return;
+    }
+    if (count && image<=last_us) return;
+    if (count && (first_us<since || image-last_us>periodic_foot::maximum_age_us ||
+        std::fmax(max_l_,l)-std::fmin(min_l_,l)>.45f || std::fmax(max_r_,r)-std::fmin(min_r_,r)>.45f))
+      count=0;
+    if (!count) {
+      first_us=image;sum_left_=sum_right_=0;min_l_=max_l_=l;min_r_=max_r_=r;
+    }
+    last_us=image;min_l_=std::fmin(min_l_,l);max_l_=std::fmax(max_l_,l);
+    min_r_=std::fmin(min_r_,r);max_r_=std::fmax(max_r_,r);
+    sum_left_+=l;sum_right_+=r;++count;
+  }
+  unsigned count=0;
+  uint64_t first_us=0,last_us=0;
+ private:
+  float sum_left_=0,sum_right_=0,min_l_=0,max_l_=0,min_r_=0,max_r_=0;
+};
+
 enum class Reason : uint8_t {
-  Waiting, Coverage, GyroUnavailable, Balanced, NoTurn, Pending, Confirmed, Phase
+  Waiting, Coverage, GyroUnavailable, Balanced, NoTurn, Pending, Confirmed, Phase, NoAlignedStart
 };
 
 inline const char* reasonName(Reason reason) {
@@ -30,6 +62,7 @@ inline const char* reasonName(Reason reason) {
     case Reason::Pending: return "pending";
     case Reason::Confirmed: return "confirmed";
     case Reason::Phase: return "phase";
+    case Reason::NoAlignedStart: return "no_aligned_start";
   }
   return "unknown";
 }
@@ -38,6 +71,7 @@ struct Result {
   uint32_t start_ms = 0, mid_ms = 0, end_ms = 0;
   uint16_t samples = 0;
   float left_deg = NAN, right_deg = NAN;  // Second-highest measured forward angles.
+  float aligned_reach_right_minus_left_deg = NAN;
   float left_swing_deg = NAN, right_swing_deg = NAN;  // Second-highest minus second-lowest.
   float yaw_delta_deg = NAN, pair_yaw_delta_deg = NAN;
   float paired_swing_asymmetry = NAN;  // Used only when the two cycles jointly qualify.
@@ -98,9 +132,9 @@ inline int weakSide(float reach, float swing, float scale = 1.f) {
 // At least one cycle independently clears both thresholds. The other must
 // support the same foot and heading; a large turn followed by recovery is excluded.
 inline bool pairedFootEvidence(const Result& previous, Result& current) {
-  const float prev_reach = previous.left_deg - previous.right_deg;
+  const float prev_reach = -previous.aligned_reach_right_minus_left_deg;
   const float prev_swing = previous.left_swing_deg - previous.right_swing_deg;
-  const float reach = current.left_deg - current.right_deg;
+  const float reach = -current.aligned_reach_right_minus_left_deg;
   const float swing = current.left_swing_deg - current.right_swing_deg;
   const int side = weakSide(reach, swing, .5f);
   if (!side || weakSide(prev_reach, prev_swing, .5f) != side ||
@@ -115,14 +149,26 @@ inline bool pairedFootEvidence(const Result& previous, Result& current) {
 }
 } // namespace detail
 
+// Empirical foot-only turn indicator: right reach AND excursion larger means
+// a left bend (+). The gyro is deliberately excluded from this camera signal.
+inline int footTurnSign(const Result& cycle) {
+  return -detail::weakSide(-cycle.aligned_reach_right_minus_left_deg,cycle.left_swing_deg-cycle.right_swing_deg);
+}
+
 class Observer {
  public:
   void reset() { *this = Observer{}; }
+  void setAlignedStartDifference(float difference) { aligned_start_difference_=difference; }
   const Result& latest() const { return latest_; }
 
   void observe(const periodic_foot::Packet& p) {
     if (!p.epoch_us || !p.count) return;
-    if (epoch_us_ && epoch_us_ != p.epoch_us) reset();
+    if (epoch_us_ && epoch_us_ != p.epoch_us) {
+      // Restart the phase history; the aligned pose belongs to the whole run.
+      const float origin=aligned_start_difference_;
+      reset();
+      aligned_start_difference_=origin;
+    }
     epoch_us_ = p.epoch_us;
     const uint64_t image = p.left.image_us;
     if (!active_ || image <= last_image_us_ || image < epoch_us_ ||
@@ -191,7 +237,8 @@ class Observer {
     out.right_deg = right_.second_high;
     out.left_swing_deg = out.left_deg - left_.second_low;
     out.right_swing_deg = out.right_deg - right_.second_low;
-    const float reach_difference = out.left_deg - out.right_deg;
+    out.aligned_reach_right_minus_left_deg=(out.right_deg-out.left_deg)-aligned_start_difference_;
+    const float reach_difference = -out.aligned_reach_right_minus_left_deg;
     const float swing_difference = out.left_swing_deg - out.right_swing_deg;
     out.weak_side = detail::weakSide(reach_difference, swing_difference);
     if (!std::isfinite(start_yaw_) || !mid_gyro_valid_ || !std::isfinite(yaw)) {
@@ -201,10 +248,11 @@ class Observer {
     out.yaw_delta_deg = yaw - start_yaw_;
     if (out.yaw_delta_deg >= minimum_yaw_deg) out.turn_sign = 1;
     if (out.yaw_delta_deg <= -minimum_yaw_deg) out.turn_sign = -1;
+    if (!std::isfinite(reach_difference)) { out.reason=Reason::NoAlignedStart;return; }
     out.reason = !out.weak_side ? Reason::Balanced : (out.turn_sign ? Reason::Pending : Reason::NoTurn);
     out.streak = out.weak_side && out.turn_sign ? 1 : 0;
     if (latest_.end_ms != out.start_ms || !std::isfinite(latest_.yaw_delta_deg)) return;
-    const int prev_side = detail::weakSide(latest_.left_deg-latest_.right_deg,
+    const int prev_side = detail::weakSide(-latest_.aligned_reach_right_minus_left_deg,
                                            latest_.left_swing_deg-latest_.right_swing_deg);
     if ((!out.weak_side || out.weak_side != prev_side) && !detail::pairedFootEvidence(latest_, out)) return;
     // A bend may accumulate mostly in one of the two cycles. A material
@@ -224,6 +272,7 @@ class Observer {
   uint64_t epoch_us_ = 0, last_image_us_ = 0;
   uint32_t start_ms_ = 0, mid_ms_ = 0;
   float start_yaw_ = NAN;
+  float aligned_start_difference_ = NAN;
   bool active_ = false, mid_gyro_valid_ = false;
   detail::Coverage first_, second_;
   detail::Extrema left_, right_;

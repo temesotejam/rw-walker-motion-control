@@ -34,12 +34,21 @@ def main():
         assert rows[1]["weak_side"] == "1" and rows[1]["turn_sign"] == "-1" and rows[1]["samples"] == "24"
         assert rows[0]["pair_yaw_delta_deg"] == "" and float(rows[1]["pair_yaw_delta_deg"]) == -12
         assert rows[-1]["left_swing_deg"] == "" and active["gait_turn"]["confirmed_ms"] == 1900
-        assert active["gait_turn"]["revision"] == 2 and rows[1]["paired_swing_asymmetry"] == ""
+        assert active["gait_turn"]["revision"] == 4 and rows[1]["paired_swing_asymmetry"] == ""
+        reference = active["gait_turn"]["aligned_start"]
+        assert reference["valid"] and reference["samples"] == 5 and reference["run_id"] == 7
+        assert reference["right_minus_left_deg"] == 2 and float(rows[1]["aligned_reach_right_minus_left_deg"]) == -7
+        assert rows[1]["foot_predicted_turn_sign"] == "-1" and rows[-1]["foot_predicted_turn_sign"] == ""
         assert abs(float(rows[2]["paired_swing_asymmetry"]) - .68) < .0001
         block = active["gait_turn"]
-        legacy = dict(block, revision=1, columns=block["columns"][:-1], rows=[r[:-1] for r in block["rows"]])
-        assert write_gait_turn({"gait_turn": legacy}, output) == len(rows)
-        assert "paired_swing_asymmetry" not in (output / "gait_turn.csv").read_text().splitlines()[0]
+        for revision, drop in ((1, 3), (2, 2), (3, 1)):
+            legacy = dict(block, revision=revision, columns=block["columns"][:-drop],
+                          rows=[r[:-drop] for r in block["rows"]])
+            assert write_gait_turn({"gait_turn": legacy}, output) == len(rows)
+            columns = (output / "gait_turn.csv").read_text().splitlines()[0].split(",")
+            assert ("foot_predicted_turn_sign" in columns) == (revision == 3)
+            assert ("paired_swing_asymmetry" in columns) == (revision >= 2)
+            assert "aligned_reach_right_minus_left_deg" not in columns
         assert write_gait_turn({}, work) == 0 and not (work / "gait_turn.csv").exists()
         corrupt = dict(active["gait_turn"], exported=100)
         try:

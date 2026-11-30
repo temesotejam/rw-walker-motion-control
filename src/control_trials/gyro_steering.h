@@ -4,6 +4,7 @@
 
 namespace steering {
 constexpr float kRad = 0.017453292519943295f;
+constexpr uint32_t kMaxHeadingAgeUs = 10000;
 constexpr float kDeg = 57.29577951308232f;
 constexpr uint32_t kSettleMs = 10000;
 constexpr float kLimitDeg = 1.0f;
@@ -34,7 +35,7 @@ class GyroHeading {
   void update(float gx, float gy, float gz, uint32_t us) {
     if (!valid_ || us == previous_us_) return;
     const uint32_t dt = us-previous_us_; previous_us_=us;
-    if (dt > 10000 || !std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz)) {
+    if (dt > kMaxHeadingAgeUs || !std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz)) {
       valid_=false; return; // latch until next run; no invented rotation across gaps
     }
     const float a=gx*kRad, b=gy*kRad, c=gz*kRad;
@@ -57,6 +58,7 @@ class GyroHeading {
     yaw_+=d; last_wrapped_=heading;
   }
   bool valid() const { return valid_; }
+  bool fresh(uint32_t now_us) const { return valid_ && uint32_t(now_us-previous_us_)<=kMaxHeadingAgeUs; }
   float yaw() const { return valid_ ? yaw_ : NAN; }
  private:
   float w_=1,x_=0,y_=0,z_=0,px_=0,py_=0,pz_=0,yaw_=0,last_wrapped_=0;
@@ -181,6 +183,7 @@ class GyroHeadingDiagnostic {
   void sample(float gx, float gy, float gz, float bx, float by, float bz,
               float gyro_y_scale, uint32_t gyro_us);
   bool valid() const { return heading_.valid(); }
+  bool fresh(uint32_t now_us) const { return heading_.fresh(now_us); }
   float yaw() const { return heading_.yaw(); }
  private:
   steering::GyroHeading heading_;

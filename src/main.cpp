@@ -221,12 +221,22 @@ static bool controlStep(void*) {
 #else
   constexpr uint32_t foot_poll_interval_ms=25;
 #endif
-#if (defined(FOOT_CAPTURE_V23) && FOOT_CAPTURE_V23) || (defined(FOOT_RECEIPT_AUDIT) && FOOT_RECEIPT_AUDIT)
-  // Receipt audit only: do not feed the walking controller or start a run.
+#if (defined(FOOT_CAPTURE_V23) && FOOT_CAPTURE_V23) || (defined(FOOT_RECEIPT_AUDIT) && FOOT_RECEIPT_AUDIT) || WALKING_TURN_OBSERVER
   if(!measurement && millis()-foot_observation_poll_ms>=foot_poll_interval_ms) {
     foot_observation_poll_ms=millis();
     const auto idle_foot=feet.snapshot();
     const uint64_t observed_us=esp_timer_get_time();
+#if WALKING_TURN_OBSERVER
+    if (runner.status().state==ExperimentState::START_SYNC) {
+      const auto& f=idle_foot.latest;
+      const bool paired=f.state_id==static_cast<uint8_t>(ExperimentState::START_SYNC) &&
+          f.timestamp_valid && f.frame_valid && f.zero_ready && f.left_valid && f.right_valid &&
+          foot_control_range::allows(f.left_in_range,f.left_x,false) &&
+          foot_control_range::allows(f.right_in_range,f.right_x,true);
+      runner.observeAlignedStart(f.run_id,log_epoch_us,upright_since_us,f.frame_us,observed_us,
+                                 paired,f.left_deg,f.right_deg);
+    }
+#endif
 #if FOOT_PERIODIC_V38
     periodicFeet.observe(idle_foot.latest,observed_us);
 #endif

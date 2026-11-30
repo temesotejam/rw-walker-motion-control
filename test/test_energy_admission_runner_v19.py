@@ -34,8 +34,11 @@ fixture = r'''
 #include "walking/required_work.h"
 #endif
 #if WALKING_TURN_OBSERVER
+#include "control_trials/gyro_steering.h"
 struct GaitStateFixture {
  gait_turn::Status value;
+ gait_turn::AlignedStart alignment;
+ const gait_turn::AlignedStart& alignedStart()const{return alignment;}
  const gait_turn::Status& status() const {return value;}
  void peak(int8_t,uint32_t,float) {}
 };
@@ -121,6 +124,7 @@ fixture = fixture.replace('class ExperimentRunner {public:', '''class Experiment
 #endif
 #if WALKING_TURN_OBSERVER
  GaitStateFixture gait_turn_run_;
+ GyroHeadingDiagnostic gyro_heading_diagnostic_;
 #endif
 #if SUPPORT_TRANSFER_CARRY2
  periodic_foot::Packet periodic_foot_packet_;
@@ -228,6 +232,7 @@ static void confirmed_right_weak(ExperimentRunner& r){
  cycle.reason=gait_turn::Reason::Confirmed;cycle.weak_side=1;cycle.turn_sign=-1;cycle.streak=2;
  cycle.start_ms=100;cycle.mid_ms=480;cycle.end_ms=900;
  cycle.left_deg=7;cycle.right_deg=1;cycle.left_swing_deg=8;cycle.right_swing_deg=1;
+ cycle.aligned_reach_right_minus_left_deg=cycle.right_deg-cycle.left_deg;
  cycle.yaw_delta_deg=-4;cycle.pair_yaw_delta_deg=-7;
  state.confirmed_ms=cycle.end_ms;state.confirmed_side=cycle.weak_side;
  r.status_.steering.gyro_valid=true;
@@ -316,7 +321,44 @@ static void turn_main_response(){
  std::cout<<"turn feedback: signed ZERO work and duration, freshness, scope, failed write and completion PASS\n";
 }
 #if WALKING_EVENT_ENERGY
-enum class ReturnCase { Normal, Stale, NoBracket, WrongCommand, NoCamera, MissingPeak, Recoil, HighReturn, TinyCharge, Coast };
+enum class ReturnCase { Normal, Stale, NoBracket, WrongCommand, NoCamera, MissingPeak, Recoil, HighReturn, TinyCharge, Coast, AtTarget };
+static void cycleYawWork() {
+ using namespace gait_turn_energy;
+ const float room=40.e-6f;
+ for(int dir:{-1,1}) {
+  YawAtZero history;
+  const unsigned times[]={100,300,500,700,900,1100};
+  const float headings[]={0,4,5,9,10,14};
+  for (unsigned i=0;i<6;++i) {
+   const int side=i%2?-1:1;
+   const auto y=history.crossing(side,times[i],dir*headings[i]);
+   if(i<4 || i==5) assert(yawWork(y,room)==0);
+   else {
+    assert(y.cycle_deg==dir*5 && y.previous_deg==dir*5 && y.swing_deg==dir*4);
+    assert(std::fabs(yawWork(y,room)+21.e-6f)<1.e-9f);
+    assert(yawWork(y,8.e-6f)==-8.e-6f);
+    assert(yawWork(y,0)==0 && yawWork(y,-room)==0);
+    assert(yawWork(history.crossing(side,times[i],dir*headings[i]),room)==0);
+   }
+  }
+  assert(yawWork(history.crossing(1,1300,-dir*5),room)==0); // direction reversal
+  assert(yawWork(history.crossing(-1,1500,NAN),room)==0);
+  assert(yawWork(history.crossing(1,1700,dir*20),room)==0);
+  history.reset();
+  assert(yawWork(history.crossing(-1,100,0),room)==0);
+ }
+ for(unsigned gap:{149u,851u}) {
+  YawAtZero history;
+  for(unsigned i=0;i<4;++i) history.crossing(i%2?-1:1,100+i*200,(i/2)*5+(i%2)*4);
+  assert(yawWork(history.crossing(1,700+gap,10),room)==0);
+ }
+ YawCycle y;y.previous_deg=5;y.swing_deg=2;y.cycle_deg=1.5f;
+ assert(yawWork(y,room)==0);
+ y.cycle_deg=6;y.swing_deg=3;
+ assert(yawWork(y,room)==0); // equally shared rotation
+ y.swing_deg=4;y.previous_deg=1.6f;
+ assert(std::fabs(yawWork(y,room)+.6e-6f)<1.e-9f); // smaller of both cycles
+}
 static void camera(ExperimentRunner& r,unsigned t,float left,float right,bool valid=true) {
  return_observation_policy::FootFrame f;
  f.run_id=r.status_.run_id;f.frame_ms=t;f.ready_ms=t+20;
@@ -330,6 +372,7 @@ static void previousFoot(ExperimentRunner& r,int side,ReturnCase mode,float rate
  h.commanded(mode==ReturnCase::WrongCommand?-side:side,200,rate,work);
  float reach=(mode==ReturnCase::Recoil || (mode==ReturnCase::HighReturn && side<0))?7.f:2.f;
  float retained=mode==ReturnCase::HighReturn?6.f:.2f;
+ if(mode==ReturnCase::AtTarget){reach=7.f;retained=gait_turn_energy::returnFootTarget(side);}
  auto frame=[&](unsigned ms,float v,bool valid=true){camera(r,ms,side>0?v:.7f,side<0?v:.9f,valid);};
  frame(390,reach,mode!=ReturnCase::MissingPeak);frame(410,reach);
  frame(mode==ReturnCase::NoBracket?525:580,retained-.2f);
@@ -339,7 +382,8 @@ static void previousFoot(ExperimentRunner& r,int side,ReturnCase mode,float rate
 }
 static decltype(ExperimentRunner::walking_energy_active_pulse_) runFootZero(
     int side,ReturnCase mode,float rate=34.f,float target=8.f,unsigned phase_ms=300,bool aided=false,
-    float previous_work=190.e-6f,bool legacy=false) {
+    float previous_work=190.e-6f,bool legacy=false,int yaw_dir=0,unsigned gyro_age_us=0,float yaw_same_peak=7.35f,
+    bool aligned=true,bool recent_comparison=true) {
  ExperimentRunner r;ready19(r,7.35f,4.32f);r.event_energy=true;
  if(target<8.f){
   r.tilt_priority_.reset();r.tilt_priority_.peak(-1,1,4.5f);
@@ -361,6 +405,7 @@ static decltype(ExperimentRunner::walking_energy_active_pulse_) runFootZero(
   confirmed_right_weak(r);auto& cycle=r.gait_turn_run_.value.latest;
   cycle.weak_side=-1;cycle.turn_sign=1;cycle.left_swing_deg=.7f;cycle.right_swing_deg=5.9f;
   cycle.left_deg=.5f;cycle.right_deg=6.3f;
+  cycle.aligned_reach_right_minus_left_deg=cycle.right_deg-cycle.left_deg;
   r.walking_energy_peaks_[side>0]=side>0?2.f:7.35f;r.walking_energy_peak_ms_[side>0]=472;
   auto& p=r.periodic_foot_packet_;p.count=48;p.epoch_us=1;p.published_us=mock_us-1000;
   p.left.sequence=p.right.sequence=12;p.left.image_us=p.right.image_us=mock_us-35000;
@@ -368,6 +413,18 @@ static decltype(ExperimentRunner::walking_energy_active_pulse_) runFootZero(
  }
  if(mode==ReturnCase::TinyCharge)r.simulated_goal_ma=1;
  if(mode==ReturnCase::Coast)rate=85;
+ if(yaw_dir) {
+  if(aligned) for(unsigned i=1;i<=5;++i)
+   r.gait_turn_run_.alignment.observe(1,i*20000,i*20000+1000,true,0,0);
+  auto& cycle=r.gait_turn_run_.value.latest;
+  cycle.start_ms=100;cycle.end_ms=recent_comparison?900:400;
+  cycle.aligned_reach_right_minus_left_deg=0;cycle.left_swing_deg=cycle.right_swing_deg=3.f;
+  for(unsigned i=0;i<4;++i)
+   r.walking_yaw_at_zero_.crossing(i%2?-side:side,400+i*200,yaw_dir*(int(i/2)*10+int(i%2)*8));
+  r.status_.steering.gyro_valid=true;r.status_.steering.yaw_deg=yaw_dir*20;
+  r.gyro_heading_diagnostic_.start(0,0,-1,mock_us-gyro_age_us,true,true);
+  r.walking_energy_peaks_[side>0]=yaw_same_peak;r.walking_energy_peak_ms_[side>0]=600;
+ }
  main19(r,1200,side*rate);
  assert(r.walking_energy_count_==1);
  const auto a=r.walking_energy_audit_[0];
@@ -428,6 +485,35 @@ static void footEnergyResponse(){
  }
  std::cout<<"bilateral return-ZERO angle feedback, recoil, fresh exposure pair, guarded work and positive assisted pulse PASS\n";
 }
+static void yawEnergyResponse() {
+ for (int turn:{-1,1}) {
+  // Identical ordinary right-swing commands. Only gyro exposure age differs.
+  auto trial=[&](ReturnCase mode,float rate,unsigned age,float peak,bool aided=false) {
+   return runFootZero(-1,mode,rate,8,300,aided,190.e-6f,false,turn,age,peak);
+  };
+  const auto stale=trial(ReturnCase::AtTarget,38,10001,7.35f);
+  const auto trim=trial(ReturnCase::AtTarget,38,10000,7.35f);
+  const auto missing=runFootZero(-1,ReturnCase::AtTarget,38,8,300,false,190.e-6f,false,turn,0,7.35f,false);
+  assert(missing.yaw_cycle.cycle_deg==turn*10 && !missing.yaw_requested_j && !missing.yaw_applied_j);
+  const auto old=runFootZero(-1,ReturnCase::AtTarget,38,8,300,false,190.e-6f,false,turn,0,7.35f,true,false);
+  assert(old.yaw_cycle.cycle_deg==turn*10 && !old.yaw_requested_j);
+  const auto g=lateral_energy::Geometry();
+  assert(!std::isfinite(stale.yaw_cycle.cycle_deg) && !stale.yaw_requested_j && !stale.yaw_applied_j);
+  assert(trim.yaw_cycle.cycle_deg==turn*10 && trim.yaw_cycle.swing_deg==turn*8);
+  assert(trim.executed && trim.guarded_ms<stale.guarded_ms && trim.yaw_applied_j<0 && !trim.foot_applied_j);
+  assert(near(trim.yaw_applied_j,trim.decision.predicted_work_j-stale.decision.predicted_work_j));
+  assert(-trim.yaw_applied_j<=trim.yaw_room_j && trim.yaw_room_j<=.1f*stale.decision.predicted_work_j);
+  assert(trim.decision.predicted_arrival_j>=lateral_energy::potential(g,6.5f));
+  assert(!trial(ReturnCase::Stale,38,1000,7.35f).yaw_applied_j);
+  assert(!trial(ReturnCase::AtTarget,38,1000,6.5f).yaw_requested_j);
+  assert(!trial(ReturnCase::AtTarget,38,1000,7.35f,true).yaw_requested_j);
+  const auto shortfall=trial(ReturnCase::AtTarget,34,1000,7.35f);
+  assert(shortfall.decision.unmet_j>0 && !shortfall.yaw_requested_j);
+  const auto foot=trial(ReturnCase::HighReturn,38,1000,7.35f);
+  assert(foot.foot_applied_j<0 && !foot.yaw_applied_j);
+ }
+ std::cout<<"yaw energy: symmetric turn signs, fresh gyro, physical ZERO, issued work and energy floor PASS\n";
+}
 enum class LegacyCase { Normal, ObserverOff, NoReachGap, AtFloor, ReversedPeaks, WrongSide,
                         WrongTurn, Missing, StaleImage, OldCycle, SamePhase, Coast, TinyCharge };
 static decltype(ExperimentRunner::walking_energy_active_pulse_) runStrongZero(
@@ -455,6 +541,7 @@ static decltype(ExperimentRunner::walking_energy_active_pulse_) runStrongZero(
  c.weak_side=mode==LegacyCase::WrongSide?1:-1;c.turn_sign=mode==LegacyCase::WrongTurn?-1:1;
  c.left_swing_deg=.7f;c.right_swing_deg=5.9f;
  c.left_deg=.5f;c.right_deg=mode==LegacyCase::NoReachGap?.4f:6.3f;
+ c.aligned_reach_right_minus_left_deg=c.right_deg-c.left_deg;
  if(mode==LegacyCase::OldCycle){c.start_ms=430;c.mid_ms=480;c.end_ms=600;}
  if(phase_ms!=300){
   c.end_ms=r.energy_control_autonomous_last_peak_ms_=1200-phase_ms;
@@ -520,6 +607,7 @@ static void recordedReturnCost(){
  in.previous_peak_deg=3.91461f;in.same_side_peak_deg=7.18121f;in.initial_current_ma=-8.2103f;
  in.goal_current_ma=345.0051f;in.cap_ms=58;
  gait_turn::Result cycle;cycle.left_deg=.4077f;cycle.right_deg=7.3565f;
+ cycle.aligned_reach_right_minus_left_deg=cycle.right_deg-cycle.left_deg;
  const auto base=walking_return_energy::decide(geo,table,in);
  assert(base.width_ms==58 && near(base.q_mas,10.61935f,.004f));
  in.strong_swing_target_j=gait_turn_energy::balancedStrongTarget(in,cycle,base,geo);
@@ -569,6 +657,8 @@ int main(){
 #if WALKING_TURN_OBSERVER
  returnCostResponse();
  footEnergyResponse();
+ cycleYawWork();
+ yawEnergyResponse();
  recordedReturnCost();
  rightPhaseCeiling();
  // At a fast negative ZERO with a verified left-swing deficit, cap projected
@@ -1674,5 +1764,6 @@ with tempfile.TemporaryDirectory(prefix='energy_admission_runner_v19_') as folde
         '-DFOOT_SUPPORT_ASSIST=1','-DFOOT_SUPPORT_LOCAL=1','-DFOOT_SUPPORT_TRANSFER=1',
         '-DFOOT_SUPPORT_ENERGY=1','-DEARLY_ENERGY_MAIN=1','-DPULSE_LIFECYCLE_FIX=1',
         '-DSWAY_BALANCE_TRIAL=1','-DWALKING_RETURN_ENERGY=1','-DWALKING_TRANSFER_V18=1',
-        '-DWALKING_ADMISSION_V19=1','-I'+str(ROOT/'src'),str(temp/'fixture.cpp'),'-o',str(temp/'fixture.exe')],check=True)
+        '-DWALKING_ADMISSION_V19=1','-I'+str(ROOT/'src'),str(temp/'fixture.cpp'),
+        str(ROOT/'src/gyro_heading_diagnostic.cpp'),'-o',str(temp/'fixture.exe')],check=True)
         subprocess.run([str(temp/'fixture.exe')],check=True)

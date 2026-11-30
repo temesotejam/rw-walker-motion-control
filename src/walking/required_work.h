@@ -450,6 +450,53 @@ inline uint16_t boundWidth(uint16_t baseline,uint16_t candidate,uint16_t envelop
 
 namespace gait_turn_energy {
 #if WALKING_EVENT_ENERGY
+// A complete mechanical ZERO-to-same-ZERO rotation cancels reversible rocking.
+// swing_deg is just the first half of that cycle, when today's foot last swung.
+struct YawCycle {float cycle_deg=NAN,previous_deg=NAN,swing_deg=NAN;};
+
+class YawAtZero {
+ public:
+  void reset() { *this=YawAtZero{}; }
+  YawCycle crossing(int side,uint32_t decision_ms,float heading_deg) {
+    YawCycle out;
+    if ((side!=1 && side!=-1) || !std::isfinite(heading_deg)) { reset(); return out; }
+    if (side==last_side_ && decision_ms==last_ms_) return out;
+    if (last_side_ && (side!=-last_side_ || !gait_turn::detail::halfDurationValid(last_ms_,decision_ms)))
+      reset();
+    if (std::isfinite(older_heading_)) {
+      out.cycle_deg=heading_deg-older_heading_;
+      out.swing_deg=last_heading_-older_heading_;
+      out.previous_deg=last_cycle_[side>0];
+      last_cycle_[side>0]=out.cycle_deg;
+    }
+    older_heading_=last_heading_;last_heading_=heading_deg;
+    last_side_=side;last_ms_=decision_ms;
+    return out;
+  }
+ private:
+  float older_heading_=NAN,last_heading_=NAN,last_cycle_[2]={NAN,NAN};
+  int last_side_=0;
+  uint32_t last_ms_=0;
+};
+
+// Only trim the leg whose last swing contributed more to persistent rotation.
+// Both direction and attribution are measured. No mirrored wheel-to-yaw fit.
+inline float yawExcessDeg(const YawCycle& y) {
+  if (!std::isfinite(y.cycle_deg) || !std::isfinite(y.previous_deg) ||
+      !std::isfinite(y.swing_deg)) return 0;
+  const float dir=y.cycle_deg>=0?1.f:-1.f;
+  const float own=dir*y.swing_deg,opposite=dir*(y.cycle_deg-y.swing_deg);
+  if (!(own>0 && own>opposite)) return 0;
+  return std::fmax(0.f,std::fmin(std::fabs(y.cycle_deg),dir*y.previous_deg)-gait_turn::minimum_yaw_deg);
+}
+// Conservative first trial, approximately a quarter of the observed strong
+// swing peak-energy/yaw scale. This is not an identified steering gain.
+constexpr float kYawWorkJPerDeg=6.e-6f;
+constexpr float kYawMaxWorkFraction=.10f;
+inline float yawWork(const YawCycle& y,float room_j) {
+  return room_j>0 ? -std::fmin(room_j,kYawWorkJPerDeg*yawExcessDeg(y)) : 0;
+}
+
 constexpr float kFootWorkGainJPerDeg=30.6e-6f;
 inline float returnFootTarget(int side) {return side>0 ? 1.f : 2.9f;}
 
@@ -604,10 +651,10 @@ inline float balancedStrongTarget(const walking_energy_policy::Input& in,const g
       !std::isfinite(in.same_side_peak_deg) ||
       !(in.previous_peak_deg>0 && in.previous_peak_deg<in.same_side_peak_deg && in.same_side_peak_deg>kStrongReferenceDeg) ||
       !base.valid || !base.work_rate_supported || !base.charge_supported || !(base.predicted_work_j>0) ||
-      !std::isfinite(cycle.right_deg) || !std::isfinite(cycle.left_deg) || !(cycle.right_deg>cycle.left_deg)) return NAN;
+      !(cycle.aligned_reach_right_minus_left_deg>0)) return NAN;
   const float floor_j=lateral_energy::potential(geometry,kStrongReferenceDeg);
   const float observed_margin=(lateral_energy::potential(geometry,in.same_side_peak_deg)-floor_j)/kStrongPeakGain;
-  const float reach_work=kReachWorkJPerDegree*(cycle.right_deg-cycle.left_deg);
+  const float reach_work=kReachWorkJPerDegree*cycle.aligned_reach_right_minus_left_deg;
   const float arrival=base.available_j+base.predicted_work_j;
   const float target=std::fmax(floor_j,arrival-std::fmin(reach_work,observed_margin));
   return target<arrival && target<base.target_j ? target : NAN;

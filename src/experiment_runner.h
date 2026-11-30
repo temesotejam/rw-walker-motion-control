@@ -76,6 +76,11 @@ public:
 #endif
 #if WALKING_TURN_OBSERVER
   const gait_turn::Status& gaitTurnStatus() const { return gait_turn_run_.status(); }
+  void observeAlignedStart(uint16_t frame_run,uint64_t epoch,uint64_t quiet_since,
+                           uint64_t image,uint64_t received,bool valid,float left,float right) {
+    if (status_.state==ExperimentState::START_SYNC)
+      gait_turn_run_.observeAlignedStart(frame_run,epoch,quiet_since,image,received,valid,left,right);
+  }
 #endif
 #if SUPPORT_TRANSFER_V39
   void startSupportTransferRun() {
@@ -774,6 +779,7 @@ private:
   uint32_t walking_energy_peak_ms_[2]={0,0};
 #if WALKING_EVENT_ENERGY && WALKING_TURN_OBSERVER
   gait_turn_energy::FootAtReturnZero walking_foot_at_return_;
+  gait_turn_energy::YawAtZero walking_yaw_at_zero_;
 #endif
 #if SUPPORT_TRANSFER_CARRY2
   receiving_arc_aid::MainReserve walking_main_reserve_;
@@ -808,6 +814,8 @@ private:
     uint32_t foot_measure_ms=0;
     uint16_t foot_base_ms=0,foot_final_ms=0;
     float foot_applied_j=0;
+    gait_turn_energy::YawCycle yaw_cycle{};
+    float yaw_room_j=0,yaw_requested_j=0,yaw_applied_j=0;
     float phase_arrival_j=NAN,phase_work_cut_j=0;
     uint8_t phase_base_ms=0;
 #endif

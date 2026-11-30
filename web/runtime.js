@@ -107,7 +107,7 @@ function supportTransferTrial(s) {
   return /^walking-support-transfer-v39(?:-|$)/.test(s?.diagnostic_build_id || '');
 }
 function footTargetWalking(s = latest) {
-  return s?.diagnostic_build_id === 'walking-support-transfer-v39-walk8-foot1-start1';
+  return /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?)-start1$/.test(s?.diagnostic_build_id || '');
 }
 function selectableStartDirection(s = latest) {
   return footTargetWalking(s) || s?.diagnostic_build_id === 'walking-support-transfer-v39-walk8-energy9-start1';
@@ -378,6 +378,10 @@ function render(s) {
       : walkingRelease(s) >= 6
       ? '足角度と胴体の減速から左足に支持が移るための入力を選びます。30秒の測定中、片側に傾いて静止すると、自動で揺り戻す場合があります。'
       : '足角度と胴体の減速を使い、左足に支持が移った後に必要な仕事を見積もって、戻りを補助します。';
+    if (/^walking-support-transfer-v39-walk8-yaw1(?:-align1)?-start1$/.test(s.diagnostic_build_id))
+      $('work-description').textContent += ' ジャイロで一往復ごとの旋回を測り、直進に向けて左右の仕事配分を調整します。';
+    if (s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-yaw1-align1-start1')
+      $('work-description').textContent += ' 測定開始時は左右の足を前後にそろえて静止させてください。そのときの左右差を基準に、この走行でどちらの足がより前に出たかを比較します。';
   } else if (walkingAdmissionTrial(s)) {
     const fast = walkingFootFastTrial(s);
     $('work-title').textContent = s.foot_periodic ? '歩行のエネルギー制御（v38・足角度40 Hz・30秒）' : fast ? '歩行のエネルギー制御（v20・足角度低遅延版・30秒）' : '歩行のエネルギー制御（v19・30秒）';
