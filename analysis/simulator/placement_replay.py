@@ -23,6 +23,7 @@ from pathlib import Path
 from arrival_calibration import angle, potential
 from foot_placement import aligned_start, events as placement_events
 from foot_release_phase import CAMERA_FLAGS, events as release_events
+from foot_work_balance import PEAK_GAIN
 
 
 # Keep plant work and width selection in the same C++ implementation as the device.
@@ -117,6 +118,48 @@ def evaluate(exe, messages):
 
 def ordinary(row):
     return not any(row[k] for k in ('return_event', 'optional', 'rescue'))
+
+
+def peak_forecasts(folder):
+    """Score the firmware and previous-peak estimates on the same observed commands."""
+    meta=json.loads((folder/'metadata.json').read_bytes())
+    block=meta['walking_energy']
+    if (block['truncated'] or len(block['records'])!=block['total'] or
+            meta.get('metadata_event_detail_truncated') or meta.get('energy_control_autonomous_event_overflow')):
+        raise ValueError(f'Incomplete event history in {folder}')
+    records=block['records']
+    peaks=meta['energy_control_autonomous_peak_events']
+    zeros={z['previous_peak_time_ms']:z['zero_cross_time_ms'] for z in meta['energy_control_autonomous_zero_cross_events']
+           if z['event_kind']=='energy_control_zero_cross'}
+    restart=meta['walking_restart']
+    restart_times=[r[restart['columns'].index('start_ms')] for r in restart['rows']]
+    history={}
+    rows=[]
+    for pulse in records:
+        t,side=pulse['time_ms'],pulse['side']
+        if not (ordinary(pulse) and pulse['executed'] and pulse['completion_work_valid'] and
+                pulse['peak_ms'] in zeros and abs(zeros[pulse['peak_ms']]-t)<=8):
+            continue
+        peak=next((p for p in peaks if p['peak_time_ms']>t),None)
+        if not peak or peak['physical_peak_side']!=side or peak['peak_time_ms']-t>520:
+            continue
+        end=peak['peak_time_ms']
+        if (any(t<r<=end for r in restart_times) or
+                any(p['executed'] and t<p['time_ms']<end for p in records)):
+            continue
+        pwork=pulse['output_work_pred_j']
+        measured=peak['peak_amplitude_deg']
+        row=dict(time_ms=t,side=side,measured_deg=measured,firmware_deg=angle(pulse['predicted_arrival_j']))
+        prior=history.get(side)
+        if prior:
+            prior_t,prior_end,prior_peak,prior_work=prior
+            if prior_end<t<=prior_t+1500 and not any(prior_t<r<=t for r in restart_times):
+                next_energy=potential(prior_peak)+PEAK_GAIN[side]*(pwork-prior_work)
+                row.update(previous_deg=prior_peak,predicted_from_work_change_deg=angle(next_energy))
+        if 6000<=t<14000:
+            rows.append(row)
+        history[side]=(t,end,measured,pwork)
+    return rows
 
 
 def completed_time(actions):
@@ -294,12 +337,17 @@ def main():
     p.add_argument('decoded',nargs='+',type=Path)
     p.add_argument('--compiler', default='g++')
     p.add_argument('--output',type=Path)
-    p.add_argument('--match-work',action='store_true',
+    comparisons=p.add_mutually_exclusive_group()
+    comparisons.add_argument('--match-work',action='store_true',
                    help='Compare observed left swings with similar entry states in each recording')
+    comparisons.add_argument('--peak-forecasts',action='store_true',
+                   help='Score body peak estimates on ordinary commands between seconds 6 and 14')
     args=p.parse_args()
     root=Path(__file__).resolve().parents[2]
     if args.match_work:
         result={str(folder):matched_work_pairs(folder) for folder in args.decoded}
+    elif args.peak_forecasts:
+        result={str(folder):peak_forecasts(folder) for folder in args.decoded}
     else:
         with tempfile.TemporaryDirectory(prefix='placement-replay-') as temp:
             temp=Path(temp); source=temp/'replay.cpp'; exe=temp/'replay.exe'
