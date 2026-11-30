@@ -54,7 +54,7 @@ python tools/prepare_foot_periodic40_flasher.py
 | third_party/ | 6 | カメラ用の外部ドライバー、出典、ライセンス。 |
 | [tools/](tools/README.md#ファイル別の役割) | 12 | PCでのログ取得・変換、書き込み準備、ビルド時の処理。 |
 | [test/](test/README.md#ファイル別の役割) | 75 | 回帰試験、模擬機器、無駆動の実機通信試験。 |
-| [analysis/](analysis/README.md#ファイル別の役割) | 65 | 測定後の研究、シミュレータ、CAD・動画による姿勢の再構成。 |
+| [analysis/](analysis/README.md#ファイル別の役割) | 66 | 測定後の研究、シミュレータ、CAD・動画による姿勢の再構成。 |
 | [.github/workflows/mast3r.yml](.github/workflows/mast3r.yml) | 1 | GitHubで合成映像から3D復元環境を検証する。 |
 | docs/ | 3 | 支持移行とエネルギー制御の仕様・仮定。 |
 | ルート直下 | 8 | 設定、起動コマンド、引き継ぎ、ライセンス等。 |
