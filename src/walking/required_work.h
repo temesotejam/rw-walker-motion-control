@@ -456,6 +456,28 @@ constexpr float kReachWorkJPerDegree=30.6e-6f;
 constexpr float kStrongPeakGain=1.0961082f; // Change in peak energy / change in wheel work.
 constexpr float kStrongReferenceDeg=6.5f;
 
+// Two observed fast negative ZERO approaches bracket this part of the six-run
+// fit. The shortest admissible phase at each speed is interpolated in omega².
+constexpr float kPhaseSlowDps=34.6605f, kPhaseFastDps=43.3706f;
+constexpr uint16_t kPhaseShortMs=130, kPhaseLongMs=159;
+constexpr float kPhaseMinChargeMas=4.08998f;
+constexpr float kPhaseOverpredictionJ=65.328e-6f; // 90th percentile, held-out runs in the training set.
+inline float rightPhaseArrival(const walking_energy_policy::Input& in,
+                               const walking_energy_policy::Decision& pulse,uint32_t phase_ms) {
+  if (!in.event_energy || in.side!=-1 || in.target_deg!=8.f ||
+      !(in.rate_dps>=kPhaseSlowDps && in.rate_dps<=kPhaseFastDps) ||
+      phase_ms<kPhaseShortMs || phase_ms>kPhaseLongMs || !pulse.valid || pulse.coast ||
+      !pulse.work_rate_supported || !pulse.charge_supported || !(pulse.q_mas>=kPhaseMinChargeMas) ||
+      !(pulse.predicted_work_j>0)) return NAN;
+  const float speed2=in.rate_dps*in.rate_dps;
+  const float speed_fraction=(speed2-kPhaseSlowDps*kPhaseSlowDps)/
+      (kPhaseFastDps*kPhaseFastDps-kPhaseSlowDps*kPhaseSlowDps);
+  const float fit_ms=std::fmax(static_cast<float>(phase_ms),
+      kPhaseShortMs+(kPhaseLongMs-kPhaseShortMs)*speed_fraction);
+  const float residual_j=(266.2395f-2.166733f*fit_ms+.1066331f*speed2)*1.e-6f;
+  return pulse.available_j+pulse.predicted_work_j+residual_j;
+}
+
 // Compute a new arrival-energy request from the work that the guarded pulse
 // can actually add. Both bounds use U(6.5 degrees), one on the last observed
 // peak and one on the predicted arrival. Neither assumes next contact is known.

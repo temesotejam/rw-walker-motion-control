@@ -794,6 +794,10 @@ private:
     uint32_t turn_cycle_end_ms=0;
     uint16_t turn_base_ms=0, turn_candidate_ms=0;
     float turn_adjustment_j=0;
+#if WALKING_EVENT_ENERGY
+    float phase_arrival_j=NAN,phase_work_cut_j=0;
+    uint8_t phase_base_ms=0;
+#endif
 #endif
 #if SUPPORT_TRANSFER_CARRY2
     receiving_arc_aid::Result arc_aid;

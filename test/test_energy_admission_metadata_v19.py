@@ -117,6 +117,11 @@ fixture = fixture.replace(marker, marker + r'''
       a.turn_cycle_end_ms=900;a.turn_base_ms=66;a.turn_candidate_ms=63;
       a.turn_adjustment_j=-.0000197f;
     }
+#if WALKING_EVENT_ENERGY
+    if(i==3) {
+      a.phase_base_ms=78;a.phase_arrival_j=.000849f;a.phase_work_cut_j=.00004904f;
+    }
+#endif
 #endif
 #endif
 ''')
@@ -251,7 +256,7 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 [str(exe), 'mixed-first', '954133']).splitlines()
             assert first == retry and int(first_crc) == int(retry_crc) == zlib.crc32(retry)
             packed = parse(retry)
-            assert packed['walking_energy']['control_math_revision'] == 10
+            assert packed['walking_energy']['control_math_revision'] == 11
             assert packed['walking_energy']['below_fit_first_aid_loss'] == 'observed_to_zero_minimum_of_first_and_observed_beyond_zero'
             assert packed['walking_energy']['left_swing_zero_width_limit'] == 'minimum_of_wheel_time_and_supported_charge'
             budget = packed['walking_energy']
@@ -274,6 +279,11 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
             assert float(exported[1]['arc_response_window_ms']) == 21.5
             assert exported[1]['arc_main_reserve_ms'] == '50'
             assert abs(float(exported[1]['arc_post_release_decel_dps2'])-172.43) < 1.e-4
+            assert exported[0]['right_phase_arrival_j'] == ''
+            assert exported[3]['right_phase_base_ms'] == '78'
+            assert abs(float(exported[3]['right_phase_arrival_j'])-.000849) < 1.e-9
+            assert abs(float(exported[3]['right_phase_work_cut_j'])-.00004904) < 1.e-9
+            assert exported[4]['right_phase_arrival_j'] == ''
             print(f'walk8: sealed {len(retry)} bytes, retry identical, RWLOG CRC and arc CSV fields verified')
             # Exercise the current model's production RWLOG serializer at both empty and nonempty counts.
             for mode, expected in [('', 7), ('empty', 0)]:
@@ -281,7 +291,7 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 raw, _ = map(parse, payload.splitlines())
                 model = raw['walking_energy']
                 assert raw['walking_profile'] == 'event_energy_v1'
-                assert model['control_math_revision'] == 10 and model['total'] == expected
+                assert model['control_math_revision'] == 11 and model['total'] == expected
                 assert raw['energy_model'] == raw['wheel_work_model_revision'] == model['selector_revision'] == 'event_energy_v1'
                 assert raw['early_energy_main']['active'] is False
                 assert all(e['free_model_revision'] == 'event_energy_v1' for e in raw['event_revision_checks'] if e['branch'] == 24)

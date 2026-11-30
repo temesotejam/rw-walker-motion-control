@@ -124,3 +124,70 @@ def firmware_choices(rows):
     if len(lines) != len(rows):
         raise ValueError('Incomplete firmware replay')
     return [(bool(int(line.split()[0])), int(line.split()[1])) for line in lines]
+
+
+def right_phase_rows(folder, cutoff_s):
+    """One physical negative ZERO and its first confirmed peak per unassisted pulse."""
+    meta = json.loads((folder / 'metadata.json').read_bytes())
+    block = meta['walking_energy']
+    if block.get('truncated') or len(block['records']) != block['total']:
+        raise ValueError(f'Incomplete energy events in {folder}')
+    zeros = {z['previous_peak_time_ms']: z for z in meta['energy_control_autonomous_zero_cross_events']
+             if z['event_kind'] == 'energy_control_zero_cross' and z['physical_next_peak_side'] == -1}
+    pulses = {a['peak_ms']: a for a in block['records'] if a['side'] == -1 and not
+              (a['optional'] or a['rescue'] or a['return_event'] or a['assisted_cycle'])}
+    peaks = meta['energy_control_autonomous_peak_events']
+    rows = []
+    for depart, arrive in zip(peaks, peaks[1:]):
+        start, end = depart['peak_time_ms'], arrive['peak_time_ms']
+        pulse, zero = pulses.get(start), zeros.get(start)
+        if not pulse or not zero or depart['physical_peak_side'] != 1 or arrive['physical_peak_side'] != -1:
+            continue
+        if not (pulse['valid'] and pulse['executed'] and pulse['completion_valid']
+                and pulse['planned_duration_completed'] and arrive['pending_command_matched']):
+            continue
+        t = pulse['time_ms']
+        if not (3500 < t < cutoff_s * 1000 and 60 < end - t < 600 and pulse['output_end_ms'] < end):
+            continue
+        # t and rate are available when issuing the command. The next peak is the outcome.
+        rows.append((t - start, zero['zero_cross_abs_rate_dps'] ** 2,
+                     pulse['available_j'] + pulse['output_work_pred_j'], arrive['peak_amplitude_deg']))
+    if not rows:
+        raise ValueError(f'No matched unassisted negative ZERO after startup in {folder}')
+    return np.array(rows)
+
+
+def evaluate_right_phase(train, holdout, cutoff):
+    """Fit missing arrival energy in microjoules on whole runs and score untouched runs."""
+    folders = list(train) + list(holdout)
+    if len(folders) != len(cutoff) or not all(math.isfinite(s) and s > 3.5 for s in cutoff):
+        raise ValueError('Provide one valid upper event time in seconds per input, in order')
+    ids = [json.loads((p / 'header.json').read_bytes())['run_start_us'] for p in folders]
+    if len(set(ids)) != len(ids):
+        raise ValueError('A recording appears more than once')
+    samples = [right_phase_rows(p, limit) for p, limit in zip(folders, cutoff)]
+    def basis(rows):
+        return np.column_stack([np.ones(len(rows)), rows[:, :2]])
+    older = np.concatenate(samples[:len(train)])
+    energy_gap = (np.array([potential(a) for a in older[:, 3]]) - older[:, 2]) * 1e6
+    coeff, _, rank, _ = np.linalg.lstsq(basis(older), energy_gap, rcond=None)
+    if rank != 3:
+        raise ValueError('Insufficient variation in approach time and speed')
+    report = {'training_events': len(older), 'coefficients_uJ_ms_dps_squared': coeff.tolist(), 'holdout': []}
+    for run, rows in zip(ids[len(train):], samples[len(train):]):
+        delta = basis(rows) @ coeff * 1e-6
+        def mae(joules):
+            return float(np.mean([abs(angle(j) - real) for j, real in zip(joules, rows[:, 3])]))
+        report['holdout'].append(dict(run=run, events=len(rows), original_mae_deg=mae(rows[:, 2]),
+                                      corrected_mae_deg=mae(rows[:, 2] + delta)))
+    return report
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description=evaluate_right_phase.__doc__)
+    parser.add_argument('--train', nargs='+', required=True, type=Path, help='decoded training directories')
+    parser.add_argument('--holdout', nargs='+', required=True, type=Path, help='decoded validation directories')
+    parser.add_argument('--cutoff', nargs='+', required=True, type=float, help='last ZERO time, seconds, per directory')
+    args = parser.parse_args()
+    print(json.dumps(evaluate_right_phase(args.train, args.holdout, args.cutoff), indent=2))

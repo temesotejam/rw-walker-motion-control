@@ -9291,12 +9291,8 @@ bool ExperimentRunner::tryWalkingEnergy(
       periodic_foot::matchesPair(packet,esp_timer_get_time(),packet.left.sequence,packet.left.image_us) &&
       std::isfinite(packet.left.measured) && std::isfinite(packet.right.measured) &&
       std::isfinite(packet.left.estimated) && std::isfinite(packet.right.estimated);
-  if (fresh_turn && in.side==-1 && a.ordinary_energy_zero && width && actual.valid && actual.charge_supported &&
-      cycle.start_ms<walking_energy_peak_ms_[0] && walking_energy_peak_ms_[0]<=cycle.mid_ms &&
-      cycle.mid_ms<a.peak_ms && a.peak_ms<=cycle.end_ms) {
-    const uint16_t base_width=width;
-    const float base_work_j=actual.predicted_work_j;
-    auto limitStrongWork=[&](float target_j) {
+  if (in.side==-1 && a.ordinary_energy_zero && width && actual.valid && actual.charge_supported) {
+    auto limitStrongWork=[&](float target_j,float min_charge) {
       if (!std::isfinite(target_j)) return;
       auto bounded=calculation;
       bounded.strong_swing_target_j=target_j;
@@ -9306,17 +9302,40 @@ bool ExperimentRunner::tryWalkingEnergy(
       const auto next=next_guard.limit(side,e.pre_input_wheel_speed_rpm,true,t,proposal.width_ms);
       const auto after=energy::evaluateWidth(lateral_energy_geometry_,walking_energy_current_,bounded,next);
       if (next>0 && next<width && after.valid && after.work_rate_supported && after.charge_supported &&
+          after.q_mas>=min_charge &&
           after.unmet_j<=walking_energy_policy_v15::kEnergyRoundoffJ &&
           after.predicted_work_j>0 && after.predicted_work_j<actual.predicted_work_j) {
-        a.turn_cycle_end_ms=cycle.end_ms;a.turn_base_ms=base_width;a.turn_candidate_ms=next;
-        a.turn_adjustment_j=after.predicted_work_j-base_work_j;
         calculation=bounded;selected=proposal;guard=next_guard;width=next;actual=after;
         a.requested_ms=selected.width_ms;
       }
     };
-    if (gait_turn_energy::usePreviousStrongPeak(in))
-      limitStrongWork(lateral_energy::potential(lateral_energy_geometry_,in.same_side_peak_deg));
-    limitStrongWork(gait_turn_energy::balancedStrongTarget(in,cycle,actual,lateral_energy_geometry_));
+    if (fresh_turn && cycle.start_ms<walking_energy_peak_ms_[0] && walking_energy_peak_ms_[0]<=cycle.mid_ms &&
+        cycle.mid_ms<a.peak_ms && a.peak_ms<=cycle.end_ms) {
+      const uint16_t base_width=width;
+      const float base_work_j=actual.predicted_work_j;
+      if (gait_turn_energy::usePreviousStrongPeak(in))
+        limitStrongWork(lateral_energy::potential(lateral_energy_geometry_,in.same_side_peak_deg),0.f);
+      limitStrongWork(gait_turn_energy::balancedStrongTarget(in,cycle,actual,lateral_energy_geometry_),0.f);
+      if (width<base_width) {
+        a.turn_cycle_end_ms=cycle.end_ms;a.turn_base_ms=base_width;a.turn_candidate_ms=width;
+        a.turn_adjustment_j=actual.predicted_work_j-base_work_j;
+      }
+    }
+    // Forecast the next right peak after any preceding reduction, using the
+    // measured travel time from the opposite peak to this physical ZERO.
+    if (a.peak_ms && t>=a.peak_ms) {
+      a.phase_arrival_j=gait_turn_energy::rightPhaseArrival(in,actual,t-a.peak_ms);
+      if (std::isfinite(a.phase_arrival_j)) {
+        a.phase_base_ms=width;
+        const float excess=a.phase_arrival_j-actual.target_j-gait_turn_energy::kPhaseOverpredictionJ;
+        const float base_work_j=actual.predicted_work_j;
+        if (excess>0.f && excess<base_work_j*gait_turn_energy::kStrongPeakGain) {
+          const float target_j=actual.available_j+base_work_j-excess/gait_turn_energy::kStrongPeakGain;
+          limitStrongWork(target_j,gait_turn_energy::kPhaseMinChargeMas);
+          a.phase_work_cut_j=base_work_j-actual.predicted_work_j;
+        }
+      }
+    }
   }
   if (in.event_energy && side==1 && e.event_kind==0 && kind==PulseKind::Main && a.assisted_cycle &&
       !optional_early_event_ && !stall_rescue_event_ && !foot_support_event_ && fresh_turn &&
@@ -9661,7 +9680,7 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
 #if defined(WALKING_ADMISSION_V19) && WALKING_ADMISSION_V19
   json+=",\"walking_energy\":{\"revision\":\"walking_energy_admission_v19\",\"output_enabled\":true,\"branch\":24,";
   if (event_energy)
-    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":10,\"cad_hinge_deg_per_forward_camera_deg\":-1,\"optional_main_support_required\":false,";
+    json+="\"selector_revision\":\"event_energy_v1\",\"control_math_revision\":11,\"cad_hinge_deg_per_forward_camera_deg\":-1,\"optional_main_support_required\":false,";
   else
     json+="\"selector_revision\":\"walking_energy_admission_v19\",\"control_math_revision\":2,\"optional_main_support_required\":true,";
 #if WALKING_TURN_OBSERVER
@@ -9849,6 +9868,14 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
     row+=",\"turn_cycle_end_ms\":"+String(a.turn_cycle_end_ms)+",\"turn_base_ms\":"+String(a.turn_base_ms);
     row+=",\"turn_candidate_ms\":"+String(a.turn_candidate_ms)+",\"turn_adjustment_j\":"+n(a.turn_adjustment_j);
     row+=",\"turn_command_adjustment_j\":"+n(a.executed?a.turn_adjustment_j:0.f);
+#if WALKING_EVENT_ENERGY
+    // The stopped-export table has one schema for every row of this run.
+    if(event_energy){
+      row+=",\"right_phase_base_ms\":"+String(static_cast<unsigned>(a.phase_base_ms));
+      row+=",\"right_phase_arrival_j\":"+n(a.phase_arrival_j);
+      row+=",\"right_phase_work_cut_j\":"+n(a.phase_base_ms?a.phase_work_cut_j:NAN);
+    }
+#endif
 #endif
     row+=",\"valid\":"+String(d.valid?"true":"false")+",\"coast\":"+String(d.coast?"true":"false")+",\"saturated\":"+String(d.saturated?"true":"false")+",\"extrapolated\":"+String(d.extrapolated?"true":"false");
 #if defined(WALKING_RETURN_ENERGY) && WALKING_RETURN_ENERGY

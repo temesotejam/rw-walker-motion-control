@@ -319,7 +319,7 @@ static void turn_main_response(){
 enum class ReturnCase { Normal, ObserverOff, NoReachGap, AtFloor, ReversedPeaks, WrongSide,
                         WrongTurn, Missing, StaleImage, OldCycle, SamePhase, Coast, TinyCharge };
 static decltype(ExperimentRunner::walking_energy_active_pulse_) runStrongZero(
-    ReturnCase mode,float rate,float target=8.f) {
+    ReturnCase mode,float rate,float target=8.f,unsigned phase_ms=300) {
  ExperimentRunner r;
  const float same=mode==ReturnCase::AtFloor?6.5f:7.35f;
  ready19(r,same,mode==ReturnCase::ReversedPeaks?7.8f:4.32f);
@@ -344,6 +344,10 @@ static decltype(ExperimentRunner::walking_energy_active_pulse_) runStrongZero(
  c.left_swing_deg=.7f;c.right_swing_deg=5.9f;
  c.left_deg=.5f;c.right_deg=mode==ReturnCase::NoReachGap?.4f:6.3f;
  if(mode==ReturnCase::OldCycle){c.start_ms=430;c.mid_ms=480;c.end_ms=600;}
+ if(phase_ms!=300){
+  c.end_ms=r.energy_control_autonomous_last_peak_ms_=1200-phase_ms;
+  assert(r.walking_half_cycle_budget_.sourcePeak(c.end_ms));
+ }
  clock19(r,1200);
  auto& packet=r.periodic_foot_packet_;
  packet.count=48;packet.epoch_us=1;packet.published_us=mock_us-1000;
@@ -411,6 +415,40 @@ static void recordedReturnCost(){
  assert(bounded.valid && !bounded.coast && bounded.width_ms==47 && bounded.charge_supported && bounded.work_rate_supported);
  assert(bounded.predicted_work_j<base.predicted_work_j && bounded.unmet_j<=1.e-9f);
 }
+static void rightPhaseCeiling(){
+ // Sprinting toward the right can overshoot even without an accepted yaw observation.
+ const float rate=39.0281f;
+ const auto plain=runStrongZero(ReturnCase::ObserverOff,rate);
+ const auto cut=runStrongZero(ReturnCase::ObserverOff,rate,8,131);
+ assert(cut.executed && cut.phase_base_ms==plain.guarded_ms && cut.phase_base_ms>cut.guarded_ms);
+ assert(near(cut.phase_work_cut_j,plain.decision.predicted_work_j-cut.decision.predicted_work_j));
+ assert(cut.phase_work_cut_j>0 && cut.turn_adjustment_j==0 && !cut.turn_cycle_end_ms);
+ assert(cut.decision.charge_supported && cut.decision.work_rate_supported && cut.decision.unmet_j<=1.e-9f);
+ // Test the measured time and rate boundaries, the startup exclusion and the independent work gate.
+ for(auto phase:{129u,160u}) {
+  const auto a=runStrongZero(ReturnCase::ObserverOff,rate,8,phase);
+  assert(!a.phase_base_ms && a.guarded_ms==plain.guarded_ms);
+ }
+ for(auto rate_out:{34.65f,43.38f,44.7975f})assert(!runStrongZero(ReturnCase::ObserverOff,rate_out,8,131).phase_base_ms);
+ assert(!runStrongZero(ReturnCase::ObserverOff,rate,7.5f,131).phase_base_ms);
+ assert(!runStrongZero(ReturnCase::TinyCharge,rate,8,131).phase_base_ms);
+ const auto combined=runStrongZero(ReturnCase::Normal,rate,8,131);
+ assert(combined.turn_adjustment_j<0 && combined.phase_base_ms==combined.turn_candidate_ms);
+ assert(combined.guarded_ms==combined.phase_base_ms && combined.phase_work_cut_j==0);
+ // Recorded 352369122 at 20.425 s. Stopped before the following leftward crossing.
+ lateral_energy::CurrentTable table;assert(table.prepare(.031652f));lateral_energy::Geometry geo;
+ walking_return_energy::Input in;
+ in.side=-1;in.event_energy=true;in.rate_dps=rate;in.body_angle_deg=-.01458f;in.target_deg=8;
+ in.previous_peak_deg=3.03206f;in.same_side_peak_deg=3.66181f;in.initial_current_ma=-16.026f;
+ in.goal_current_ma=333.5526f;in.cap_ms=80;
+ const auto before=walking_return_energy::decide(geo,table,in);
+ const float arrival=gait_turn_energy::rightPhaseArrival(in,before,131);
+ assert(before.width_ms==78 && near(before.q_mas,15.89346f,.0001f));
+ const float excess=arrival-before.target_j-gait_turn_energy::kPhaseOverpredictionJ;
+ in.strong_swing_target_j=before.available_j+before.predicted_work_j-excess/gait_turn_energy::kStrongPeakGain;
+ const auto after=walking_return_energy::decide(geo,table,in);
+ assert(after.width_ms==71 && near(after.q_mas,13.792f,.003f) && near(before.predicted_work_j-after.predicted_work_j,49.04e-6f,1.e-8f));
+}
 #endif
 #endif
 int main(){
@@ -419,6 +457,7 @@ int main(){
 #if WALKING_TURN_OBSERVER
  returnCostResponse();
  recordedReturnCost();
+ rightPhaseCeiling();
  // At a fast negative ZERO with a verified left-swing deficit, cap projected
  // energy at the last returning negative peak; keep the physical target in the audit.
  for(unsigned variant=0;variant<5;++variant){

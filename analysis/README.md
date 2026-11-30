@@ -4,6 +4,8 @@
 
 ## エネルギー制御と画像からの3D復元を再現する
 
+11月30日の2走について、過去6走から求めた予測式を計4走で検証した。通常の負方向ZEROから次の胴体ピークを予測する計算、左足の振れが正ピークまで続く条件、実測電流を早めた場合の仕事の比較を再実行できる。[energy9の検証と実行コマンド](../docs/SUPPORT_TRANSFER_V39.md#walk8-energy9)
+
 11月29日の測定 `79914972` と `196563077` は、元のRWLOGをそれぞれ `analysis/local/<試行>/decoded` に展開して次の順に実行する。動画は元の名前のままPCの「カメラ ロール」に置く。最初の2つのスクリプトは `--videos` と `--cad` で保存先を指定できる。出力はローカルに保存する。[結果と解釈](../docs/SUPPORT_TRANSFER_V39.md#walk8-energy3)
 
 ```powershell
@@ -82,7 +84,7 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 </details>
 
 <details>
-<summary>実測に基づくシミュレーション（28件）</summary>
+<summary>実測に基づくシミュレーション（31件）</summary>
 
 | ファイル | 役割 |
 | --- | --- |
@@ -94,6 +96,9 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 | [simulator/aid_current_delivery.py](simulator/aid_current_delivery.py) | 左向きの補助入力で、中心通過または折り返しまでに届いた電流を積分する。 |
 | [simulator/arrival_calibration.cpp](simulator/arrival_calibration.cpp) | 右へ揺れる際の到達エネルギーと入力選択の本体コードをPCから呼び出す。 |
 | [simulator/arrival_calibration.py](simulator/arrival_calibration.py) | 過去の中心通過と到達点にモデルを合わせ、右向き入力の本体判定を再生する。 |
+| [simulator/foot_release_phase.py](simulator/foot_release_phase.py) | 左足が胴体の正ピークまで前に残ったか、揺れの速度・滞在時間・左右の足裏高さ差を走行単位で照合する。 |
+| [simulator/foot_work_balance.py](simulator/foot_work_balance.py) | 左右の足角差を仕事差に変換し、左右の通電指令で実際に移せる仕事量を調べる。 |
+| [simulator/positive_phase_work.py](simulator/positive_phase_work.py) | 実測電流の波形を同じ電荷で早めた場合、左足を振る半周期で胴体に加える仕事がどれだけ変わるか求める。 |
 | [simulator/floor_check.py](simulator/floor_check.py) | 中心通過から次のピークまでに足が床基準でどの程度動いたかを計測表で比較する。 |
 | [simulator/floor_observations.csv](simulator/floor_observations.csv) | 動画から得た左右の足の前進量と横移動量を床の格子単位で保持する。 |
 | [simulator/floor_video.py](simulator/floor_video.py) | 床格子に合わせた動画から左右の足を追跡し、画面座標を床座標へ写す。 |
