@@ -106,7 +106,11 @@ function walkingFootFastTrial(s = latest) {
 function supportTransferTrial(s) {
   return /^walking-support-transfer-v39(?:-|$)/.test(s?.diagnostic_build_id || '');
 }
+function selectableStartDirection(s = latest) {
+  return s?.diagnostic_build_id === 'walking-support-transfer-v39-walk8-energy9-start1';
+}
 function walkingRelease(s) {
+  if (selectableStartDirection(s)) return 8;
   if (/^walking-support-transfer-v39-walk8-energy[1-9]$/.test(s?.diagnostic_build_id || '')) return 8;
   const match = /^walking-support-transfer-v39-walk([1-7])(?:-logfix[1-9][0-9]*)?$/.exec(s?.diagnostic_build_id || '');
   return match ? Number(match[1]) : 0;
@@ -172,6 +176,9 @@ function controls() {
   $('work-start-10').disabled = $('work-start').disabled;
   $('work-start-12').disabled = $('work-start').disabled;
   if (latest?.foot_control_required && !latest.foot_control_ready) $('work-start').disabled = true;
+  $('walking-start-direction').hidden = !selectableStartDirection();
+  $('start-direction').disabled = $('walking-start-direction').hidden || $('work-start').disabled;
+  if ($('walking-start-direction').hidden) $('start-direction').value = 'normal';
   $('work-start-status').textContent = offlineMode ? '本体の測定状態を確認しています。' : !fresh ? '±8°を開始できません：本体との通信を確認してください。' :
     latest.running ? '±8°を開始できません：測定中です。' :
     busy || transferRunning ? '±8°を開始できません：処理の完了を待っています。' :
@@ -703,11 +710,14 @@ async function startOfflineRun(isBatchPackage = false, forcedModel = null, workT
   const runLabel = positiveCurrentPackage ? '正側300・350・400 mAの一括実験' : extendedPackage ? '負側30・35・40 msの一括実験' : isBatchPackage ? '負側5条件の一括実験' :
     workPackage && target === 8 ? '歩行測定' :
     workPackage ? 'ホイール仕事に基づく制御' : inversePackage ? '固定脚・負側のエネルギー制御' : '左右揺動エネルギー制御';
+  const reverseStart = workPackage && target === 8 && selectableStartDirection() && $('start-direction').value === 'reverse';
+  const startPath = reverseStart ? '/start-energy-control-autonomous/reverse' : '/start-energy-control-autonomous';
+  const startDirectionText = workPackage && target === 8 && selectableStartDirection() ? (reverseStart ? '逆始動' : '通常始動') : '';
   commandInFlight = true; setOffline(latest?.foot_periodic ? 0 : (batchPackage || workPackage ? 50000 : 30000)); $('message').textContent = `${runLabel}（目標${target}°・${inputCurrentMa} mA）の開始要求を送信中…`;
   try {
-    await request(`/start-energy-control-autonomous?target_deg=${target}&input_peak_percent=${inputPercent}&input_current_mA=${inputCurrentMa}&brake_max_ms=${brakeMaxMs}&peak_adaptation=${adaptationValue}&energy_model=${energyModel}`, {method:'POST', kind:'text'});
+    await request(`${startPath}?target_deg=${target}&input_peak_percent=${inputPercent}&input_current_mA=${inputCurrentMa}&brake_max_ms=${brakeMaxMs}&peak_adaptation=${adaptationValue}&energy_model=${energyModel}`, {method:'POST', kind:'text'});
     $('message').textContent = `${runLabel}（目標${target}°・${inputCurrentMa} mA）の開始要求を受け付けました。Web休止後に本体が開始条件を確認します。Wi-Fi接続と画面をそのまま保ってお待ちください。`;
-    if (latest?.foot_periodic) $('message').textContent = '開始要求を受け付けました。この画面に測定状態を表示します。';
+    if (latest?.foot_periodic) $('message').textContent = `${startDirectionText ? startDirectionText + 'の' : ''}開始要求を受け付けました。この画面に測定状態を表示します。`;
   } catch (error) {
     if (/^\d{3}:/.test(error.message)) { clearOffline(); await refresh(); }
     $('message').textContent = `開始結果の確認: ${error.message}。Web復帰後に本体の結果を確認します。`;

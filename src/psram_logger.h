@@ -582,8 +582,16 @@ class PsramLogger {
                  bool negative_probe_mode = false,
                  const upright_reference::Record& upright_reference = upright_reference::Record{},
                  uint32_t negative_probe_batch_seed = 0,
-                 walking_trial::Profile walking_profile = walking_trial::Profile::None);
+                 walking_trial::Profile walking_profile = walking_trial::Profile::None,
+                 bool reverse_start = false);
   walking_trial::Profile walkingTrialProfile() const {return walking_profile_;}
+  int8_t startKickDirection() const {
+    return reverse_start_ ? -Config::ENERGY_CONTROL_AUTONOMOUS_START_KICK_DIRECTION :
+                             Config::ENERGY_CONTROL_AUTONOMOUS_START_KICK_DIRECTION;
+  }
+  int16_t startKickMotorCommandMa() const {
+    return Config::MOTOR_DRIVER_POLARITY * startKickDirection() * run_current_mA_;
+  }
   void recordMeasurementStartAngle(float absolute_deg) {
     if (!sealed_ && energy_control_autonomous_mode_ && !isfinite(measurement_start_abs_deg_))
       measurement_start_abs_deg_ = absolute_deg;
@@ -756,6 +764,7 @@ private:
   upright_reference::Record run_upright_reference_;
   lateral_cg::Record run_lateral_cg_;
   walking_trial::Profile walking_profile_ = walking_trial::Profile::None;
+  bool reverse_start_ = false;
   lateral_cg::AdaptiveSnapshot run_adaptive_cg_;
   float measurement_start_abs_deg_ = NAN;
   uint32_t autonomous_timing_compensation_us_ = 0;  // Immutable metadata for the saved run.

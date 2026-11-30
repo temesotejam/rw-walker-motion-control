@@ -140,12 +140,13 @@ python -B analysis/simulator/replay_walk7.py --after-first --event-allocation $t
 </details>
 
 <details>
-<summary>足角・計測の分析（13件）</summary>
+<summary>足角・計測の分析（14件）</summary>
 
 | ファイル | 役割 |
 | --- | --- |
 | [measurement/analyze_energy_neutral_v14.py](measurement/analyze_energy_neutral_v14.py) | 足角を固定して重心高さの谷と左右の接触が切り替わる角度を比較する。 |
 | [measurement/verify_video_body_motion.py](measurement/verify_video_body_motion.py) | CADの実寸4点で動画の胴体位置を復元し、LEDとIMUで検証する。 |
+| [measurement/score_startup_direction.py](measurement/score_startup_direction.py) | 通常・逆始動のRWLOGから、最初の指令と折り返し、3～6周期の左右の足振幅差と旋回を同じ区間で比較する。[実験手順](../docs/SUPPORT_TRANSFER_V39.md#startup-direction-field-trial) |
 | [measurement/measure_ground_contact.py](measurement/measure_ground_contact.py) | 床の方眼を較正し、足板の向き・右足縁の床に対する位置と静止時の検出誤差を測定する。 |
 | [measurement/recover_floor_body_pose.py](measurement/recover_floor_body_pose.py) | 床とCADの固定点を使って胴体位置と向きを復元し、画像単独の姿勢推定と照合する。 |
 | [measurement/replay_flat_floor_contact.py](measurement/replay_flat_floor_contact.py) | 共通の床で両足裏が貫通しないように三次元軌跡を復元し、旋回中の足の動きを動画と照合する。 |

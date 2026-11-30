@@ -1181,7 +1181,7 @@ const char* ExperimentRunner::energyControlAutonomousPhaseName() const {
   }
 }
 
-bool ExperimentRunner::startEnergyControlAutonomousCapture() {
+bool ExperimentRunner::startEnergyControlAutonomousCapture(bool reverse_start) {
   if (!logger_ || !imu_ || !roller_) return false;
   if (logger_->downloading()) { status_.last_error="log_download_in_progress"; return false; }
   if (!logger_->ready()) { status_.last_error = "psram_not_ready"; return false; }
@@ -1198,6 +1198,13 @@ bool ExperimentRunner::startEnergyControlAutonomousCapture() {
 
   // New path: it does not inherit V0's manual-release gate, Q_IDENT schedule,
   // E2 shadow tracker, or legacy scheduler.
+  const auto profile=walking_trial::forRun(wheelWorkMode(),energy_control_autonomous_target_peak_deg_,
+                                           energy_control_autonomous_input_peak_percent_);
+  if (reverse_start && (profile != walking_trial::Profile::EventEnergyV1 ||
+                        energy_control_autonomous_input_current_mA_ != autonomous_input_current::kDefaultMa)) {
+    status_.last_error = "reverse_start_requires_walking_8deg_300mA";
+    return false;
+  }
   passive_capture_mode_ = false;
   q_ident_mode_ = false;
   q_ident_pulse_authorized_ = false;
@@ -1299,9 +1306,7 @@ bool ExperimentRunner::startEnergyControlAutonomousCapture() {
   status_.emergency_stop = false;
   status_.last_error = "";
   status_.sync_event_id = 0;
-  const auto profile=walking_trial::forRun(wheelWorkMode(),energy_control_autonomous_target_peak_deg_,
-                                           energy_control_autonomous_input_peak_percent_);
-  beginStartSync(millis(),profile);
+  beginStartSync(millis(),profile,reverse_start);
   return true;
 }
 bool ExperimentRunner::startQIdentCapture(uint8_t q_ident_run_schedule_id) {
@@ -1454,7 +1459,7 @@ void ExperimentRunner::recordV59StateGateEvent(uint32_t crossing_ms, float hprev
   logger_->addCalibrationStateGateEvent(event);
 }
 
-void ExperimentRunner::beginStartSync(uint32_t now_ms, walking_trial::Profile profile) {
+void ExperimentRunner::beginStartSync(uint32_t now_ms, walking_trial::Profile profile, bool reverse_start) {
 #if WALKING_TURN_OBSERVER
   gait_turn_run_.start(energy_control_autonomous_mode_ && wheelWorkMode() &&
       energy_control_autonomous_target_peak_deg_ == 8.f && energy_control_autonomous_input_peak_percent_ == 0.f);
@@ -1517,7 +1522,7 @@ void ExperimentRunner::beginStartSync(uint32_t now_ms, walking_trial::Profile pr
                       energy_control_autonomous_brake_max_ms_, peak_adaptation_enabled_,
                       energy_bridge_enabled_, negative_probe_mode_,
                       energy_control_autonomous_mode_ ? upright_reference_ : upright_reference::Record{},
-                      negative_probe_batch_seed_,profile);
+                      negative_probe_batch_seed_,profile,reverse_start);
   logger_->recordLateralCg(wheelWorkMode() ? lateral_cg_ : lateral_cg::Record{});
   logger_->recordAdaptiveCg(wheelWorkMode() ? adaptive_cg_.snapshot() : lateral_cg::AdaptiveSnapshot{});
   last_log_us_ = 0;
@@ -2923,11 +2928,10 @@ bool ExperimentRunner::beginEnergyControlAutonomousStartKickPulse(uint32_t now_m
       energy_control_autonomous_phase_ != EnergyControlAutonomousPhase::STRONG_START_KICK ||
       status_.emergency_stop || status_.state != ExperimentState::RUNNING_BATCH_SWEEP ||
       status_.pulse_active || !roller_ || !roller_->ok() ||
-      direction != Config::ENERGY_CONTROL_AUTONOMOUS_START_KICK_DIRECTION) return false;
+      !logger_ || direction != logger_->startKickDirection()) return false;
   const uint32_t begin_t0_us = micros();
   energy_control_autonomous_pulse_authorized_ = true;
-  const int16_t command_current_mA = static_cast<int16_t>(
-      Config::MOTOR_DRIVER_POLARITY * direction * energy_control_autonomous_input_current_mA_);
+  const int16_t command_current_mA = logger_->startKickMotorCommandMa();
   const uint32_t set_current_t0_us = micros();
   const bool set_current_ok = roller_->setCurrentMa(command_current_mA);
   const uint32_t set_current_us = static_cast<uint32_t>(micros() - set_current_t0_us);
@@ -2985,10 +2989,11 @@ void ExperimentRunner::beginEnergyControlAutonomousStartKick(uint32_t now_ms) {
   event.zero_cross_time_ms = 0;
   event.phase = static_cast<uint8_t>(energy_control_autonomous_phase_);
   event.target_peak_deg = energy_control_autonomous_target_peak_deg_;
-  event.physical_next_peak_side = 1;
-  event.q_command_direction = Config::ENERGY_CONTROL_AUTONOMOUS_START_KICK_DIRECTION;
+  event.q_command_direction = logger_->startKickDirection();
+  // Expected first MEKF excursion. The peak detector records the observed sign independently.
+  event.physical_next_peak_side = -event.q_command_direction;
   event.vbat_mV = status_.roller_battery_mV;
-  event.command_current_mA = energy_control_autonomous_input_current_mA_;
+  event.command_current_mA = logger_->startKickMotorCommandMa();
   event.pulse_width_ms = Config::ENERGY_CONTROL_AUTONOMOUS_START_KICK_PULSE_MS;
   event.pulse_start_ms = 0;
   event.pulse_end_ms = Config::ENERGY_CONTROL_AUTONOMOUS_START_KICK_PULSE_MS;
@@ -2999,8 +3004,7 @@ void ExperimentRunner::beginEnergyControlAutonomousStartKick(uint32_t now_ms) {
     event.reason = Config::ENERGY_CONTROL_AUTONOMOUS_REASON_ESTOP_OR_STATE;
   } else if (!roller_ || !roller_->ok()) {
     event.reason = Config::ENERGY_CONTROL_AUTONOMOUS_REASON_ROLLER_NOT_READY;
-  } else if (!beginEnergyControlAutonomousStartKickPulse(now_ms,
-               Config::ENERGY_CONTROL_AUTONOMOUS_START_KICK_DIRECTION)) {
+  } else if (!beginEnergyControlAutonomousStartKickPulse(now_ms, event.q_command_direction)) {
     event.reason = Config::ENERGY_CONTROL_AUTONOMOUS_REASON_CURRENT_WRITE_FAILED;
   } else {
     event.output_executed = true;
@@ -4217,6 +4221,10 @@ void ExperimentRunner::updateEnergyControlAutonomousPeakTracker(uint32_t now_ms,
   const float detector_abs_deg = fabsf(peak_relative_angle_deg);
   const uint32_t t_test_ms = now_ms - run_start_ms_;
   if (!energy_control_autonomous_peak_tracker_started_) {
+    // After the kick, an initial lean can still be moving through zero toward
+    // the opposite side. Three inward samples must not turn it into a first peak.
+    if (energy_control_autonomous_phase_ == EnergyControlAutonomousPhase::WAIT_FIRST_PEAK &&
+        isEventEnergyProfile() && detector_side * rate_dps <= 0.f) return;
     energy_control_autonomous_peak_tracker_started_ = true;
     energy_control_autonomous_candidate_detector_side_ = detector_side;
     energy_control_autonomous_candidate_detector_peak_abs_deg_ = detector_abs_deg;

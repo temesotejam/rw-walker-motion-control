@@ -1,13 +1,13 @@
 # RW Walker Motion Control
 
-リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。現在の配布版は **`walking-support-transfer-v39-walk8-energy9`** です。
+リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。現在の配布版は **`walking-support-transfer-v39-walk8-energy9-start1`** です。
 
 通常歩行の制御則は `src/walking/` にあります。足角と胴体速度から不足仕事を求めます。機体が左へ曲がり左足の振りが小さいときは、左右の足角差に応じて右足を振る仕事を減らします。また、速い負方向の中央通過では、前のピークからの経過時間と進入速度から次のピークのエネルギーを予測します。通常目標の8°を誤差の余裕を含めても超えそうなときは、その超過分に応じて通電を短くします。[現在の制御と実測再生](docs/SUPPORT_TRANSFER_V39.md#walk8-energy9) · [通常通過の制御式](docs/SUPPORT_TRANSFER_V39.md#walk8-energy2) · [5つの計算と入出力](src/README.md#walking-control) · [通信・認識など本体120ファイルの内訳](src/README.md#ファイル別の役割) · [全ファイルの案内](#ファイル別の役割)
 
 ## 歩行実験で使うもの
 
-1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk8-energy9)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
-2. **測定とログ保存**　USBを外してバッテリー給電に切り替え、機体のWi-Fiに接続します。[測定画面](http://192.168.4.1/)で「歩行を開始（±8°・30秒）」を押し、終了後は同じ画面の「RWLOGを取得・再開」で保存します。
+1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk8-energy9-start1)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
+2. **測定とログ保存**　USBを外してバッテリー給電に切り替え、機体のWi-Fiに接続します。[測定画面](http://192.168.4.1/)で通常始動か逆始動を選んで「歩行を開始（±8°・30秒）」を押します。終了後は「RWLOGを取得・再開」で各走を保存します。[始動方向を比べる実験手順](docs/SUPPORT_TRANSFER_V39.md#startup-direction-field-trial)
 
 保存したログをCSVに展開するときは `python tools/convert_rwlog_to_csv.py run.rwlog --out analysis/local/my-run` を実行します。直近で実機確認した版・結果・未確認点は[研究の引き継ぎ](CURRENT_STATUS_20261109.md)にあります。
 
@@ -44,7 +44,7 @@ python tools/prepare_foot_periodic40_flasher.py
 
 ## ファイル別の役割
 
-一覧は通常歩行版 `walk8-energy9` の現行ソースに対応します。実機の自作コードは120件です。ビルド生成物と各自の測定データは集計の対象外です。
+一覧は通常歩行版 `walk8-energy9-start1` の現行ソースに対応します。実機の自作コードは120件です。ビルド生成物と各自の測定データは集計の対象外です。
 
 | 場所 | 件数 | どこで使うか |
 | --- | ---: | --- |
@@ -54,7 +54,7 @@ python tools/prepare_foot_periodic40_flasher.py
 | third_party/ | 6 | カメラ用の外部ドライバー、出典、ライセンス。 |
 | [tools/](tools/README.md#ファイル別の役割) | 12 | PCでのログ取得・変換、書き込み準備、ビルド時の処理。 |
 | [test/](test/README.md#ファイル別の役割) | 75 | 回帰試験、模擬機器、無駆動の実機通信試験。 |
-| [analysis/](analysis/README.md#ファイル別の役割) | 67 | 測定後の研究、シミュレータ、CAD・動画による姿勢の再構成。 |
+| [analysis/](analysis/README.md#ファイル別の役割) | 68 | 測定後の研究、シミュレータ、CAD・動画による姿勢の再構成。 |
 | [.github/workflows/mast3r.yml](.github/workflows/mast3r.yml) | 1 | GitHubで合成映像から3D復元環境を検証する。 |
 | docs/ | 3 | 支持移行とエネルギー制御の仕様・仮定。 |
 | ルート直下 | 8 | 設定、起動コマンド、引き継ぎ、ライセンス等。 |

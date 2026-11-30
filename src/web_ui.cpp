@@ -97,6 +97,7 @@ void WebUi::begin(BoundedWriteWebServer& s, RunControlWorker& control, FootObser
   s.on("/vision/capture", HTTP_POST, [this]() { previewCapture(); });
   s.on("/vision/chunk", HTTP_GET, [this]() { previewChunk(); });
   s.on("/start-energy-control-autonomous", HTTP_POST, [this]() { command(RunControlWorker::Command::Start); });
+  s.on("/start-energy-control-autonomous/reverse", HTTP_POST, [this]() { command(RunControlWorker::Command::Start, true); });
   s.on("/clear", HTTP_POST, [this]() { command(RunControlWorker::Command::Clear); });
   s.on("/lateral-cg/capture", HTTP_POST, [this]() { command(RunControlWorker::Command::CaptureEquilibrium); });
   s.on("/lateral-cg/set", HTTP_POST, [this]() { command(RunControlWorker::Command::SetLateralCg); });
@@ -259,7 +260,7 @@ bool WebUi::queueStart() {
   start_submitted_ = control_->request(RunControlWorker::Command::Start, start_target_deg_,
                                        start_input_peak_percent_, start_input_current_mA_,
                                        start_brake_max_ms_, start_peak_adaptation_enabled_,
-                                       start_energy_bridge_enabled_, start_negative_probe_mode_);
+                                       start_energy_bridge_enabled_, start_negative_probe_mode_, start_reverse_);
   return start_submitted_;
 }
 OfflineRunSession::StartResult WebUi::startResult() {
@@ -301,7 +302,7 @@ bool WebUi::quietResponse() {
   server_->sendHeader("Cache-Control", "no-store"); server_->send(200, "application/json", json);
   return true;
 }
-void WebUi::command(RunControlWorker::Command cmd) {
+void WebUi::command(RunControlWorker::Command cmd, bool reverse_start) {
   if (offline_.busy()) { server_->send(409, "text/plain", "run_preparing"); return; }
   if (cmd == RunControlWorker::Command::Clear && recovery_.priorityRequested(millis())) {
     server_->send(409, "text/plain", "export_in_progress"); return;
@@ -386,6 +387,10 @@ void WebUi::command(RunControlWorker::Command cmd) {
     const bool negative_probe_mode = server_->arg("energy_model") == "bridge_probe" ||
         negative_probe_batch_mode || negative_probe_extended_mode || positive_current_batch_mode;
     const bool energy_bridge_enabled = server_->arg("energy_model") != "quadratic";
+    if (reverse_start && walking_trial::forRun(work_control, target_deg, input_peak_percent) !=
+                         walking_trial::Profile::EventEnergyV1) {
+      server_->send(400, "text/plain", "reverse_start_requires_8deg_walking"); return;
+    }
     if (work_control && brake_max_ms!=40) {
       server_->send(400,"text/plain","experiment_package_settings_invalid_reload_page"); return;
     }
@@ -411,6 +416,7 @@ void WebUi::command(RunControlWorker::Command cmd) {
       start_peak_adaptation_enabled_ = peak_adaptation_enabled;
       start_energy_bridge_enabled_ = energy_bridge_enabled;
       start_negative_probe_mode_ = negative_probe_mode;
+      start_reverse_ = reverse_start;
       start_observed_ = start_submitted_ = cancel_sent_ = false;
       RuntimeDiag::setRunActive(true);
     }

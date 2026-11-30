@@ -160,6 +160,7 @@ void PsramLogger::clear() {
   sample_count_ = 0;
   current_run_id_ = 0;
   walking_profile_ = walking_trial::Profile::None;
+  reverse_start_ = false;
   run_start_us_ = 0;
   run_current_mA_ = 0;
   run_pulse_width_ms_ = 0;
@@ -211,7 +212,8 @@ void PsramLogger::startRun(uint16_t run_id, uint64_t run_start_us, int16_t curre
                              uint16_t brake_max_ms, bool peak_adaptation_enabled,
                              bool energy_bridge_enabled, bool negative_probe_mode,
                              const upright_reference::Record& upright_reference,
-                             uint32_t negative_probe_batch_seed, walking_trial::Profile walking_profile) {
+                             uint32_t negative_probe_batch_seed, walking_trial::Profile walking_profile,
+                             bool reverse_start) {
   if (!ready_ || downloading_) return;
   sealed_ = false;
   sample_count_ = 0;
@@ -238,6 +240,7 @@ void PsramLogger::startRun(uint16_t run_id, uint64_t run_start_us, int16_t curre
   negative_probe_mode_ = negative_probe_mode;
   negative_probe_batch_seed_ = negative_probe_batch_seed;
   walking_profile_ = walking_profile;
+  reverse_start_ = reverse_start;
   run_upright_reference_ = upright_reference;
   run_lateral_cg_ = lateral_cg::Record{};
   run_adaptive_cg_ = lateral_cg::AdaptiveSnapshot{};
@@ -741,7 +744,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
       ? "positive_arrival_energy_request_same_as_zero_cross_motion;excess_coasts"
       : "energy_deficit_positive_same_as_zero_cross_roll_rate;negative_opposite_as_active_braking") + "\",";
   json += "\"normal_direction_sign_fix\":true,";
-  json += "\"start_kick_direction_changed\":false,";
+  json += "\"start_kick_direction_changed\":" + String(reverse_start_ ? "true," : "false,");
   json += "\"side_response_correction_enabled\":false,";
   json += "\"side_response_correction_source\":\"" + String(Config::ENERGY_CONTROL_AUTONOMOUS_SIDE_RESPONSE_CORRECTION_SOURCE) + "\",";
   json += "\"side_response_correction_model\":\"A_pred=A_free+g_side_base*Q;legacy_residual_disabled;historical_fit_coordinate=firmware_scaled_gyro_peak\",";
@@ -792,10 +795,15 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   json += "\"energy_control_autonomous_peak_policy\":\"posterior_MEKF_extremum_plus_3_returning_rate_samples;no_gyro_sign_only_peak;no_events_during_pulse;expected_side_only;no_peak_rate_or_amplitude_minimum\",";
   json += "\"energy_control_autonomous_target_peak_deg\":" + String(control_target_cdeg_ / 100.0f, 3) + ",";
   json += "\"energy_control_autonomous_target_choices_deg\":\"8.0,10.0,12.0\",";
-  json += "\"energy_control_autonomous_start_kick\":\"startup_only;configured_current_mA;100ms;command_direction=-1\",";
+  json += "\"energy_control_autonomous_start_kick\":\"startup_only;configured_current_mA;100ms;command_direction=" + String(startKickDirection()) + "\",";
+  if (event_energy) {
+    json += "\"energy_control_autonomous_start_direction\":\"" + String(reverse_start_ ? "reverse" : "normal") + "\",";
+    json += "\"energy_control_autonomous_start_kick_motor_cmd_mA\":" + String(startKickMotorCommandMa()) + ",";
+    json += "\"energy_control_autonomous_first_peak_seed\":\"outward_motion_either_side\",";
+  }
   json += "\"motor_driver_polarity\":" + String(Config::MOTOR_DRIVER_POLARITY) + ",";
   json += "\"normal_autonomous_motor_output_sign\":" + String(Config::ENERGY_CONTROL_AUTONOMOUS_NORMAL_OUTPUT_SIGN) + ",";
-  json += "\"motor_direction_semantics\":\"pulse_direction_and_q_command_direction_are_body_motion_logical;normal_autonomous_output_uses_mount_polarity_times_trial_sign;start_kick_unchanged;motor_cmd_mA_is_signed_current_sent_to_Roller485;roller_actual_current_mA_is_driver_readback\",";
+  json += "\"motor_direction_semantics\":\"pulse_direction_and_q_command_direction_are_body_motion_logical;normal_autonomous_output_uses_mount_polarity_times_trial_sign;strong_start_kick_command_current_mA_uses_driver_sign;motor_cmd_mA_is_signed_current_sent_to_Roller485;roller_actual_current_mA_is_driver_readback\",";
   json += "\"energy_control_autonomous_startup_pump\":false,";
   json += "\"energy_control_autonomous_peak_coordinate\":\"A=abs(pitch_mekf_measurement_relative_deg_at_posterior_extremum);work_mode_zero_is_MEKF_absolute_0;other_autonomous_saved_upright;no_delay_projection;no_output_scaling\",";
   json += "\"energy_control_autonomous_rate_coordinate\":\"(gy_dps-mekf_bias_y_dps)*mekf_gyro_y_scale;live_MEKF_bias;historical_Q1_rate_support_rescaled\",";

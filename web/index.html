@@ -12,6 +12,9 @@
   <p id="gait-turn" hidden></p>
   <p id="walking-start-pose" hidden>床に置いた機体の左右角（MEKF絶対角） <strong id="walking-start-pitch">—</strong><br><span class="muted">比較用の記録では、11月20日に9秒以上揺動が続いた6走の始動直前は＋0.46〜＋0.61°でした。開始前に自然に立った状態で読み取ってください。</span></p>
   <p id="work-description" class="muted">足角度と胴体の揺れから、次の支持へ移るための補助入力を決めます。</p>
+  <p id="walking-start-direction" hidden><label for="start-direction">始動方向</label>
+    <select id="start-direction" disabled><option value="normal" selected>通常始動（＋300 mA）</option><option value="reverse">逆始動（−300 mA）</option></select>
+  </p>
   <button id="work-start" type="button" disabled>歩行を開始（±8°・30秒）</button>
   <p id="work-start-status" class="muted" role="status" aria-live="polite">本体の開始条件を確認中…</p>
 </div>

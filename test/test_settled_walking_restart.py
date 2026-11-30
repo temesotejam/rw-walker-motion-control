@@ -1,4 +1,4 @@
-"""Exercise the settled restart runner, real signed dispatch and pulse-stop paths."""
+"""Exercise the startup A/B, first peak, settled restart and signed pulse-stop paths."""
 from pathlib import Path
 import csv
 import json
@@ -28,18 +28,32 @@ PREFIX = r'''
 #include "models/peak_error_adaptation.h"
 #include <cstdio>
 #include <cstdlib>
+using std::isfinite;
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"check failed at line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 static uint32_t clock_ms=0;
 uint32_t millis(){return clock_ms;} uint32_t micros(){return clock_ms*1000;}
 uint64_t esp_timer_get_time(){return micros();}
 enum class ExperimentState {RUNNING_BATCH_SWEEP,FINISHED,ESTOP,READY,START_SYNC,END_SYNC};
-enum class EnergyControlAutonomousPhase {ENERGY_CONTROL,HOLD,STRONG_START_KICK,WAIT_FIRST_PEAK,STOP};
+enum class EnergyControlAutonomousPhase {IDLE,ENERGY_CONTROL,HOLD,STRONG_START_KICK,WAIT_FIRST_PEAK,STOP};
 enum class EnergyControlAutonomousHalfCycleState {WAIT_ZERO_CROSS,PULSE_ACTIVE,WAIT_PEAK};
 namespace Config {
 constexpr int WALKING_TARGET8_MAX_PULSE_MS=150,ENERGY_CONTROL_AUTONOMOUS_MAX_PULSE_MS=100;
-constexpr int WALKING_TARGET8_MAX_CURRENT_MA=1200, ENERGY_CONTROL_AUTONOMOUS_NORMAL_OUTPUT_SIGN=-1,MOTOR_DRIVER_POLARITY=-1;
+constexpr int WALKING_TARGET8_MAX_CURRENT_MA=1200;
 constexpr float MODEL_VBAT_REFERENCE_V=7.5f;
+/* STARTUP_CONFIG */
 }
+struct PsramLogger {
+ struct EnergyControlAutonomousZeroCrossEvent {
+   int event_kind=0,phase=0,q_command_direction=0,physical_next_peak_side=0,reason=0;
+   int command_current_mA=0,vbat_mV=0,pulse_width_ms=0,zero_cross_time_ms=0,pulse_start_ms=0,pulse_end_ms=0;
+   float target_peak_deg=0;bool output_executed=false,valid=false;
+ } last_kick;
+ bool reverse_start_=false;int16_t run_current_mA_=300;
+ /* STARTUP_POLARITY */
+ bool energyControlAutonomousEventCapacityReached()const{return false;}
+ void markEnergyControlAutonomousEventOverflow(){}
+ void addEnergyControlAutonomousZeroCrossEvent(const EnergyControlAutonomousZeroCrossEvent& event){last_kick=event;}
+};
 struct Telemetry {
  bool current_valid=true,speed_valid=true;uint32_t current_sample_time_us=0,speed_sample_time_us=0;
  float speed_rpm=0;int consecutive_errors=0,error_raw=0,requested_current_mA=0,applied_current_mA=0,battery_mV=7540,actual_current_mA=0;
@@ -56,8 +70,16 @@ class ExperimentRunner {
    ExperimentState state=ExperimentState::RUNNING_BATCH_SWEEP;bool emergency_stop=false,pulse_active=false;
    uint16_t pulse_width_ms_setting=0,input_interval_ms=0;int pulse_direction=0,pulse_id=0,motor_cmd_mA=0;
    int current_mA_setting=0,beta_model_vbat_mV=7540,roller_actual_current_mA=0;
+   int roller_battery_mV=7540;float current_audit_q_target_mA_s=0,current_audit_q_pred_mA_s=0;
+   const char* last_error="";
  }status_;
  Bus bus;Imu sensor;Bus* roller_=&bus;Imu* imu_=&sensor;
+ PsramLogger logger;PsramLogger* logger_=&logger;
+ int16_t energy_control_autonomous_input_current_mA_=300;int8_t energy_control_autonomous_pending_next_side_=0;
+ bool event_energy=true;
+ /* PEAK_TRACKER_STATE */
+ int observed_peak=0;
+ bool recordEnergyControlAutonomousPeak(uint32_t,int8_t side,float,float){observed_peak=side;return true;}
  EnergyControlAutonomousPhase energy_control_autonomous_phase_=EnergyControlAutonomousPhase::ENERGY_CONTROL;
  EnergyControlAutonomousHalfCycleState energy_control_autonomous_half_cycle_state_=EnergyControlAutonomousHalfCycleState::WAIT_ZERO_CROSS;
  bool energy_control_autonomous_mode_=true,energy_control_autonomous_last_peak_valid_=true;
@@ -73,7 +95,7 @@ class ExperimentRunner {
  settled_walking_restart::Detector walking_restart_;wheel_cycle_guard::Controller wheel_cycle_guard_;
  settled_walking_restart::InwardReentry walking_reentry_;float walking_reentry_deceleration_=0;
  int8_t energy_control_autonomous_last_peak_side_=-1;uint32_t energy_control_autonomous_last_peak_ms_=1050;
- bool isEventEnergyProfile() const{return true;}
+ bool isEventEnergyProfile() const{return event_energy;}
  struct {void reset(){}}walking_arrival_feedback_;
  periodic_foot::Packet periodic_foot_packet_;uint32_t walking_restart_checked_packet_=0;
  struct {float angle_deg=1,rate_dps=0;} walking_fore_aft_last_;
@@ -84,7 +106,11 @@ class ExperimentRunner {
  uint32_t measurementTotalDurationMs()const{return 30000;}
  float predictCurrentGoalMa(int,float)const{return 325;}float predictRiseTauS(int)const{return .035f;}
  void updatePulseModelPrediction(){} template<class... T>void startTimingProbe(T...){}
- void resetEnergyControlAutonomousPeakTracker(bool){}void finishWalkingEnergyPulse(uint32_t,int){}
+ void resetEnergyControlAutonomousPeakTracker(bool);
+ void updateEnergyControlAutonomousPeakTracker(uint32_t,float,float);
+ void beginEnergyControlAutonomousStartKick(uint32_t);
+ bool beginEnergyControlAutonomousStartKickPulse(uint32_t,int8_t);
+ void finishWalkingEnergyPulse(uint32_t,int){}
  void stopMotor();void stopActivePulse(uint32_t);void updateEnergyControlAutonomousPulse(uint32_t);
  bool beginEnergyControlAutonomousPulse(uint32_t,uint32_t,int8_t,uint16_t,int16_t);
  bool serviceWalkingRestart(uint32_t,uint32_t,float,float,float);
@@ -104,6 +130,43 @@ class ExperimentRunner {
 
 TEST = r'''
 int main(){
+ for(bool reverse:{false,true}) {
+   ExperimentRunner r;r.logger.reverse_start_=reverse;
+   int side=reverse?-1:1;
+   clock_ms=0;r.beginEnergyControlAutonomousStartKick(0);
+   const auto& event=r.logger.last_kick;
+   CHECK(r.bus.writes==1 && r.bus.command==side*300 && r.status_.motor_cmd_mA==side*300);
+   CHECK(event.output_executed && event.command_current_mA==r.bus.command && event.q_command_direction==-side);
+   CHECK(r.predicted_signed_current_end_mA_*event.q_command_direction>0);
+   CHECK(event.physical_next_peak_side==side && event.pulse_width_ms==100);
+   clock_ms=99;r.updateEnergyControlAutonomousPulse(clock_ms);CHECK(r.bus.command==side*300);
+   clock_ms=100;r.updateEnergyControlAutonomousPulse(clock_ms);CHECK(r.bus.command==0 && !r.status_.pulse_active);
+   // An old-side lean returning toward zero is not the first extremum.
+   for(int i=0;i<4;i++)r.updateEnergyControlAutonomousPeakTracker(101+i,(-4+i)*side,side*10);
+   CHECK(!r.energy_control_autonomous_peak_tracker_started_ && !r.observed_peak);
+   r.updateEnergyControlAutonomousPeakTracker(105,side,0);
+   CHECK(!r.energy_control_autonomous_peak_tracker_started_);
+   r.updateEnergyControlAutonomousPeakTracker(106,2*side,20*side);
+   r.updateEnergyControlAutonomousPeakTracker(107,5*side,side);
+   r.updateEnergyControlAutonomousPeakTracker(108,4*side,-10*side);
+   r.updateEnergyControlAutonomousPeakTracker(109,3*side,-10*side);CHECK(!r.observed_peak);
+   r.updateEnergyControlAutonomousPeakTracker(110,2*side,-10*side);CHECK(r.observed_peak==side);
+   // A kick need not produce its intended excursion: retain the measured side.
+   r.resetEnergyControlAutonomousPeakTracker(true);r.observed_peak=0;
+   r.updateEnergyControlAutonomousPeakTracker(111,-4*side,-10*side);
+   for(int i=1;i<=3;i++)r.updateEnergyControlAutonomousPeakTracker(111+i,(-4+i)*side,10*side);
+   CHECK(r.observed_peak==-side);
+   ExperimentRunner veto;veto.logger.reverse_start_=reverse;veto.status_.emergency_stop=true;
+   veto.beginEnergyControlAutonomousStartKick(0);CHECK(!veto.logger.last_kick.output_executed && veto.bus.writes==0);
+   ExperimentRunner fail;fail.logger.reverse_start_=reverse;fail.bus.ack=false;fail.beginEnergyControlAutonomousStartKick(0);
+   CHECK(!fail.logger.last_kick.output_executed && fail.bus.command==0 && !fail.status_.pulse_active);
+ }
+ for(bool first:{false,true}) {
+   ExperimentRunner r;r.event_energy=!first;r.resetEnergyControlAutonomousPeakTracker(true);
+   r.energy_control_autonomous_half_cycle_state_=EnergyControlAutonomousHalfCycleState::WAIT_PEAK;
+   r.energy_control_autonomous_phase_=first?EnergyControlAutonomousPhase::WAIT_FIRST_PEAK:EnergyControlAutonomousPhase::ENERGY_CONTROL;
+   r.updateEnergyControlAutonomousPeakTracker(110,4,-10);CHECK(r.energy_control_autonomous_peak_tracker_started_);
+ }
  lateral_energy::CurrentTable table;table.prepare(.035f);
  CHECK(!std::isfinite(settled_walking_restart::excitationAtWidth(table,1,-2,-40,325,2))); // shortened below current reversal
  CHECK(!std::isfinite(settled_walking_restart::excitationAtWidth(table,-1,0,0,500,80))); // above fitted charge
@@ -203,12 +266,33 @@ int main(){
    }
  }
  ExperimentRunner end;end.seed(1);end.settle(1,29500,31000);CHECK(end.bus.writes==0);
+ std::puts("startup A/B: signed commands, 100 ms cutoff, outward first peak and vetoes PASS");
  std::puts("settled walk: signed command, real crossing + peak, timer/manual stop, bounded failed attempts and vetoes PASS");
 }
 '''
 
-source = PREFIX + method("bool ExperimentRunner::beginEnergyControlAutonomousPulse(",
-                         "bool ExperimentRunner::beginEnergyControlAutonomousStartKickPulse")
+def header_section(file, first, last, include_last=False):
+    content = (ROOT / "src" / file).read_text(encoding="utf8")
+    start = content.index(first)
+    end = content.index(last, start)
+    return content[start:end + (len(last) if include_last else 0)]
+
+
+kick_constants = ["ENERGY_CONTROL_AUTONOMOUS_" + name for name in (
+    "START_KICK_DIRECTION", "START_KICK_PULSE_MS", "NORMAL_OUTPUT_SIGN", "PEAK_CONFIRM_SAMPLES",
+    "REASON_ESTOP_OR_STATE", "REASON_ROLLER_NOT_READY", "REASON_CURRENT_WRITE_FAILED",
+    "REASON_STRONG_START_KICK_EXECUTED")] + ["MOTOR_DRIVER_POLARITY"]
+config = (ROOT / "src/config.h").read_text(encoding="utf8").splitlines()
+source = PREFIX.replace("/* STARTUP_CONFIG */", "\n".join(
+    next(line for line in config if f" {key} =" in line) for key in kick_constants))
+source = source.replace("/* STARTUP_POLARITY */", header_section(
+    "psram_logger.h", "  int8_t startKickDirection()", "  void recordMeasurementStartAngle"))
+source = source.replace("/* PEAK_TRACKER_STATE */", header_section(
+    "experiment_runner.h", "  bool energy_control_autonomous_peak_tracker_enabled_",
+    "energy_control_autonomous_candidate_peak_ms_ = 0;", include_last=True))
+source += method("void ExperimentRunner::resetEnergyControlAutonomousPeakTracker(", "float ExperimentRunner::energyControlPotentialJ(")
+source += method("void ExperimentRunner::updateEnergyControlAutonomousPeakTracker(", "void ExperimentRunner::selectPositiveCurrentBatch(")
+source += method("bool ExperimentRunner::beginEnergyControlAutonomousPulse(", "void ExperimentRunner::updateEnergyControlAutonomousPulse(")
 source += method("void ExperimentRunner::updateEnergyControlAutonomousPulse(", "#if defined(FOOT_SUPPORT_ASSIST)")
 source += method("void ExperimentRunner::stopActivePulse(", "float ExperimentRunner::predictedChargeMaS")
 source += method("void ExperimentRunner::stopMotor()", "void ExperimentRunner::setSyncLed")

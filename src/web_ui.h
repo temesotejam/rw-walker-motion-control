@@ -34,7 +34,7 @@ class WebUi {
 #if defined(FOOT_HISTOGRAM_V32) && FOOT_HISTOGRAM_V32
   void cameraLatency();
 #endif
-  void command(RunControlWorker::Command);
+  void command(RunControlWorker::Command, bool reverse_start = false);
   void manifest();
   void confirmExport();
   bool reserveChunkBuffer();
@@ -73,6 +73,7 @@ class WebUi {
   bool start_peak_adaptation_enabled_ = true;
   bool start_energy_bridge_enabled_ = true;
   bool start_negative_probe_mode_ = false;
+  bool start_reverse_ = false;
   float start_target_deg_ = Config::ENERGY_CONTROL_AUTONOMOUS_DEFAULT_TARGET_PEAK_DEG;
   bool start_submitted_ = false, cancel_sent_ = false;
 };

@@ -42,10 +42,13 @@ public:
   bool energy_bridge_enabled_=false, negative_probe_mode_=false;
   uint16_t energy_control_autonomous_brake_max_ms_=0;
   float energy_control_autonomous_target_peak_deg_=0, energy_control_autonomous_input_peak_percent_=0;
-  void beginStartSync(uint32_t,Profile profile){logger.profile=profile;}
+  int16_t energy_control_autonomous_input_current_mA_=0;
+  bool started_reverse=false;
+  struct {const char* last_error="";} status_;
+  void beginStartSync(uint32_t,Profile profile,bool reverse_start){logger.profile=profile; started_reverse=reverse_start;}
 ''' + section('experiment_runner.h','  bool carryHistoryTrialSelected()', '  bool setEnergyControlAutonomousTarget(') + section('experiment_runner.h','  bool wheelWorkMode()', '  bool negativeProbeBatchMode()') + '''
-  bool startAccepted() {
-''' + section('experiment_runner.cpp','  const auto profile=walking_trial::forRun(', '\nbool ExperimentRunner::startQIdentCapture') + '''
+  bool startAccepted(bool reverse_start) {
+''' + section('experiment_runner.cpp','  const auto profile=walking_trial::forRun(', '  passive_capture_mode_ = false;') + section('experiment_runner.cpp','  beginStartSync(millis(),profile,reverse_start);', '\nbool ExperimentRunner::startQIdentCapture') + '''
 };
 struct Model : std::string {
   using std::string::string;
@@ -55,10 +58,12 @@ struct Server {
   int status=0;
   void send(int code,const char*,const char*) {status=code;}
 };
-static void post(Queue& queue,Server* server_,const Model& model,float target=8,int current=300) {
+static void post(Queue& queue,Server* server_,const Model& model,float target_deg=8,int current=300,bool reverse_start=false) {
+  const float input_peak_percent=0;
 ''' + section('web_ui.cpp','  if (model.startsWith("work_control_"))', '  if (cmd == RunControlWorker::Command::Start && !work_start_policy') + '''
+''' + section('web_ui.cpp','    if (reverse_start && walking_trial::forRun(', '    if (work_control && brake_max_ms!=40)') + '''
   assert(work_control);
-  server_->status=queue.request(Queue::Command::Start,target,0,current,40,false,true,false)?202:409;
+  server_->status=queue.request(Queue::Command::Start,target_deg,0,current,40,false,true,false,reverse_start)?202:409;
 }
 int main(){
   Queue q;
@@ -69,17 +74,21 @@ int main(){
     post(q,&http,retired);
     assert(http.status==400 && q.takeCommand()==Queue::Command::None);
   }
-  for(const float target : {8.f, 10.f, 12.f, 8.f}){
-    post(q,&http,"work_control",target);
+  for(bool reverse : {false,true,false}) for(const float target : {8.f, 10.f, 12.f}){
+    post(q,&http,"work_control",target,300,reverse);
+    if(reverse && (!WALKING_EVENT_ENERGY || target!=8)){
+      assert(http.status==400 && q.takeCommand()==Queue::Command::None);
+      continue;
+    }
     assert(http.status==202);
-    post(q,&http,"work_control",target);
+    post(q,&http,"work_control",target,300,false);
     assert(http.status==409);
-    int16_t current;bool adapt;
+    bool adapt,queued_reverse=!reverse;
     assert(q.takeCommand(&r.energy_control_autonomous_target_peak_deg_,&r.energy_control_autonomous_input_peak_percent_,
-                &current,&r.energy_control_autonomous_brake_max_ms_,&adapt,&r.energy_bridge_enabled_,
-                &r.negative_probe_mode_)==Queue::Command::Start);
-    assert(current==300 && !adapt && r.energy_control_autonomous_target_peak_deg_==target);
-    assert(r.startAccepted());
+                &r.energy_control_autonomous_input_current_mA_,&r.energy_control_autonomous_brake_max_ms_,&adapt,&r.energy_bridge_enabled_,
+                &r.negative_probe_mode_,&queued_reverse)==Queue::Command::Start);
+    assert(r.energy_control_autonomous_input_current_mA_==300 && !adapt && r.energy_control_autonomous_target_peak_deg_==target);
+    assert(queued_reverse==reverse && r.startAccepted(queued_reverse) && r.started_reverse==reverse);
     const auto measured=r.logger.walkingTrialProfile();
     if(target==8 && WALKING_SMALL_STEP_AB) {
 #if WALKING_RETURN_HISTORY
