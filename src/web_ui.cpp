@@ -28,7 +28,8 @@ static String gaitTurnField(const RunControlSnapshot& snapshot) {
   const auto& turn = snapshot.gait_turn;
   if (!turn.enabled) return String();
   const auto& last = turn.latest;
-  return String(",\"gait_turn\":{\"end_ms\":") + String(last.end_ms) +
+  return String(",\"gait_turn\":{\"start_ms\":") + String(last.start_ms) +
+      ",\"mid_ms\":" + String(last.mid_ms) + ",\"end_ms\":" + String(last.end_ms) +
       ",\"reason\":\"" + gait_turn::reasonName(last.reason) + "\",\"left_deg\":" + num(last.left_deg) +
       ",\"right_deg\":" + num(last.right_deg) + ",\"yaw_delta_deg\":" + num(last.yaw_delta_deg) +
       ",\"pair_yaw_delta_deg\":" + num(last.pair_yaw_delta_deg) +

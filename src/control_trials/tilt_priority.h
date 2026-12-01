@@ -159,7 +159,8 @@ class Controller {
     } else { last_coast_ms_=0;last_coast_side_=0; }
   }
 
-  __attribute__((noinline)) void peak(int8_t side,uint32_t ms,float angle) {
+  static constexpr float kPitchWalkingStageCeilingDeg=5.5f;
+  __attribute__((noinline)) void peak(int8_t side,uint32_t ms,float angle,float stage_ceiling=8.f) {
     if((side!=1 && side!=-1)||!ms||!std::isfinite(angle)||angle<0.f)return;
     History& h=history_[index(side)];
     if(h.peak_ms && ms<=h.peak_ms)return;
@@ -187,9 +188,8 @@ class Controller {
     last_pair_side_=side;
     const unsigned bit=side>0?2u:1u;
     pair_mask_|=bit;
-    // A consistently weak but valid oscillation must not trap startup below
-    // the requested goal. Raise the stage after two complete observed cycles
-    // even if the measured peak is low; a large overshoot holds the stage.
+    // Advance on completed rocking cycles. Pitch walking levels off at
+    // the small-stride target even if both feet are releasing well.
     if(angle>target_deg_+1.5f)pair_good_=false;
     if(pair_mask_==3u) {
       // Side-cap exploration must not run away while the two rocking peaks
@@ -220,7 +220,7 @@ class Controller {
       if(recovery_locked_)for(auto& h:history_)if(h.evidence==4)h.evidence=3;
       updateWidth(history_[0]);updateWidth(history_[1]);
       if(pair_good_)++good_pairs_;else good_pairs_=0;
-      if(good_pairs_>=2) {target_deg_=std::fmin(8.f,target_deg_+.5f);good_pairs_=0;}
+      if(good_pairs_>=2) {target_deg_=std::fmin(stage_ceiling,target_deg_+.5f);good_pairs_=0;}
       pair_mask_=0;pair_good_=true;
     }
   }

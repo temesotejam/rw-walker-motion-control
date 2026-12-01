@@ -18,6 +18,7 @@
 #include <iostream>
 using std::isfinite;
 namespace Config {
+constexpr int8_t ENERGY_CONTROL_AUTONOMOUS_START_KICK_DIRECTION=-1;
 constexpr uint16_t ENERGY_CONTROL_AUTONOMOUS_MAX_PULSE_MS=100;
 constexpr int16_t WALKING_TARGET8_MAX_CURRENT_MA=1200,ENERGY_CONTROL_AUTONOMOUS_NORMAL_OUTPUT_SIGN=1,MOTOR_DRIVER_POLARITY=1;
 constexpr float MODEL_VBAT_REFERENCE_V=7.5f;
@@ -73,7 +74,9 @@ struct Roller {
 struct Resettable {int resets=0;void reset(){++resets;}void interrupt(){++resets;}};
 struct Adaptive {bool broken=false;void breakPair(){broken=true;}};
 enum class EnergyControlAutonomousHalfCycleState {WAIT_PEAK,WAIT_ZERO_CROSS,PULSE_ACTIVE};
-struct Logger {unsigned events=0;PsramLogger::EnergyControlAutonomousZeroCrossEvent last;void addEnergyControlAutonomousZeroCrossEvent(const PsramLogger::EnergyControlAutonomousZeroCrossEvent& e){++events;last=e;}};
+struct Logger {int8_t kick_direction=Config::ENERGY_CONTROL_AUTONOMOUS_START_KICK_DIRECTION;
+ int8_t startKickDirection()const{return kick_direction;}
+ unsigned events=0;PsramLogger::EnergyControlAutonomousZeroCrossEvent last;void addEnergyControlAutonomousZeroCrossEvent(const PsramLogger::EnergyControlAutonomousZeroCrossEvent& e){++events;last=e;}};
 enum class EnergyControlAutonomousPhase {ENERGY_CONTROL,HOLD,STOP,STRONG_START_KICK,WAIT_FIRST_PEAK};
 class ExperimentRunner {public:
  uint32_t energy_control_autonomous_previous_detector_test_ms_=1198;

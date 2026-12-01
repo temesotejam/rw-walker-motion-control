@@ -366,6 +366,46 @@ static void camera(ExperimentRunner& r,unsigned t,float left,float right,bool va
  f.left_detected=f.right_detected=valid;f.left_deg=left;f.right_deg=right;
  r.walking_foot_at_return_.observe(f,r.status_.run_id);
 }
+static void smallStrideStage() {
+ enum class Trial { Normal, Quick, CameraGap, Reverse, OtherProfile, Interrupted };
+ for(auto trial:{Trial::Normal,Trial::Quick,Trial::CameraGap,Trial::Reverse,Trial::OtherProfile,Trial::Interrupted}) {
+  ExperimentRunner r;ready19(r);
+  auto& tilt=r.tilt_priority_;tilt.reset();
+  r.event_energy=trial!=Trial::OtherProfile;
+  if(trial==Trial::Reverse)r.log_obj.kick_direction=-Config::ENERGY_CONTROL_AUTONOMOUS_START_KICK_DIRECTION;
+  PsramLogger::EnergyControlAutonomousPeakEvent peak{};
+  clock19(r,1000);r.notifyPositiveLeftPeak(-1,1000,4.5f,peak);
+  const unsigned interval=trial==Trial::Quick?280:400;
+  for(unsigned half=0;half<36;++half) {
+   const unsigned zero=1200+half*interval, apex=zero+interval/2;
+   const int side=half%2?-1:1;
+   const bool coast=half%3==0;
+   tilt_priority::Choice choice;
+   choice.selected=true;choice.coast=coast;choice.current_ma=coast?0:1200;
+   choice.direction=side;choice.width_ms=coast?0:40;choice.target_deg=tilt.target();
+   tilt.crossing(side,zero);
+   tilt.confirm(side,zero,choice,trial!=Trial::Interrupted || half>=8);
+   camera(r,apex-25,side>0?1.5f:0,side<0?3.6f:0,trial!=Trial::CameraGap);
+   clock19(r,apex);r.notifyPositiveLeftPeak(side,apex,tilt.target(),peak);
+   const unsigned accepted=trial==Trial::Interrupted?(half<8?0:half-7):half+1;
+   const float ceiling=trial==Trial::OtherProfile?8.f:5.5f;
+   assert(tilt.target()==std::fmin(ceiling,4.5f+.5f*(accepted/4)));
+  }
+  tilt.reset();assert(tilt.target()==4.5f);
+ }
+}
+static void returnCarryBounds() {
+ gait_turn_energy::FootAtReturnZero::Sample left,right;
+ left.command_ms=400;left.end_ms=440;left.width_ms=40;left.peak_ms=600;left.ms=800;left.excursion_deg=1.f;
+ right.command_ms=800;right.end_ms=840;right.width_ms=40;right.peak_ms=1000;right.ms=1200;
+ right.rate_dps=25;right.elapsed_work_j=200.e-6f;
+ auto carryWork=[&](float rate){return gait_turn_energy::returnCarryWork(right,left,1000,1400,4.2f,7.f,rate);};
+ assert(near(carryWork(20),200.e-6f) && carryWork(40)<carryWork(25) && carryWork(100)==0);
+ assert(gait_turn_energy::returnCarryWork(right,left,1001,1400,4.2f,7.f,25)==0);
+ assert(gait_turn_energy::returnCarryWork(right,left,1000,1400,7.f,4.2f,25)==0);
+ left.width_ms=0;assert(carryWork(25)==0);left.width_ms=40;
+ right.elapsed_work_j=NAN;assert(carryWork(25)==0);
+}
 static void previousFoot(ExperimentRunner& r,int side,ReturnCase mode,float rate,float work) {
  if(mode==ReturnCase::NoCamera) return;
  auto& h=r.walking_foot_at_return_;
@@ -598,12 +638,27 @@ static void footEnergyResponse(){
  }
  std::cout<<"bilateral return-ZERO angle feedback, recoil, fresh exposure pair, guarded work and positive assisted pulse PASS\n";
 }
+static void seedExcursionStage(tilt_priority::Controller& tilt) {
+ tilt.reset();tilt.peak(-1,1,4.5f);
+ for(unsigned n=0;n<8;++n) {
+   const int side=n%2?-1:1;const unsigned t=20+n*125;
+   tilt_priority::Choice coast;coast.selected=coast.coast=true;coast.direction=side;coast.target_deg=tilt.target();
+   tilt.crossing(side,t);tilt.confirm(side,t,coast,true);tilt.peak(side,t+100,coast.target_deg);
+ }
+ assert(tilt.target()==5.5f);
+}
 static void earlyLeftRelease() {
- for (bool second:{false,true}) for (int variant=0;variant<15;++variant) {
+ for (bool second:{false,true}) for (int variant=0;variant<19;++variant) {
   const unsigned now=second?17802:22003, departure=second?17672:21858;
   const unsigned prior=second?17336:21500, previous_zero=second?17186:21357, return_zero=second?17466:21653;
   const float peak=second?2.41554f:3.34193f;
   ExperimentRunner r;ready19(r,peak,second?7.66841f:7.55629f);r.event_energy=true;
+  if(variant>=15) {
+    // Repeat the same energy decision at the first stage guarded by both feet.
+    seedExcursionStage(r.tilt_priority_);
+    if(variant==16)r.log_obj.kick_direction=-Config::ENERGY_CONTROL_AUTONOMOUS_START_KICK_DIRECTION;
+    if(variant==17)r.energy_control_autonomous_last_peak_amplitude_deg_=peak+.5f;
+  }
   clock19(r,now);
   r.walking_half_cycle_budget_.reset();assert(r.walking_half_cycle_budget_.sourcePeak(departure,-1));
   r.energy_control_autonomous_last_peak_side_=-1;r.energy_control_autonomous_last_peak_ms_=departure;
@@ -620,6 +675,10 @@ static void earlyLeftRelease() {
   const float prior_rate=second?18.2484f:26.9991f;
   feet.commanded(1,previous_zero,prior_rate,145.e-6f,42);
   if(variant!=3)feet.completed(1,previous_zero,previous_zero+3,previous_zero+45);
+  if(variant>=15) {
+    for(unsigned t=previous_zero;t<return_zero-35;t+=20)
+      camera(r,t,t>=previous_zero+40 && t<=previous_zero+100?(variant==18?2.f:1.056f):0.f,3.f);
+  }
   camera(r,prior-10,.3f,3.f);camera(r,prior+10,.3f,3.f);
   camera(r,return_zero-10,.1f,4.f);feet.crossing(-1,return_zero,prior);camera(r,return_zero+10,.1f,4.f);
   camera(r,now-40,-.2f,6.f);
@@ -652,7 +711,7 @@ static void earlyLeftRelease() {
   if(variant==6){assert(!a.executed && !a.left_release_floor_j);continue;}
   assert(a.executed && r.roller_obj.last_command==1200 && near(a.return_work_j,original));
   assert(a.guarded_ms+a.main_reserve_ms<=80 && a.guarded_ms>0);
-  if(variant==0 || variant==4 || variant==9 || variant==10 || variant==11){
+  if(variant==0 || variant==4 || variant==9 || variant==10 || variant==11 || variant==15){
     const auto& g=r.lateral_energy_geometry_;
     const float k=walking_energy_policy::passiveCoefficients(1).omega2_j*
         lateral_energy::kRadPerDeg*lateral_energy::kRadPerDeg;
@@ -662,6 +721,11 @@ static void earlyLeftRelease() {
     assert(a.decision.request_j>=original && a.decision.request_j<=std::fmax(original,a.left_release_floor_j));
     if(variant==9)assert(a.guarded_ms<=12);
     if(variant==4)assert(a.guarded_ms==a.previous_aid_width_ms && near(a.decision.request_j,original));
+    if(variant==15) {
+      assert(a.guarded_ms>a.previous_aid_width_ms && a.main_reserve_ms>=32);
+      std::cout<<"5.5-degree stage, left release at "<<now<<" ms: "<<a.previous_aid_width_ms
+               <<" -> "<<a.guarded_ms<<" ms, main reserve "<<a.main_reserve_ms<<" ms\n";
+    }
     if(!variant){
       assert(a.guarded_ms==(second?48:44) && a.previous_aid_width_ms==(second?19:4));
       assert(a.main_reserve_ms>=32 && near(a.decision.request_j,a.left_release_floor_j));
@@ -698,12 +762,19 @@ static void earlyLeftRelease() {
   }
  }
 }
-static void excursionAtPhysicalZero() {
+enum class CarryTrial { None, LimitTrim, Restore, TimingCap, AlreadySwinging, Coast, WriteFailure };
+static void excursionAtPhysicalZero(CarryTrial carry=CarryTrial::None) {
  for(int side:{1,-1})for(int mode=0;mode<19;++mode) {
+  const bool testing_carry=carry!=CarryTrial::None;
+  if(testing_carry && (side!=-1 || mode!=0))continue;
   if ((mode==12 && side<0) || (mode>=13 && side>0))continue;
   const float own_peak=mode==12?4.65f:mode==13?5.05f:side>0?3.f:7.f;
-  const float elapsed_work=mode==12?25.e-6f:mode==13?350.e-6f:170.e-6f;
+  float elapsed_work=mode==12?25.e-6f:mode==13?350.e-6f:170.e-6f;
   ExperimentRunner r;ready19(r,own_peak,5.2f);r.event_energy=true;r.simulated_goal_ma=325;
+  if(testing_carry) {
+    seedExcursionStage(r.tilt_priority_);
+    elapsed_work=carry==CarryTrial::LimitTrim?120.e-6f:carry==CarryTrial::TimingCap?280.e-6f:200.e-6f;
+  }
   clock19(r,1200);confirmed_right_weak(r);
   r.gyro_heading_diagnostic_.start(0,0,-1,mock_us-(mode==7?50000:1000),true,true);
   auto& cycle=r.gait_turn_run_.value.latest;
@@ -726,7 +797,10 @@ static void excursionAtPhysicalZero() {
   // Repeated exposures at the peak establish the second-highest. A single
   // six-degree left-camera spike must never become the measured swing.
   for(unsigned t=75;t<=1175;t+=25) {
-    if(t==100) {feet.commanded(-side,100,26,150.e-6f,40);feet.completed(-side,100,100,140,153.e-6f);}
+    if(t==100) {
+      if(carry==CarryTrial::Coast)feet.commanded(-side,100,26,0,0);
+      else {feet.commanded(-side,100,26,150.e-6f,40);feet.completed(-side,100,100,140,153.e-6f);}
+    }
     if(t==400) {feet.crossing(side,400,250);feet.commanded(side,400,25,120.e-6f,45);
                 if(mode!=5)feet.completed(side,400,400,445,elapsed_work);}
     if(t==800) {
@@ -735,7 +809,8 @@ static void excursionAtPhysicalZero() {
     }
     if(mode==18 && t>=800 && t!=850 && t!=925 && t!=1000 && t!=1075 && t!=1150)continue;
     const bool high=(t>=230 && t<=280)||(t>=600 && t<=690)||(t>=950 && t<=1075);
-    const float left=((t<400 && mode!=10) || (t>=950 && mode!=14)) && side<0?1.3f:.8f;
+    const float left=carry==CarryTrial::AlreadySwinging?1.6f:
+        ((t<400 && mode!=10) || (t>=950 && mode!=14)) && side<0?1.3f:.8f;
     camera(r,t,t==625?6.f:high?left:0.f,high?6.f:0.f,
            (mode!=4 || t<515 || t>655) && (mode!=16 || t<900 || t>975));
   }
@@ -745,9 +820,33 @@ static void excursionAtPhysicalZero() {
   p.left.measured=p.left.estimated=.2f;p.right.measured=p.right.estimated=5.9f;
   if(mode==8)p.left.estimated=NAN;
   if(mode==11)r.wheel_cycle_guard_.limit(-side,side*900.f,true,950,60);
-  if(mode==6)r.roller_obj.write_ok=false;
+  if(mode==6 || carry==CarryTrial::WriteFailure)r.roller_obj.write_ok=false;
   main19(r,1200,side*27.f);
   const auto a=r.walking_energy_audit_[0];
+  if(testing_carry) {
+    // The incoming strong-side speed was 25 deg/s then and 27 deg/s now.
+    const float floor=elapsed_work-.11e-6f*(27.f*27.f-25.f*25.f)/gait_turn_energy::kStrongPeakGain;
+    if(carry==CarryTrial::Coast || carry==CarryTrial::AlreadySwinging) {
+      assert(a.excursion_choice!=5 && a.excursion_request_j<floor);
+    } else {
+      assert(near(a.excursion_request_j,floor));
+      if(carry==CarryTrial::LimitTrim) {
+        assert(a.excursion_choice==1 && a.guarded_ms<a.excursion_ceiling_ms);
+        assert(a.decision.predicted_work_j>=floor && a.decision.predicted_work_j<a.excursion_available_j);
+      } else {
+        assert(a.excursion_choice==5 && a.guarded_ms>a.excursion_ceiling_ms && a.guarded_ms<=70);
+        if(carry==CarryTrial::TimingCap)assert(a.guarded_ms==70 && a.decision.predicted_work_j<floor);
+        else assert(a.decision.predicted_work_j>=floor);
+      }
+    }
+    assert(a.executed==(carry!=CarryTrial::WriteFailure) && ledger.mainUsed()==a.executed);
+    if(a.executed) {
+      assert(r.roller_obj.last_command==-1200 && r.status_.pulse_active);
+      clock19(r,a.output_start_ms+a.guarded_ms);r.updateEnergyControlAutonomousPulse(mock_ms);
+      assert(!r.status_.pulse_active && ledger.spentMs()==a.guarded_ms);
+    }
+    continue;
+  }
   if((mode>=2 && mode<=5) || mode==7 || mode==8) {
     assert(!std::isfinite(a.excursion_target_deg));continue;
   }
@@ -1011,9 +1110,13 @@ int main(){
 #if WALKING_TURN_OBSERVER
  returnCostResponse();
  footEnergyResponse();
+ smallStrideStage();
+ returnCarryBounds();
  transferredRightWork();
  earlyLeftRelease();
  excursionAtPhysicalZero();
+ for(auto trial:{CarryTrial::LimitTrim,CarryTrial::Restore,CarryTrial::TimingCap,CarryTrial::AlreadySwinging,
+                 CarryTrial::Coast,CarryTrial::WriteFailure})excursionAtPhysicalZero(trial);
  cycleYawWork();
  yawEnergyResponse();
  recordedReturnCost();

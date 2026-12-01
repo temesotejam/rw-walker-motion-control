@@ -107,7 +107,10 @@ function supportTransferTrial(s) {
   return /^walking-support-transfer-v39(?:-|$)/.test(s?.diagnostic_build_id || '');
 }
 function footTargetWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-5])-start1$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
+}
+function pitchWalking(s = latest) {
+  return s?.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase6-start1';
 }
 function selectableStartDirection(s = latest) {
   return footTargetWalking(s) || s?.diagnostic_build_id === 'walking-support-transfer-v39-walk8-energy9-start1';
@@ -182,13 +185,14 @@ function controls() {
   $('walking-start-direction').hidden = !selectableStartDirection();
   $('start-direction').disabled = $('walking-start-direction').hidden || $('work-start').disabled;
   if ($('walking-start-direction').hidden) $('start-direction').value = 'normal';
-  $('work-start-status').textContent = offlineMode ? '本体の測定状態を確認しています。' : !fresh ? '±8°を開始できません：本体との通信を確認してください。' :
-    latest.running ? '±8°を開始できません：測定中です。' :
-    busy || transferRunning ? '±8°を開始できません：処理の完了を待っています。' :
-    latest.export_phase !== 'empty' ? '±8°を開始できません：ログ保存後に「次の測定へ」進んでください。' :
-    latest.upright_reference?.capturing ? '±8°を開始できません：基準姿勢を取得中です。' :
-    !latest.ready ? '±8°を開始できません：IMUとモータの準備を待っています。' :
-    latest.foot_control_required && !latest.foot_control_ready ? '±8°を開始できません：' + footStartBlockReason(latest) :
+  const blocked = (pitchWalking() ? '歩行' : '±8°') + 'を開始できません：';
+  $('work-start-status').textContent = offlineMode ? '本体の測定状態を確認しています。' : !fresh ? blocked + '本体との通信を確認してください。' :
+    latest.running ? blocked + '測定中です。' :
+    busy || transferRunning ? blocked + '処理の完了を待っています。' :
+    latest.export_phase !== 'empty' ? blocked + 'ログ保存後に「次の測定へ」進んでください。' :
+    latest.upright_reference?.capturing ? blocked + '基準姿勢を取得中です。' :
+    !latest.ready ? blocked + 'IMUとモータの準備を待っています。' :
+    latest.foot_control_required && !latest.foot_control_ready ? blocked + footStartBlockReason(latest) :
     singleWalkingBuild() ? '歩行を開始できます。機体を床に置いて静止させてください。' :
     walkingFootFastTrial(latest) ? '±8°の開始条件を満たしました。最初はモータを開始せず、足角度と画像の更新を確認してください。' :
     '±8°を開始できます。機体と足を静止させてボタンを押してください。';
@@ -244,6 +248,7 @@ function renderOffline() {
   $('state').textContent = 'Web休止中';
   $('run-target').textContent = requestedTargetDeg === null
     ? '目標角度はWeb復帰後に確認します。'
+    : walking && pitchWalking() ? 'ピッチ歩行 · 胴体の目標振幅は最大5.5°'
     : walking ? `目標角度：±${requestedTargetDeg}°` : `目標角度：${requestedTargetDeg}°（ZEROクロスで入力時間を計算）`;
   $('run-percent').textContent = requestedInputPercent === null
     ? '通常入力はZEROクロスで行います。'
@@ -316,12 +321,15 @@ function renderGaitTurn(turn) {
   else summary = '継続した旋回は未確認';
   const measurements = Number.isFinite(turn.left_deg) && Number.isFinite(turn.right_deg)
     ? `　前振れ 左${format(turn.left_deg, 1)}°／右${format(turn.right_deg, 1)}°` : '';
+  const tempo = Number.isFinite(turn.start_ms) && turn.start_ms > 0 &&
+    turn.start_ms < turn.mid_ms && turn.mid_ms < turn.end_ms && turn.reason !== 'phase'
+    ? `　揺動テンポ ${format(2000 / (turn.end_ms - turn.start_ms), 2)} 半周期/秒` : '';
   const heading = Number.isFinite(turn.pair_yaw_delta_deg)
     ? `　2周期の相対方位変化 ${format(turn.pair_yaw_delta_deg, 1)}°`
     : Number.isFinite(turn.yaw_delta_deg) ? `　1周期の相対方位変化 ${format(turn.yaw_delta_deg, 1)}°` : '';
   const previous = !confirmedNow && turn.confirmed_ms > 0 && Math.abs(turn.confirmed_side) === 1
     ? `　前回の旋回確認 ${time(turn.confirmed_ms)}（${side(turn.confirmed_side)}の前振れ小）` : '';
-  line.textContent = `測定${time(turn.end_ms)}の周期　${summary}${measurements}${heading}${previous}`;
+  line.textContent = `測定${time(turn.end_ms)}の周期　${summary}${measurements}${tempo}${heading}${previous}`;
 }
 const format = (n, digits = 2) => Number.isFinite(n) ? n.toFixed(digits) : '—';
 function drawMarkers(f) {
@@ -371,7 +379,9 @@ function render(s) {
   renderGaitTurn(s.gait_turn);
   if (singleWalkingBuild(s)) {
     $('work-title').textContent = '歩行のエネルギー制御';
-    $('work-description').textContent = s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase5-start1'
+    $('work-description').textContent = pitchWalking(s)
+      ? '小歩幅のピッチ歩行を30秒測定します。開始前に左右の足を前後にそろえてください。胴体の目標振幅は5.5°を上限とし、機体の揺れに合わせて通電します。'
+      : s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase5-start1'
       ? '始動前に足を前後にそろえてください。左右の足の振れ幅を目標にし、両足の動きを観測できた周期から胴体の傾きと必要なホイール仕事を決めます。測定は30秒です。'
       : s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase4-start1'
       ? '開始前に左右の足を前後にそろえてください。左足を振るための傾きが不足し、足角差から減速の増加を予測したときは、胴体が中央に戻る途中で仕事を加えます。左右の揺れの目標は±8°、測定は30秒です。'
@@ -473,7 +483,8 @@ function render(s) {
       : `今回の入力：ZEROクロスで${s.input_current_mA} mA、入力時間は可変`
     : '通常入力はZEROクロスで行います。';
   $('run-target').textContent = s.running || terminal
-    ? `今回の目標角度：${format(s.target_deg, 0)}°`
+    ? pitchWalking(s) && s.energy_model === 'work_control' && s.target_deg === 8
+      ? 'ピッチ歩行 · 胴体の目標振幅は最大5.5°' : `今回の目標角度：${format(s.target_deg, 0)}°`
     : '目標角度は測定開始時に確定します。';
   $('run-brake').textContent = (s.running || terminal) && walkingEnergyTrial(s) && s.target_deg === 8 && s.energy_model === 'work_control'
     ? walkingTransferTrial(s) ? '今回の入力時間：救済と主入力を合わせて半周期80ms以内。保護後の残不足も記録します。' : '今回の入力時間：主入力・救済とも最大80ms。保護後の残不足も記録します。'
@@ -500,7 +511,8 @@ function render(s) {
   $('right').textContent = f.right_valid && (!stale || terminal) ? format(f.right_deg) + '°' : '—';
   $('left').textContent = f.left_valid && (!stale || terminal) ? format(f.left_deg) + '°' : '—';
   $('fps').textContent = terminal ? '停止中' : `${format(stale ? 0 : f.fps, 1)} / ${format(f.target_fps ?? 15,0)} fps`;
-  $('foot-status').textContent = `足角度（${s.foot_control_required ? '8°試験の制御に使用' : '任意'}） · ${f.zero_ready ? 'ゼロ点確定' : 'ゼロ点未確定（' + (f.zero_samples ?? 0) + '枚）'} · 記録${f.frames ?? 0}枚 · 画像取得失敗${f.failures ?? 0}回` +
+  const footUse = pitchWalking(s) ? 'ピッチ歩行の制御に使用' : '8°試験の制御に使用';
+  $('foot-status').textContent = `足角度（${s.foot_control_required ? footUse : '任意'}） · ${f.zero_ready ? 'ゼロ点確定' : 'ゼロ点未確定（' + (f.zero_samples ?? 0) + '枚）'} · 記録${f.frames ?? 0}枚 · 画像取得失敗${f.failures ?? 0}回` +
     footIssues(f, stale, terminal) + (walkingFootFastTrial(s) ? footFastTiming(f, stale, terminal) : '');
   if (s.foot_periodic) $('foot-status').textContent += ' · ' + periodicFootText(s.foot_periodic);
   const reference = s.upright_reference;

@@ -402,7 +402,10 @@ def compare_floor_tracks(pairs, files):
             if start is None or end is None:
                 continue
             dx, dy = end - start
+            duration_s = (r['end_ms'] - r['start_ms']) / 1000
             checked.append(dict(start_ms=r['start_ms'], end_ms=r['end_ms'], dx_mm=float(dx), dy_mm=float(dy),
+                                half_cycles_per_s=2/duration_s, camera_advance_mm_per_half_cycle=float(dy)/2,
+                                camera_forward_mm_per_s=float(dy)/duration_s,
                                 left_deg=r['left'], right_deg=r['right'], yaw_deg=r['yaw_deg'],
                                 reference=min(r['left'],r['right']) >= 1 and abs(r['yaw_deg']) < 1.5
                                 and r['end_ms'] <= 6000 and min(r['left_stage'],r['right_stage']) >= 4.5

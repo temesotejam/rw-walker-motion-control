@@ -53,6 +53,7 @@ CPP = r"""
 #define SUPPORT_TRANSFER_V39 1
 #define WALKING_RETURN_HISTORY 1
 #include "walking/wheel_input.h"
+#include "control_trials/tilt_priority.h"
 #include <iostream>
 #include <iomanip>
 using namespace walking_return_energy;
@@ -61,11 +62,54 @@ int main() {
   lateral_energy::Geometry geometry;
   lateral_energy::CurrentTable current;
   wheel_cycle_guard::Controller wheel;
+  tilt_priority::Controller recorded_stage, candidate_stage;
+  float last_peak[2]={NAN,NAN};
   std::cout << std::setprecision(10);
   char op;
   while (std::cin >> op) {
     int side, ms, width, matched;
     float rpm, amp;
+    if (op=='S') {
+      std::cin>>side>>ms>>amp;
+      recorded_stage.peak(side,ms,amp);
+      candidate_stage.peak(side,ms,amp,tilt_priority::Controller::kPitchWalkingStageCeilingDeg);
+      last_peak[side>0]=amp;
+      continue;
+    }
+    if (op=='C') {
+      std::cin>>side>>ms>>width;
+      for (auto* controller : {&recorded_stage, &candidate_stage}) {
+        tilt_priority::Choice c;
+        c.selected=true; c.coast=width==0; c.width_ms=width;
+        c.current_ma=width ? 1200 : 0; c.direction=side; c.target_deg=controller->target();
+        controller->crossing(side,ms);
+        controller->confirm(side,ms,c,true,true,false);
+      }
+      continue;
+    }
+    if (op=='Q') {
+      std::cin>>ms;
+      std::cout<<ms<<' '<<recorded_stage.target()<<' '<<candidate_stage.target()<<'\n';
+      continue;
+    }
+    if (op=='J') {
+      Input in;
+      int aid,room;
+      float tau;
+      std::cin>>side>>ms>>aid>>room>>in.rate_dps>>in.body_angle_deg>>in.previous_peak_deg
+              >>in.initial_current_ma>>in.goal_current_ma>>tau>>in.pulse_residual_j>>in.return_work_j;
+      in.side=side; in.event_energy=true; in.same_side_peak_deg=last_peak[side>0];
+      if (!current.prepare(tau)) continue;
+      std::cout<<"work "<<ms;
+      for (auto* controller : {&recorded_stage,&candidate_stage}) {
+        in.target_deg=controller->target();
+        in.cap_ms=std::min<int>(controller->timingCap(side,ms,80),room);
+        const auto d=aid?half_cycle_energy_budget::decideReturnAid(geometry,current,in):decide(geometry,current,in);
+        std::cout<<' '<<d.valid<<' '<<d.width_ms<<' '<<(d.valid?1e6f*d.request_j:0);
+      }
+      std::cout<<'\n';
+      continue;
+    }
     if (op=='P') {
       std::cin>>side>>ms>>amp>>matched; wheel.peak(side,amp,ms,matched); continue;
     }
@@ -74,7 +118,7 @@ int main() {
     }
     Input in;
     float tau;
-    if (op=='F') {
+    if (op=='F' || op=='G') {
       gait_turn::Result cycle;
       gait_turn_energy::FootAtReturnZero::Sample history[2]; // own, opposite
       static int last_ms=0,last_saving=0;
@@ -85,6 +129,9 @@ int main() {
               >>spent>>remaining>>timing>>borrow>>observed>>observed_work>>inputs_valid
               >>cycle.start_ms>>cycle.end_ms>>reason>>weak>>turn>>cycle.aligned_reach_right_minus_left_deg
               >>cycle.left_swing_deg>>cycle.right_swing_deg>>latest_left>>latest_left_charge;
+      const int archived_width=observed;
+      int normal_start=0;
+      if (op=='G') std::cin>>observed>>normal_start;
       for (auto& h:history) {
         float charge;
         std::cin>>h.command_ms>>h.width_ms>>h.end_ms>>h.peak_ms>>h.ms>>h.excursion_deg>>h.rate_dps>>h.elapsed_work_j>>charge;
@@ -103,7 +150,7 @@ int main() {
       in.cap_ms=std::min(timing,remaining);
       if (!current.prepare(tau)) continue;
       auto record=[&](int applied,int base_ms,float base_uJ,int width,float work_uJ,float target_uJ,float body,int cap){
-        last_ms=ms;last_saving=observed-width;
+        last_ms=ms;last_saving=archived_width-width;
         std::cout<<ms<<' '<<applied<<' '<<base_ms<<' '<<base_uJ<<' '<<width<<' '<<work_uJ<<' '
                  <<target_uJ<<' '<<body<<' '<<cap<<' '<<credit<<' '<<available<<'\n';
       };
@@ -111,7 +158,7 @@ int main() {
         const int width=std::min(observed,available);
         auto old=in;old.cap_ms=std::max(1,available);
         const auto held=evaluateWidth(geometry,current,old,width);
-        record(reason,observed,observed_work,width,width==observed?observed_work:held.predicted_work_j*1e6f,want,body,available);
+        record(reason,observed,observed_work,width,width==archived_width?observed_work:held.predicted_work_j*1e6f,want,body,available);
       };
       if (!inputs_valid || !own.matchesPeak(own.peak_ms,ms) || own.peak_ms-own.command_ms<50 ||
           own.ms-own.peak_ms<50 || own.ms-own.peak_ms>520 ||
@@ -121,9 +168,15 @@ int main() {
       const auto old_width=original_guard.limit(side,rpm,true,ms,ordinary.width_ms);
       const auto base=evaluateWidth(geometry,current,in,old_width);
       if (!in.cap_ms || !old_width || !base.valid || !base.work_rate_supported || !base.charge_supported) {fallback();continue;}
-      const auto target=gait_turn_energy::excursionTarget(geometry,side,own,own_peak,in.target_deg,in.rate_dps,base.predicted_work_j);
+      auto target=gait_turn_energy::excursionTarget(geometry,side,own,own_peak,in.target_deg,in.rate_dps,base.predicted_work_j);
       if (!std::isfinite(target.work_j)) {fallback();continue;}
-      if (side==-1 && !(in.previous_peak_deg>=4.f && other.ms==own.command_ms && other.matchesPeak(other.peak_ms,ms) &&
+      const float carry=normal_start && side==-1 && in.target_deg>=5.5f && in.target_deg<8.f ?
+          gait_turn_energy::returnCarryWork(own,other,own.peak_ms,ms,in.previous_peak_deg,own_peak,in.rate_dps):NAN;
+      auto held_input=in;held_input.cap_ms=std::max(1,available);
+      const float held_work=evaluateWidth(geometry,current,held_input,std::min(observed,available)).predicted_work_j;
+      const bool protect=std::isfinite(carry) && carry>held_work;
+      if (carry>0) target.work_j=protect?carry:std::max(carry,target.work_j);
+      if (side==-1 && !protect && !(in.previous_peak_deg>=4.f && other.ms==own.command_ms && other.matchesPeak(other.peak_ms,ms) &&
                        other.excursion_deg>=1.f && latest_left>=1.f &&
                        lateral_energy::chargeSupported(lateral_energy::workCoefficients(1,true),latest_left_charge,true))) {
         fallback(4,target.work_j*1e6f,target.body_deg);continue;
@@ -140,9 +193,10 @@ int main() {
       }
       const bool weak_left=side==1 && own.excursion_deg<1.4f && own_peak<std::min(in.target_deg,gait_turn_energy::excursionBody(1));
       const int old_feasible=std::min(observed,available);
-      if (weak_left && after.width_ms<old_feasible) fallback(2,target.work_j*1e6f,target.body_deg);
-      else if (side<0 && after.width_ms>=old_feasible) fallback(3,target.work_j*1e6f,target.body_deg);
-      else record(1,old_width,base.predicted_work_j*1e6f,after.width_ms,after.predicted_work_j*1e6f,
+      if (carry>0 && !protect && after.predicted_work_j<carry) fallback(4,target.work_j*1e6f,target.body_deg);
+      else if (weak_left && after.width_ms<old_feasible) fallback(2,target.work_j*1e6f,target.body_deg);
+      else if (side<0 && (protect?after.width_ms<=old_feasible:after.width_ms>=old_feasible)) fallback(3,target.work_j*1e6f,target.body_deg);
+      else record(protect?5:1,old_width,base.predicted_work_j*1e6f,after.width_ms,after.predicted_work_j*1e6f,
                   target.work_j*1e6f,target.body_deg,in.cap_ms);
       continue;
     }
@@ -668,8 +722,79 @@ def replay(folder, exe, compare_peak_arrival=False, compare_right_transfer=False
                 eligible=len(decisions),events=list(decisions.values()))
 
 
-def stride_work_replay(folder, exe):
+def startup_stage_replay(folder, exe):
+    """Replay pair admission in both firmware controllers on the same logged gait."""
+    meta=json.loads((folder/'metadata.json').read_bytes())
+    header=json.loads((folder/'header.json').read_bytes())
+    kick=next(z for z in meta['energy_control_autonomous_zero_cross_events'] if z['event_kind']=='strong_start_kick')
+    normal=int(kick['physical_next_peak_side']==1)
+    audit=meta['walking_energy']
+    if (audit['truncated'] or len(audit['records'])!=audit['total'] or
+            meta.get('metadata_event_detail_truncated') or meta.get('energy_control_autonomous_event_overflow')):
+        raise ValueError(f'Incomplete events in {folder}')
+    events=[]
+    def emit(time, order, op, *values):
+        events.append((time,order,line(op,values)))
+    zeros={z['previous_peak_time_ms']:z for z in meta['energy_control_autonomous_zero_cross_events']
+           if z['event_kind']=='energy_control_zero_cross'}
+    by_peak=defaultdict(list)
+    for z in meta['energy_control_autonomous_zero_cross_events']:
+        by_peak[z.get('previous_peak_time_ms')].append(z)
+    archived={}
+    for source,z in zeros.items():
+        t=z['zero_cross_time_ms']
+        if z['startup_target_deg'] is not None:
+            archived[t]=z['startup_target_deg']
+            emit(t,1,'Q',t)
+    decisions={}
+    for w in audit['records']:
+        at=w['time_ms']
+        options=[z for z in by_peak[w['peak_ms']] if z['physical_next_peak_side']==w['side'] and
+                 (z['event_kind']=='energy_control_zero_cross')==ordinary(w)]
+        z=min(options,key=lambda z:abs(z['zero_cross_time_ms']-at),default=None)
+        if z and abs(at-z['zero_cross_time_ms'])<=8 and w['valid'] and (ordinary(w) or w['return_event']):
+            aid=w['return_event']
+            raw=[z['zero_cross_abs_rate_dps'],z['detector_angle_after_deg'],z['previous_peak_amplitude_deg'],
+                 z['i0_estimated_mA'],z['predicted_current_goal_mA'],z['predicted_current_rise_tau_s']]
+            if all(x is not None and math.isfinite(x) for x in raw):
+                raw[3]*=w['side']
+                emit(at,2,'J',w['side'],at,int(aid),w['envelope_before_ms'],*raw,
+                     w['arrival_bias_j'] or 0,w['return_work_j'] or 0)
+                decisions[at]=dict(ms=at,side=w['side'],return_aid=bool(aid))
+        if w['return_event'] or not (w['executed'] or w['coast']):
+            continue
+        side,at,width=w['side'],w['time_ms'],w['guarded_ms']
+        emit(at,3,'C',side,at,width)
+    for p in meta['energy_control_autonomous_peak_events']:
+        stamp=p['peak_time_ms']
+        at=p.get('peak_telemetry_capture_time_ms') or stamp
+        emit(at,5,'S',p['physical_peak_side'],stamp,p['peak_amplitude_deg'])
+    stages={}
+    for row in evaluate(exe,[record for _,_,record in sorted(events)]):
+        if row.startswith('work '):
+            _,at,valid,w0,j0,valid2,w1,j1=row.split()
+            if int(valid) and int(valid2):
+                decisions[int(at)].update(original_ms=int(w0),candidate_ms=int(w1),
+                                          original_request_uJ=float(j0),candidate_request_uJ=float(j1))
+            continue
+        at,old,new=map(float,row.split())
+        if old!=archived[int(at)]:
+            raise ValueError(f'{folder} at {at}: reconstructed legacy stage {old}, recorded {archived[int(at)]}')
+        stages[int(at)]=new
+    if len(stages)!=len(archived):
+        raise ValueError(f'Missing reconstructed stages in {folder}')
+    return dict(run=header['run_start_us'],normal_start=bool(normal),
+                crossings=[dict(ms=t,recorded_deg=old,candidate_deg=stages[t]) for t,old in archived.items()],
+                base_work=[r for r in decisions.values() if 'candidate_ms' in r],
+                base_scope='Common energy-to-width selector with measured entry and the recorded time budget. '
+                           'Return work requests stay at their recorded values. Subsequent foot, yaw, return allocation '
+                           'and wheel corrections and their effects on motion are not replayed here.')
+
+
+def stride_work_replay(folder, exe, stages=None):
     header = json.loads((folder/'header.json').read_bytes())
+    stage_at={r['ms']:r['candidate_deg'] for r in stages['crossings']} if stages else {}
+    base_at={r['ms']:r['candidate_ms']-r['original_ms'] for r in stages['base_work']} if stages else {}
     run = header['run_start_us']
     meta = json.loads((folder/'metadata.json').read_bytes())
     audit = meta['walking_energy']
@@ -787,7 +912,7 @@ def stride_work_replay(folder, exe):
         previous_zero = zeros.get(peaks[i-2]['peak_time_ms'])
         if not opposite or not previous_zero: continue
         spent = sum(r['actual_elapsed_ms'] for r in records if r['peak_ms']==opposite['peak_ms'] and r['executed'])
-        stage = z['startup_target_deg']
+        stage = stage_at.get(z['zero_cross_time_ms'],z['startup_target_deg'])
         timing = min(80,max(0,peaks[i-1]['peak_time_ms']-previous_zero['zero_cross_time_ms']-30))
         fields = [side,t,rpm,z['zero_cross_abs_rate_dps'],z['detector_angle_after_deg'],stage,
                   p['peak_amplitude_deg'],peaks[i-1]['peak_amplitude_deg'],z['aligned_initial_current_mA'],
@@ -799,18 +924,30 @@ def stride_work_replay(folder, exe):
         borrow = side==1 and p['pending_command_matched'] and opposite['executed']
         limits = [opposite['time_ms'],spent,w['envelope_before_ms'],timing,int(borrow),w['guarded_ms'],old_work,
                   int(bool(sensor_ok and own and own[4] < pk))]
-        stream.append((t,1,line('F',fields+limits+phase+list(latest_left or [-999,0])+(own or [0]*9)+(other or [0]*9))))
+        gated=stages is not None
+        inherited=[max(0,min(80,w['guarded_ms']+base_at.get(t,0))),int(stages['normal_start'])] if gated else []
+        stream.append((t,1,line('G' if gated else 'F',fields+limits+phase+list(latest_left or [-999,0])+
+                                inherited+(own or [0]*9)+(other or [0]*9))))
         candidates.append(dict(ms=t,side=side,archived_ms=w['guarded_ms'],archived_uJ=old_work,
                                previous_excursion_deg=own[5] if own else None,
                                received_left_lower_bound_deg=latest_left[0] if latest_left else None))
+        if gated:
+            candidates[-1].update(stage_deg=stage,preceding_peak_deg=p['peak_amplitude_deg'],
+                                  same_side_peak_deg=peaks[i-1]['peak_amplitude_deg'],entry_dps=z['zero_cross_abs_rate_dps'],
+                                  preceding_foot_deg=other[5] if other else None,
+                                  previous_entry_dps=own[6] if own else None,
+                                  previous_work_uJ=own[7]*1e6 if own else None,
+                                  previous_command_ms=own[0] if own else None,
+                                  preceding_foot_end_ms=other[4] if other else None,
+                                  inherited_width_ms=inherited[0])
 
     selected = []
     rows = {r['ms']:r for r in candidates}
     for response in evaluate(exe,[msg for _,_,msg in sorted(stream)]):
         t,choice,b,base,width,work,target,body,limit,credit,available = map(float,response.split())
         r = rows[int(t)]
-        selected.append(dict(**r,applied=choice==1,choice=int(choice),base_ms=int(b),base_uJ=base,selected_ms=int(width),
-            selected_uJ=work,target_uJ=target if choice else None,target_body_deg=body if choice else None,
+        selected.append(dict(**r,applied=choice in (1,5),choice=int(choice),base_ms=int(b),base_uJ=base,selected_ms=int(width),
+            selected_uJ=work if math.isfinite(work) else None,target_uJ=target if choice else None,target_body_deg=body if choice else None,
             available_ms=int(available),time_credit_ms=int(credit),effective_cap_ms=int(limit)))
     return dict(run=run,scope='Recorded physical ZERO commands; observed motion fixed; propagate preceding issued time only.',
                 selection='Causal camera and IMU checks. Choices 0 inherited, 1 stride model, 2 keep weak left, 3 keep existing right, 4 missing left recovery.',
@@ -833,6 +970,10 @@ def main():
     comparisons.add_argument('--right-transfer',action='store_true',
                    help='Replay the right-work reduction and following left allowance on pre-phase3 recorded states')
     comparisons.add_argument('--stride-work',action='store_true',help='Replay bilateral stride-work commands on phase3 logs')
+    comparisons.add_argument('--startup-stage',action='store_true',
+                             help='Compare staged pitch-walking targets with original measured peaks and command admissions')
+    comparisons.add_argument('--stage-work',action='store_true',
+                             help='Replay stage/stride work holding other corrections fixed at their recorded contribution')
     args=p.parse_args()
     root=Path(__file__).resolve().parents[2]
     if args.match_work:
@@ -844,8 +985,19 @@ def main():
             temp=Path(temp); source=temp/'replay.cpp'; exe=temp/'replay.exe'
             source.write_text(CPP,encoding='utf8')
             subprocess.run([args.compiler,'-std=c++17','-O2','-I'+str(root/'src'),str(source),'-o',str(exe)],check=True)
-            result={str(folder):stride_work_replay(folder,exe) if args.stride_work else
-                    replay(folder,exe,args.left_arrival,args.right_transfer) for folder in args.decoded}
+            if args.startup_stage:
+                result={str(folder):startup_stage_replay(folder,exe) for folder in args.decoded}
+            elif args.stage_work:
+                result={}
+                for folder in args.decoded:
+                    stages=startup_stage_replay(folder,exe)
+                    row=stride_work_replay(folder,exe,stages)
+                    row['fallback']='Archived width plus the common-selector width difference; other adjustments held fixed.'
+                    row['selection']+=' Choice 5 preserves measured return work.'
+                    result[str(folder)]=row
+            else:
+                result={str(folder):stride_work_replay(folder,exe) if args.stride_work else
+                        replay(folder,exe,args.left_arrival,args.right_transfer) for folder in args.decoded}
     content=json.dumps(result,indent=2,allow_nan=False)+'\n'
     if args.output: args.output.write_text(content,encoding='utf8')
     else: print(content,end='')

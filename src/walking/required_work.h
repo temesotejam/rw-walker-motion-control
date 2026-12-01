@@ -697,6 +697,30 @@ constexpr float kStrongReferenceDeg=6.5f;
 #if WALKING_EVENT_ENERGY
 struct ExcursionTarget {float foot_deg=NAN,body_deg=NAN,work_j=NAN;};
 inline float excursionBody(int side) {return side>0?(1.4f+1.34f)/.58f:(3.6f+4.46f)/1.59f;}
+constexpr float kWeakReturnPeakGapDeg=1.f;
+constexpr float kLeftExcursionGoalDeg=1.4f;
+inline bool earlyLeftReleaseStage(float stage,bool normal_start,float right_tilt,float left_tilt,
+                                  const FootAtReturnZero::Sample& left) {
+  if (!(stage>=5.5f && stage<=8.f)) return false;
+  // The caller still matches this completed left swing to its recorded peak
+  // and requires measured deceleration and a positive return-work deficit.
+  return stage>kStrongReferenceDeg || (normal_start && std::isfinite(left.excursion_deg) &&
+      left.excursion_deg<kLeftExcursionGoalDeg && left_tilt-right_tilt>kWeakReturnPeakGapDeg);
+}
+// Carry the last strong swing's work into the return when the other foot was
+// short. Extra kinetic energy already present at this entry pays part of it.
+inline float returnCarryWork(const FootAtReturnZero::Sample& strong,const FootAtReturnZero::Sample& weak,
+    uint32_t strong_peak,uint32_t now,float right_tilt,float left_tilt,float speed) {
+  const auto c=lateral_energy::workCoefficients(-1,true);
+  if (!(strong.matchesPeak(strong_peak,now) && weak.matchesPeak(weak.peak_ms,now) &&
+        weak.ms==strong.command_ms && std::isfinite(weak.excursion_deg) &&
+        weak.excursion_deg<kLeftExcursionGoalDeg && left_tilt-right_tilt>kWeakReturnPeakGapDeg &&
+        strong.elapsed_work_j>0 && strong.elapsed_work_j<=380.e-6f &&
+        strong.rate_dps>=c.rate_min_dps && strong.rate_dps<=c.rate_max_dps &&
+        speed>=c.rate_min_dps && speed<=c.rate_max_dps)) return 0;
+  const float surplus=std::fmax(0.f,.11e-6f*(speed*speed-strong.rate_dps*strong.rate_dps));
+  return std::fmax(0.f,strong.elapsed_work_j-surplus/kStrongPeakGain);
+}
 inline bool excursionCycle(const gait_turn::Result& cycle,uint32_t now,float stage,
     const FootAtReturnZero::Sample& own,const FootAtReturnZero::Sample& other,int side) {
   if (!(stage>=5.5f && stage<=8.f && cycle.end_ms>cycle.start_ms && now>=cycle.end_ms &&
@@ -723,7 +747,7 @@ inline ExcursionTarget excursionTarget(const lateral_energy::Geometry& geometry,
   if (!(previous.elapsed_work_j>0 && previous.elapsed_work_j<=max_work &&
         previous.rate_dps>=c.rate_min_dps && previous.rate_dps<=c.rate_max_dps &&
         speed>=c.rate_min_dps && speed<=c.rate_max_dps)) return {};
-  const float foot=left?1.4f:3.6f;
+  const float foot=left?kLeftExcursionGoalDeg:3.6f;
   const float body=std::fmin(stage,excursionBody(side));
   // Only the right-swing fit improved with the change in entry kinetic energy.
   const float entry_j=left?0.f:.11e-6f*(speed*speed-previous.rate_dps*previous.rate_dps);
