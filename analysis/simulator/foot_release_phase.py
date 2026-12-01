@@ -197,6 +197,7 @@ def stride_observations(folder):
     """Both swing feet, from their opening physical ZERO to the next physical ZERO."""
     run = json.loads((folder/'header.json').read_bytes())['run_start_us']
     meta = json.loads((folder/'metadata.json').read_bytes())
+    aligned = meta.get('gait_turn', {}).get('aligned_start') or {}
     energy = meta['walking_energy']
     if (energy['truncated'] or len(energy['records']) != energy['total'] or
             meta.get('metadata_event_detail_truncated') or meta.get('energy_control_autonomous_event_overflow')):
@@ -234,19 +235,30 @@ def stride_observations(folder):
         if j < 2 or t-ft[j] > 75 or ft[j]-ft[j-2] > 75 or i < 1 or t-bt[i] > 10:
             continue
         swing, other = (left, right) if side > 0 else (right, left)
-        samples = swing[(ft >= t) & (ft <= end)]
+        window = (ft >= t) & (ft <= end)
+        samples = swing[window]
         if len(samples) < 6:
             continue
         grid = np.arange(t, end, 5.)
         body = side*np.interp(grid, bt, roll)
         start = np.interp(t, ft, swing)
+        peak_foot = float(np.partition(samples, -2)[-2])
         record = dict(run=run, side='left' if side > 0 else 'right', zero_ms=t, end_ms=end,
                       stage=zero['startup_target_deg'], peak=peak['peak_amplitude_deg'],
                       entry_speed=zero['zero_cross_abs_rate_dps'], entry_foot=swing[j], other_foot=other[j],
                       entry_fore=fore[i], entry_fore_rate=25*(fore[i]-np.interp(bt[i]-40,bt,fore)),
-                      start_angle=start, excursion=float(np.partition(samples,-2)[-2]-start),
+                      start_angle=start, excursion=float(peak_foot-start),
                       retained=np.interp(end,ft,swing), dwell=.005*np.count_nonzero(body >= 4),
                       area=.005*np.maximum(0.,body-3).sum())
+        if aligned.get('valid'):
+            origin, other_origin = aligned['left_deg'], aligned['right_deg']
+            if side < 0:
+                origin, other_origin = other_origin, origin
+            if all(x is not None and np.isfinite(x) for x in (origin, other_origin)):
+                record['aligned_forward_peak_deg'] = peak_foot - origin
+                # Subtract the two feet in each exposure so the lead is simultaneous.
+                lead = (samples-origin) - (other[window]-other_origin)
+                record['aligned_lead_peak_deg'] = float(np.partition(lead, -2)[-2])
         swings.append(record)
     pairs = []
     for l, r in zip(swings, swings[1:]):
