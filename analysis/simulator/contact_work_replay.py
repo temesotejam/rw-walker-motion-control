@@ -465,7 +465,56 @@ def stride_pair_response(ticks, angle, recorded, proposed, current, transfer, en
                 both_crossings=bool(len(entry) and len(exit_)))
 
 
-def stride_response_pairs(folder, selections, window):
+def available_rightward_samples(rows, epoch):
+    """First control row carrying each fresh roll/rate observation; ms from measurement start."""
+    samples = []
+    previous = -1
+    for row in rows:
+        if not row.get('body_rate_sample_time_us') or not row.get('t_test_ms'):
+            continue
+        source = ((int(row['body_rate_sample_time_us']) - epoch) & 0xffffffff) / 1000
+        # Integer control timestamps round down. By the following millisecond the
+        # row is known to be available, without interpolating from a later IMU sample.
+        ready = int(row['t_test_ms']) + 1
+        if source <= previous or not 0 <= ready - source <= 10:
+            continue
+        previous = source
+        if (row.get('pulse_active') != '0' or row.get('motor_cmd_mA') != '0' or
+                row.get('roller_applied_current_mA') != '0' or
+                not row.get('pitch_mekf_detector_relative_deg') or not row.get('physical_roll_rate_dps')):
+            continue
+        angle = float(row['pitch_mekf_detector_relative_deg'])
+        rate = float(row['physical_roll_rate_dps'])
+        if angle < 0 and rate > 0:
+            samples.append((ready, source, -1000 * angle / rate))
+    return samples
+
+
+def earlier_stride_pulse(samples, earliest, zero, command, width, others, threshold_ms):
+    """Try one trigger per outward positive pulse, using recorded ZERO width for sensitivity only."""
+    fallback = dict(status='no_eligible_sample', recorded_start_ms=command['output_start_ms'])
+    if not earliest or width <= 0:
+        return dict(fallback, status='no_peak_receipt_or_no_pulse')
+    # A fixed 3 ms dispatch delay is assumed, independent of this pulse's recorded latency.
+    for ready, source, time_to_zero in samples:
+        if ready >= zero:
+            break
+        if source < earliest or time_to_zero > threshold_ms or any(on <= ready < off for on, off in others):
+            continue
+        new_start = ready + 3
+        if new_start >= zero:
+            break
+        audit = dict(fallback, source_ms=source, available_ms=ready, source_time_to_zero_ms=time_to_zero,
+                     proposed_start_ms=new_start, width_ms=width)
+        # A later intervening command cannot be known at the trigger. Exclude that
+        # counterfactual rather than cancelling it or choosing a better tick in hindsight.
+        if any(on < new_start + width and off > ready for on, off in others):
+            return dict(audit, status='other_pulse_overlap')
+        return dict(audit, status='advanced')
+    return fallback
+
+
+def stride_response_pairs(folder, selections, window, advance_ms=None):
     """Pair a completed right swing with the subsequent left swing in the requested time window."""
     run = selections['run']
     if json.loads((folder / 'header.json').read_bytes())['run_start_us'] != run:
@@ -504,6 +553,10 @@ def stride_response_pairs(folder, selections, window):
     zero = [z for z in meta['energy_control_autonomous_zero_cross_events'] if z['event_kind'] == 'energy_control_zero_cross']
     restart = meta['walking_restart']
     restarts = [r[restart['columns'].index('start_ms')] for r in restart['rows']]
+    if advance_ms is not None:
+        observations = available_rightward_samples(rows, epoch)
+        peak_receipts = {p['peak_time_ms']: p.get('peak_telemetry_capture_time_ms')
+                         for p in meta['energy_control_autonomous_peak_events']}
     pairs = []
     for previous, transfer, following in zip(zero, zero[1:], zero[2:]):
         t0, t1, t2 = [z['zero_cross_time_ms'] for z in (previous, transfer, following)]
@@ -522,6 +575,16 @@ def stride_response_pairs(folder, selections, window):
             continue
         ref = np.zeros(len(ticks))
         new = np.zeros(len(ticks))
+        new_start = l['output_start_ms']
+        if advance_ms is not None:
+            others = [(cmd['output_start_ms'], cmd['output_start_ms'] + cmd['actual_elapsed_ms'] +
+                       (width_change.get(cmd['time_ms'], 0) if cmd is r else 0))
+                      for cmd in commands if cmd is not l]
+            width = max(0, l['actual_elapsed_ms'] + width_change.get(l['time_ms'], 0))
+            timing = earlier_stride_pulse(observations, peak_receipts.get(l['peak_ms']), t1, l,
+                                          width, others, advance_ms)
+            if timing['status'] == 'advanced':
+                new_start = timing['proposed_start_ms']
         for cmd in commands:
             on = cmd['output_start_ms']
             if cmd['output_end_ms'] <= start or on > ticks[-1]:
@@ -530,7 +593,8 @@ def stride_response_pairs(folder, selections, window):
             delta = width_change.get(cmd['time_ms'], 0) if cmd is r or cmd is l else 0
             goal = cmd['side'] * abs(cmd['start_goal_ma'])
             ref[(ticks >= on) & (ticks < on + width)] = goal
-            new[(ticks >= on) & (ticks < on + max(0, width + delta))] = goal
+            changed_on = new_start if cmd is l else on
+            new[(ticks >= changed_on) & (ticks < changed_on + max(0, width + delta))] = goal
         angle = np.interp(ticks, imu_ms, angles)
         right_ticks, left_ticks = np.arange(t0, t1 + 1), np.arange(t1, t2 + 1)
         right_peak = right_ticks[np.argmin(np.interp(right_ticks, imu_ms, angles))]
@@ -539,10 +603,12 @@ def stride_response_pairs(folder, selections, window):
         scores = [stride_pair_response(ticks, angle, ref, new, initial_current, t1, t2, (right_peak, left_peak), carry)
                   for carry in (0., .5, 1.)]
         pairs.append(dict(run=run, right_zero_ms=t0, left_zero_ms=t1, return_zero_ms=t2, response=scores))
+        if advance_ms is not None:
+            pairs[-1]['timing'] = timing
     return pairs
 
 
-def stride_response(local, replay, window):
+def stride_response(local, replay, window, advance_ms=None):
     pairs = []
     runs = set()
     for selection in json.loads(replay.read_bytes()).values():
@@ -550,7 +616,7 @@ def stride_response(local, replay, window):
         if run in runs:
             raise ValueError(f'Duplicate replay for run {run}')
         runs.add(run)
-        pairs.extend(stride_response_pairs(local / str(run) / 'decoded', selection, window))
+        pairs.extend(stride_response_pairs(local / str(run) / 'decoded', selection, window, advance_ms))
     summary = []
     for i, carry in enumerate((0., .5, 1.)):
         rows = [p['response'][i] for p in pairs]
@@ -561,10 +627,17 @@ def stride_response(local, replay, window):
                                 left_dwell_ms=sum(r['left_dwell_ms'] for r in rows),
                                 observed_left_dwell_ms=sum(r['observed_left_dwell_ms'] for r in rows),
                                 both_crossings=sum(r['both_crossings'] for r in rows)))
-    return dict(window_ms=window, dwell_threshold_deg=3.9, summary=summary, pairs=pairs,
+    result = dict(window_ms=window, dwell_threshold_deg=3.9, summary=summary, pairs=pairs,
                 scope='Matched right-left roll perturbations around measured paths. Other pulses and event times stay fixed. '
                       'The window contains the left swing; its preceding right swing can start earlier. '
                       'Carry fractions scale mechanical perturbations at transfer. Dwell is a proxy for possible foot release.')
+    if advance_ms is not None:
+        result['timing_sensitivity'] = dict(
+            threshold_ms=advance_ms, dispatch_delay_ms=3,
+            advanced=sum(p['timing']['status'] == 'advanced' for p in pairs),
+            scope='Relocates one right-tilt command. The width and motor goal are known only at recorded ZERO. '
+                  'This is an offline timing comparison; unavailable or conflicting triggers retain the baseline.')
+    return result
 
 
 def main():
@@ -578,19 +651,23 @@ def main():
                         help="Compare roll peaks and dwell against placement_replay.py --stride-work commands")
     parser.add_argument("--window-ms",type=int,nargs=2,metavar=("START","END"),
                         help="Left swing window for --stride-response (default 6000 14000)")
+    parser.add_argument("--stride-advance-ms", type=int, metavar="MS",
+                        help="Offline only: move the right-tilt pulse to a pre-ZERO roll/rate trigger; hold its ZERO width")
     parser.add_argument("--reentry-audit",type=Path,nargs="?",const=Path("-"),
                         help="Compare November 29 moving returns; optionally read an alternative command audit")
     parser.add_argument("--output",type=Path,required=True)
     args=parser.parse_args()
     if args.window_ms and not args.stride_response:
         parser.error("--window-ms requires --stride-response")
+    if args.stride_advance_ms is not None and (not args.stride_response or args.stride_advance_ms <= 0):
+        parser.error("--stride-advance-ms requires --stride-response and a positive threshold")
     if args.stride_response:
         if any((args.reentry_audit, args.rechecks, args.ground, args.body, args.plot)):
-            parser.error("--stride-response only accepts --local, --window-ms and --output")
+            parser.error("--stride-response only accepts --local, --window-ms, --stride-advance-ms and --output")
         window = args.window_ms or [6000, 14000]
         if not 0 <= window[0] < window[1]:
             parser.error("--window-ms requires 0 <= START < END")
-        result = stride_response(args.local, args.stride_response, window)
+        result = stride_response(args.local, args.stride_response, window, args.stride_advance_ms)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + '\n', encoding='utf8')
         return

@@ -263,6 +263,35 @@ def stride_observations(folder):
     return run, swings, pairs
 
 
+def body_sway_report(pairs):
+    """Describe achieved torso symmetry and yaw over the same complete cycles."""
+    def summarize(rows):
+        result = dict(cycles=len(rows), trials=len({r['run'] for r in rows}),
+                      low_turn_cycles=sum(abs(r['yaw_deg']) < 1.5 for r in rows))
+        if rows:
+            # Peaks and dwell in the input are named for the swinging foot.
+            right, left = (np.array([r[k] for r in rows]) for k in ('left_peak', 'right_peak'))
+            result.update(
+                right_peak_deg=float(np.median(right)), left_peak_deg=float(np.median(left)),
+                center_right_deg=float(np.median((right-left)/2)), half_span_deg=float(np.median((right+left)/2)),
+                right_dwell_ms=float(1000*np.median([r['left_dwell'] for r in rows])),
+                left_dwell_ms=float(1000*np.median([r['right_dwell'] for r in rows])),
+                foot_difference_deg=float(np.median([abs(r['left']-r['right']) for r in rows])),
+                yaw_left_deg=float(np.median([r['yaw_deg'] for r in rows])))
+        return result
+
+    windows = {'all': pairs, 'start_0_6s': [r for r in pairs if r['end_ms'] <= 6000],
+               'middle_6_14s': [r for r in pairs if 6000 <= r['start_ms'] and r['end_ms'] <= 14000]}
+    report = {}
+    for name, rows in windows.items():
+        near = [r for r in rows if 4.5 <= r['left_peak'] <= 5.5 and 4.5 <= r['right_peak'] <= 5.5
+                and abs(r['left_peak']-r['right_peak']) <= .4]
+        biased = [r for r in rows if r['left_peak'] < 4 and r['right_peak'] > 6]
+        report[name] = dict(all_cycles=summarize(rows), matched_near_5_deg=summarize(near),
+                            right_below_4_left_above_6_deg=summarize(biased))
+    return report
+
+
 def paired_stride_report(train_ids, held_ids, external_ids):
     """Estimate foot/body relations and report the recorded low-turn start separately."""
     sets = {}
@@ -332,12 +361,14 @@ def paired_stride_report(train_ids, held_ids, external_ids):
             if name != 'training' and data['pairs']:
                 result[name] = metrics(yaw_error(data['pairs'],coef))
         yaw_scores['+'.join(fields) or 'constant'] = result
-    return dict(unit='degrees except for dwell (seconds), area (degree seconds) and corresponding rates',
+    pairs = [r for data in sets.values() for r in data['pairs']]
+    return dict(unit='degrees except for dwell (seconds unless marked ms), area (degree seconds) and corresponding rates',
                 target='Second-highest measured swing-foot angle between its physical ZERO crossings minus its angle at the opening ZERO.',
                 endpoint_features='peak, dwell and area are achieved after the decision. Entry features were available at ZERO.',
                 reference='Both feet advanced at least one measured degree and absolute full-cycle integrated gyro yaw was under 1.5 degrees.',
                 scores=scores, coverage=coverage, low_turn_pairs=references, signed_cycle_yaw=yaw_scores,
-                events=sum((v['events'] for v in sets.values()),[]), pairs=sum((v['pairs'] for v in sets.values()),[]))
+                body_sway=dict(all_trials=body_sway_report(pairs), held_out=body_sway_report(sets['held_out']['pairs'])),
+                events=sum((v['events'] for v in sets.values()),[]), pairs=pairs)
 
 
 def compare_floor_tracks(pairs, files):
