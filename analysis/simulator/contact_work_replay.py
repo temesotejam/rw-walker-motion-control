@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from transfer_rollout import Walk, physical_gain
+from transfer_rollout import Walk, physical_gain, gyro_samples, measurement_epoch
 
 
 RUNS = (79914972, 196563077)
@@ -430,6 +430,143 @@ def plot_moving_return(results, path):
     plt.close(fig)
 
 
+def stride_pair_response(ticks, angle, recorded, proposed, current, transfer, end, peaks, carry):
+    """Integrate a deviation from the recorded motion; current survives the support change."""
+    observed_current = proposed_current = current
+    delta_angle = delta_rate = 0.
+    changed = np.empty_like(angle)
+    negative_accel = float(physical_gain(-1))
+    for i, t in enumerate(ticks):
+        if t == transfer:
+            delta_angle *= carry
+            delta_rate *= carry
+        changed[i] = angle[i] + delta_angle
+        old_mean, observed_current = input_mean(observed_current, recorded[i])
+        new_mean, proposed_current = input_mean(proposed_current, proposed[i])
+        accel_per_ma = negative_accel if t < transfer else RIGHT_ACCEL
+        accel = GAIN * accel_per_ma * (new_mean - old_mean) - STIFFNESS * delta_angle - DAMPING * delta_rate
+        delta_angle += .001 * delta_rate + .5e-6 * accel
+        delta_rate += .001 * accel
+
+    right = ticks < transfer
+    left = (ticks >= transfer) & (ticks <= end)
+    entry = np.flatnonzero((changed[1:] >= 0) & (changed[:-1] < 0) &
+                           (ticks[1:] > peaks[0]) & (ticks[1:] < peaks[1]))
+    exit_ = np.flatnonzero((changed[1:] <= 0) & (changed[:-1] > 0) & (ticks[1:] > peaks[1]))
+    # A missing crossing gets an explicitly flagged, bounded dwell estimate.
+    start_left = ticks[entry[0] + 1] if len(entry) else transfer
+    end_left = ticks[exit_[0] + 1] if len(exit_) else end
+    predicted_left = (ticks >= start_left) & (ticks <= end_left)
+    return dict(carry_fraction=carry,
+                right_peak_deg=float(-np.min(changed[right])), left_peak_deg=float(np.max(changed[left])),
+                left_dwell_ms=int(np.count_nonzero(changed[predicted_left] >= 3.9)),
+                observed_right_peak_deg=float(-np.min(angle[right])), observed_left_peak_deg=float(np.max(angle[left])),
+                observed_left_dwell_ms=int(np.count_nonzero(angle[left] >= 3.9)),
+                both_crossings=bool(len(entry) and len(exit_)))
+
+
+def stride_response_pairs(folder, selections, window):
+    """Pair a completed right swing with the subsequent left swing in the requested time window."""
+    run = selections['run']
+    if json.loads((folder / 'header.json').read_bytes())['run_start_us'] != run:
+        raise ValueError(f'Command replay does not match decoded run in {folder}')
+    meta = json.loads((folder / 'metadata.json').read_bytes())
+    audit = meta['walking_energy']
+    if (audit['truncated'] or audit['total'] != len(audit['records']) or
+            meta.get('metadata_event_detail_truncated') or meta.get('energy_control_autonomous_event_overflow')):
+        raise ValueError(f'Incomplete motion events in {folder}')
+    commands = [r for r in audit['records'] if r['executed']]
+    mains = {r['peak_ms']: r for r in commands if not any(r[k] for k in ('rescue', 'optional', 'return_event'))}
+    main_at = {r['time_ms']: r for r in mains.values()}
+    width_change = {}
+    for row in selections['events']:
+        ms = row['ms']
+        command = main_at.get(ms)
+        if (ms in width_change or command is None or command['side'] != row['side'] or
+                row['archived_ms'] != command['guarded_ms'] or not 0 <= row['selected_ms'] <= 80):
+            raise ValueError(f'Inconsistent ordinary command at {ms} ms in run {run}')
+        # Preserve the recorded difference between requested and actually delivered time.
+        width_change[ms] = row['selected_ms'] - row['archived_ms']
+    rows = [r for r in table(folder / 'timeseries.csv') if r['state_id'] == '3']
+    epoch = measurement_epoch(meta)
+    imu_ms, _, angles = gyro_samples(meta, rows, epoch)
+    if not imu_ms or not np.all(np.isfinite(np.asarray(angles, dtype=float))):
+        raise ValueError(f'No complete timestamped roll in {folder}')
+    currents = {}
+    for row in rows:
+        if row['roller_current_valid'] == '1':
+            elapsed_us = (int(row['roller_current_sample_time_us']) - epoch) & 0xffffffff
+            if elapsed_us <= imu_ms[-1] * 1000 + 10000:
+                currents[elapsed_us * .001] = float(row['roller_actual_current_mA'])
+    if not currents:
+        raise ValueError(f'No timestamped wheel current in {folder}')
+    current_ms, current_ma = zip(*sorted(currents.items()))
+    zero = [z for z in meta['energy_control_autonomous_zero_cross_events'] if z['event_kind'] == 'energy_control_zero_cross']
+    restart = meta['walking_restart']
+    restarts = [r[restart['columns'].index('start_ms')] for r in restart['rows']]
+    pairs = []
+    for previous, transfer, following in zip(zero, zero[1:], zero[2:]):
+        t0, t1, t2 = [z['zero_cross_time_ms'] for z in (previous, transfer, following)]
+        if (not window[0] <= t1 < t2 <= window[1] or
+                [z['physical_next_peak_side'] for z in (previous, transfer, following)] != [-1, 1, -1] or
+                not (150 <= t1 - t0 <= 750 and 150 <= t2 - t1 <= 750) or any(t0 < t < t2 for t in restarts)):
+            continue
+        r = mains.get(previous['previous_peak_time_ms'])
+        l = mains.get(transfer['previous_peak_time_ms'])
+        if not r or not l or r['side'] != -1 or l['side'] != 1:
+            continue
+        start = r['output_start_ms']
+        # Keep 100 ms after the recorded return to test whether the model still crosses.
+        ticks = np.arange(start, t2 + 101)
+        if imu_ms[0] > t0 or imu_ms[-1] < ticks[-1] or not current_ms[0] <= start <= current_ms[-1]:
+            continue
+        ref = np.zeros(len(ticks))
+        new = np.zeros(len(ticks))
+        for cmd in commands:
+            on = cmd['output_start_ms']
+            if cmd['output_end_ms'] <= start or on > ticks[-1]:
+                continue
+            width = cmd['actual_elapsed_ms']
+            delta = width_change.get(cmd['time_ms'], 0) if cmd is r or cmd is l else 0
+            goal = cmd['side'] * abs(cmd['start_goal_ma'])
+            ref[(ticks >= on) & (ticks < on + width)] = goal
+            new[(ticks >= on) & (ticks < on + max(0, width + delta))] = goal
+        angle = np.interp(ticks, imu_ms, angles)
+        right_ticks, left_ticks = np.arange(t0, t1 + 1), np.arange(t1, t2 + 1)
+        right_peak = right_ticks[np.argmin(np.interp(right_ticks, imu_ms, angles))]
+        left_peak = left_ticks[np.argmax(np.interp(left_ticks, imu_ms, angles))]
+        initial_current = np.interp(start, current_ms, current_ma)
+        scores = [stride_pair_response(ticks, angle, ref, new, initial_current, t1, t2, (right_peak, left_peak), carry)
+                  for carry in (0., .5, 1.)]
+        pairs.append(dict(run=run, right_zero_ms=t0, left_zero_ms=t1, return_zero_ms=t2, response=scores))
+    return pairs
+
+
+def stride_response(local, replay, window):
+    pairs = []
+    runs = set()
+    for selection in json.loads(replay.read_bytes()).values():
+        run = selection['run']
+        if run in runs:
+            raise ValueError(f'Duplicate replay for run {run}')
+        runs.add(run)
+        pairs.extend(stride_response_pairs(local / str(run) / 'decoded', selection, window))
+    summary = []
+    for i, carry in enumerate((0., .5, 1.)):
+        rows = [p['response'][i] for p in pairs]
+        if rows:
+            mean = {k: float(np.mean([r[k] for r in rows])) for k in
+                    ('left_peak_deg', 'right_peak_deg', 'observed_left_peak_deg', 'observed_right_peak_deg')}
+            summary.append(dict(carry_fraction=carry, pairs=len(rows), **mean,
+                                left_dwell_ms=sum(r['left_dwell_ms'] for r in rows),
+                                observed_left_dwell_ms=sum(r['observed_left_dwell_ms'] for r in rows),
+                                both_crossings=sum(r['both_crossings'] for r in rows)))
+    return dict(window_ms=window, dwell_threshold_deg=3.9, summary=summary, pairs=pairs,
+                scope='Matched right-left roll perturbations around measured paths. Other pulses and event times stay fixed. '
+                      'The window contains the left swing; its preceding right swing can start earlier. '
+                      'Carry fractions scale mechanical perturbations at transfer. Dwell is a proxy for possible foot release.')
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--local",type=Path,default=Path("analysis/local"))
@@ -437,10 +574,26 @@ def main():
     parser.add_argument("--ground",type=Path,help="ground-summary.json from measure_ground_contact.py")
     parser.add_argument("--body",type=Path,help="body-summary.json from recover_floor_body_pose.py")
     parser.add_argument("--plot",type=Path)
+    parser.add_argument("--stride-response",type=Path,metavar="COMMANDS_JSON",
+                        help="Compare roll peaks and dwell against placement_replay.py --stride-work commands")
+    parser.add_argument("--window-ms",type=int,nargs=2,metavar=("START","END"),
+                        help="Left swing window for --stride-response (default 6000 14000)")
     parser.add_argument("--reentry-audit",type=Path,nargs="?",const=Path("-"),
                         help="Compare November 29 moving returns; optionally read an alternative command audit")
     parser.add_argument("--output",type=Path,required=True)
     args=parser.parse_args()
+    if args.window_ms and not args.stride_response:
+        parser.error("--window-ms requires --stride-response")
+    if args.stride_response:
+        if any((args.reentry_audit, args.rechecks, args.ground, args.body, args.plot)):
+            parser.error("--stride-response only accepts --local, --window-ms and --output")
+        window = args.window_ms or [6000, 14000]
+        if not 0 <= window[0] < window[1]:
+            parser.error("--window-ms requires 0 <= START < END")
+        result = stride_response(args.local, args.stride_response, window)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + '\n', encoding='utf8')
+        return
     if args.reentry_audit:
         # Fit windows start after the observed foot has settled in each trial.
         windows = {58540203:14412, 168252285:12200}

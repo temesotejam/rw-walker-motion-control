@@ -814,7 +814,13 @@ private:
     float foot_target_deg=NAN,foot_measured_deg=NAN,foot_apex_deg=NAN,foot_predicted_deg=NAN,foot_requested_j=0;
     uint32_t foot_measure_ms=0;
     uint16_t foot_base_ms=0,foot_final_ms=0;
-    float foot_applied_j=0,left_peak_base_j=NAN;
+    float foot_applied_j=0,left_peak_base_j=NAN,left_release_floor_j=0;
+    float excursion_target_deg=NAN,excursion_body_deg=NAN,excursion_measured_deg=NAN,excursion_base_j=NAN;
+    float excursion_request_j=NAN,excursion_available_j=NAN,excursion_left_deg=NAN,excursion_left_peak_deg=NAN;
+     float excursion_left_lower_deg=NAN;
+    uint32_t excursion_left_ms=0;
+    uint8_t excursion_choice=0;
+    uint16_t excursion_base_ms=0,excursion_ceiling_ms=0;
     float right_transfer_state_j=0,right_transfer_cut_j=0;
     uint16_t right_transfer_cut_ms=0;
     gait_turn_energy::YawCycle yaw_cycle{};
@@ -833,6 +839,9 @@ private:
     return_crossing_work::MeasuredArcPriority arc_priority;
 #endif
     uint16_t post_cap_ms=0;
+#if WALKING_EVENT_ENERGY
+    uint16_t observed_inward_cap_ms=0,previous_aid_width_ms=0;
+#endif
     float post_increment_j=NAN,post_elapsed_increment_j=NAN,post_release_deceleration_dps2=NAN;
     float post_response_window_ms=NAN;
     receiving_arc_aid::ReturnState history_state;

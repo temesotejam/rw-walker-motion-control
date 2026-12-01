@@ -193,12 +193,215 @@ def read_groups(folders):
     return groups
 
 
+def stride_observations(folder):
+    """Both swing feet, from their opening physical ZERO to the next physical ZERO."""
+    run = json.loads((folder/'header.json').read_bytes())['run_start_us']
+    meta = json.loads((folder/'metadata.json').read_bytes())
+    energy = meta['walking_energy']
+    if (energy['truncated'] or len(energy['records']) != energy['total'] or
+            meta.get('metadata_event_detail_truncated') or meta.get('energy_control_autonomous_event_overflow')):
+        raise ValueError(f'Incomplete motion events for {run}')
+    (ft, received, left, right), (bt, roll, fore, speed, _) = read_samples(folder, meta)
+    zeros = [z for z in meta['energy_control_autonomous_zero_cross_events'] if z['event_kind'] == 'energy_control_zero_cross']
+    peaks = {p['peak_time_ms']: p for p in meta['energy_control_autonomous_peak_events']}
+    normal = {w['peak_ms']: w for w in energy['records'] if not (w['return_event'] or w['optional'] or w['rescue'])}
+    restart = meta['walking_restart']
+    restarts = [r[restart['columns'].index('start_ms')] for r in restart['rows']]
+    frames = [f for f in meta['foot_frames'] if f['state_id'] == 3 and f['measurement_time_us'] >= 0 and f['control_observed_us']]
+    raw_time = np.array([f['measurement_time_us']/1000 for f in frames])
+    with (folder/'timeseries.csv').open(encoding='utf-8-sig', newline='') as stream:
+        yaw_trace = [(int(r['t_test_ms']), float(r['gyro_heading_deg'])) for r in csv.DictReader(stream)
+                     if r['state_id'] == '3' and r['gyro_heading_valid'] == '1']
+    yt, yaw = np.array(yaw_trace).T
+    yaw = np.unwrap(yaw, period=360)
+    swings = []
+    for zero, following in zip(zeros, zeros[1:]):
+        t, end = zero['zero_cross_time_ms'], following['zero_cross_time_ms']
+        apex, side = following['previous_peak_time_ms'], zero['physical_next_peak_side']
+        peak, command = peaks.get(apex), normal.get(zero['previous_peak_time_ms'])
+        if (not peak or not command or command['side'] != side or abs(command['time_ms']-t) > 8 or
+                following['physical_next_peak_side'] != -side or peak['physical_peak_side'] != side or
+                not 50 <= apex-t <= 520 or not 50 <= end-apex <= 520 or any(t <= r < end for r in restarts)):
+            continue
+        after = np.searchsorted(raw_time, end)
+        if (not 0 < after < len(frames) or raw_time[after]-raw_time[after-1] > 75 or
+                not all(f[k] for f in frames[after-1:after+1] for k in CAMERA_FLAGS)):
+            continue
+        if not brackets(ft, t-60, end, 75) or not brackets(bt, t-60, end, 20):
+            continue
+        j = np.searchsorted(received, t, side='right')-1
+        i = np.searchsorted(bt, t)-1
+        if j < 2 or t-ft[j] > 75 or ft[j]-ft[j-2] > 75 or i < 1 or t-bt[i] > 10:
+            continue
+        swing, other = (left, right) if side > 0 else (right, left)
+        samples = swing[(ft >= t) & (ft <= end)]
+        if len(samples) < 6:
+            continue
+        grid = np.arange(t, end, 5.)
+        body = side*np.interp(grid, bt, roll)
+        start = np.interp(t, ft, swing)
+        record = dict(run=run, side='left' if side > 0 else 'right', zero_ms=t, end_ms=end,
+                      stage=zero['startup_target_deg'], peak=peak['peak_amplitude_deg'],
+                      entry_speed=zero['zero_cross_abs_rate_dps'], entry_foot=swing[j], other_foot=other[j],
+                      entry_fore=fore[i], entry_fore_rate=25*(fore[i]-np.interp(bt[i]-40,bt,fore)),
+                      start_angle=start, excursion=float(np.partition(samples,-2)[-2]-start),
+                      retained=np.interp(end,ft,swing), dwell=.005*np.count_nonzero(body >= 4),
+                      area=.005*np.maximum(0.,body-3).sum())
+        swings.append(record)
+    pairs = []
+    for l, r in zip(swings, swings[1:]):
+        if l['side'] != 'left' or r['side'] != 'right' or l['end_ms'] != r['zero_ms']:
+            continue
+        a, b = l['zero_ms'], r['end_ms']
+        if not brackets(yt, a, b, 25):
+            continue
+        pairs.append(dict(run=run, start_ms=a, end_ms=b, left=l['excursion'], right=r['excursion'],
+                          left_peak=l['peak'], right_peak=r['peak'], left_dwell=l['dwell'], right_dwell=r['dwell'],
+                          left_retained=l['retained'], right_retained=r['retained'],
+                          left_stage=l['stage'], right_stage=r['stage'],
+                          yaw_deg=float(np.interp(b,yt,yaw)-np.interp(a,yt,yaw))))
+    return run, swings, pairs
+
+
+def paired_stride_report(train_ids, held_ids, external_ids):
+    """Estimate foot/body relations and report the recorded low-turn start separately."""
+    sets = {}
+    for name, paths in [('training',train_ids),('held_out',held_ids),('external',external_ids)]:
+        events, cycles = [], []
+        ids = set()
+        for path in paths:
+            rid, swings, pairs = stride_observations(path)
+            if rid in ids or any(rid in values['runs'] for values in sets.values()):
+                raise ValueError(f'Duplicate trial {rid}')
+            ids.add(rid)
+            events.extend(swings)
+            cycles.extend(pairs)
+        sets[name] = dict(runs=ids, events=events,pairs=cycles)
+    training = sets['training']
+    if len(training['runs']) < 2:
+        raise ValueError('At least two independent training trials are required')
+    def linear(rows, fields, target='excursion'):
+        counts = {rid: sum(r['run']==rid for r in rows) for rid in {r['run'] for r in rows}}
+        weights = np.array([1/np.sqrt(counts[r['run']]) for r in rows])
+        return np.linalg.lstsq(weights[:,None]*matrix(rows,fields),weights*np.array([r[target] for r in rows]),rcond=None)[0]
+    def err(rows, fields, c):
+        return np.maximum(0.,matrix(rows,fields) @ c) - [r['excursion'] for r in rows]
+    scores, coverage = {}, {}
+    for side, nominal in [('left',4.7),('right',5.1)]:
+        old = [r for r in training['events'] if r['side'] == side]
+        near = [r['excursion'] for r in old if abs(r['peak']-nominal) <= .25]
+        coverage[side] = dict(training_peak_range=np.percentile([r['peak'] for r in old],[0,100]).tolist(),
+                              tested_peak_deg=nominal, radius_deg=.25, count=len(near),
+                              excursion_p10_p50_p90=np.percentile(near,[10,50,90]).tolist() if near else [])
+        scores[side] = {}
+        for fields in [(), ('entry_speed',), ('entry_foot','other_foot'), ('entry_speed','entry_fore','entry_fore_rate'),
+                       ('peak',), ('peak','entry_foot'), ('dwell',), ('area',)]:
+            coeff = linear(old,fields)
+            cv = np.concatenate([err([r for r in old if r['run'] == rid],fields,
+                                    linear([r for r in old if r['run'] != rid],fields)) for rid in training['runs']
+                                 if any(r['run'] == rid for r in old)])
+            result = dict(features=list(fields), coefficients=coeff.tolist(), old_leave_one_run_out=metrics(cv))
+            for name, data in sets.items():
+                if name == 'training':
+                    continue
+                selected = [r for r in data['events'] if r['side'] == side]
+                if selected:
+                    result[name] = metrics(err(selected,fields,coeff))
+            scores[side]['+'.join(fields) or 'constant'] = result
+    def describe(rows):
+        fields = ('left','right','left_peak','right_peak','left_dwell','right_dwell','left_retained','right_retained','yaw_deg')
+        return dict(count=len(rows),run_count=len({r['run'] for r in rows}),
+                    quartiles={k: np.percentile([r[k] for r in rows],[25,50,75]).tolist() for k in fields} if rows else {})
+    references = {}
+    for name, data in sets.items():
+        qualifies = [r for r in data['pairs'] if min(r['left'],r['right']) >= 1 and abs(r['yaw_deg']) < 1.5]
+        references[name] = dict(start=describe([r for r in qualifies if r['end_ms'] <= 6000 and
+            min(r['left_stage'],r['right_stage']) >= 4.5 and max(r['left_stage'],r['right_stage']) <= 5.5]),
+            middle=describe([r for r in qualifies if 6000 <= r['start_ms'] and r['end_ms'] <= 14000]))
+    yaw_scores = {}
+    for fields in [(), ('left','right')]:
+        old = training['pairs']
+        coef = linear(old,fields,'yaw_deg')
+        def yaw_error(records, coeff):
+            return matrix(records,fields) @ coeff - [r['yaw_deg'] for r in records]
+        cv = np.concatenate([yaw_error([r for r in old if r['run'] == rid],
+                                       linear([r for r in old if r['run'] != rid],fields,'yaw_deg'))
+                             for rid in training['runs'] if any(r['run'] == rid for r in old)])
+        result = dict(features=list(fields), coefficients=coef.tolist(), old_leave_one_run_out=metrics(cv))
+        for name, data in sets.items():
+            if name != 'training' and data['pairs']:
+                result[name] = metrics(yaw_error(data['pairs'],coef))
+        yaw_scores['+'.join(fields) or 'constant'] = result
+    return dict(unit='degrees except for dwell (seconds), area (degree seconds) and corresponding rates',
+                target='Second-highest measured swing-foot angle between its physical ZERO crossings minus its angle at the opening ZERO.',
+                endpoint_features='peak, dwell and area are achieved after the decision. Entry features were available at ZERO.',
+                reference='Both feet advanced at least one measured degree and absolute full-cycle integrated gyro yaw was under 1.5 degrees.',
+                scores=scores, coverage=coverage, low_turn_pairs=references, signed_cycle_yaw=yaw_scores,
+                events=sum((v['events'] for v in sets.values()),[]), pairs=sum((v['pairs'] for v in sets.values()),[]))
+
+
+def compare_floor_tracks(pairs, files):
+    """Measure displacement over the same gyro cycles, using paired-marker video frames."""
+    by_trial = {}
+    for path in files:
+        run = int(path.stem.removeprefix('video-floor-'))
+        if run in by_trial or not any(r['run'] == run for r in pairs):
+            raise ValueError(f'Duplicate or unmatched floor track: {path}')
+        with path.open(encoding='utf-8-sig', newline='') as stream:
+            frames = [(float(r['elapsed_s']), float(r['floor_x_mm']), float(r['floor_y_mm']))
+                      for r in csv.DictReader(stream) if r['tracking'] == 'both']
+        if not frames:
+            by_trial[run] = []
+            continue
+        samples = np.asarray(frames)
+        times, xy = samples[:, 0], samples[:, 1:]
+
+        def position(ms):
+            at = ms / 1000
+            window = np.abs(times - at) <= .067
+            if window.sum() < 2 or not times[window].min() <= at <= times[window].max():
+                return None
+            return np.median(xy[window], axis=0)
+
+        checked = []
+        for r in pairs:
+            if r['run'] != run:
+                continue
+            start, end = position(r['start_ms']), position(r['end_ms'])
+            if start is None or end is None:
+                continue
+            dx, dy = end - start
+            checked.append(dict(start_ms=r['start_ms'], end_ms=r['end_ms'], dx_mm=float(dx), dy_mm=float(dy),
+                                left_deg=r['left'], right_deg=r['right'], yaw_deg=r['yaw_deg'],
+                                reference=min(r['left'],r['right']) >= 1 and abs(r['yaw_deg']) < 1.5
+                                and r['end_ms'] <= 6000 and min(r['left_stage'],r['right_stage']) >= 4.5
+                                and max(r['left_stage'],r['right_stage']) <= 5.5))
+        by_trial[run] = checked
+    return by_trial
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--train', type=Path, nargs='+', required=True, metavar='DECODED')
     parser.add_argument('--holdout', type=Path, nargs='+', required=True, metavar='DECODED')
     parser.add_argument('--output', type=Path, help='Write complete JSON including all events; default stdout')
+    parser.add_argument('--paired-stride', action='store_true', help='Compare both swing feet and extract observed low-turn pairs')
+    parser.add_argument('--external', type=Path, nargs='*', default=[], metavar='DECODED', help='Additional independent validation trials for --paired-stride')
+    parser.add_argument('--floor-tracks', type=Path, nargs='+', metavar='CSV',
+                        help='For --paired-stride, compare synchronized video-floor-<run>.csv hip positions')
     args = parser.parse_args()
+    if args.floor_tracks and not args.paired_stride:
+        parser.error('--floor-tracks requires --paired-stride')
+    if args.paired_stride:
+        report = paired_stride_report(args.train,args.holdout,args.external)
+        if args.floor_tracks:
+            report['floor_displacement'] = compare_floor_tracks(report['pairs'],args.floor_tracks)
+        content = json.dumps(report, indent=2, allow_nan=False)
+        if args.output:
+            args.output.write_text(content+'\n',encoding='utf-8')
+        else:
+            print(content)
+        raise SystemExit
     train, test = read_groups(args.train), read_groups(args.holdout)
     if train.keys() & test.keys():
         parser.error('The same recording appears in both groups')

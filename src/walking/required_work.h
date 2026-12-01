@@ -559,7 +559,7 @@ class FootAtReturnZero {
   struct Sample {
     uint32_t ms=0,command_ms=0,end_ms=0,peak_ms=0;
     uint16_t width_ms=0;
-    float angle_deg=NAN,rate_dps=NAN,work_j=NAN,apex_deg=NAN;
+    float angle_deg=NAN,rate_dps=NAN,work_j=NAN,apex_deg=NAN,elapsed_work_j=NAN,excursion_deg=NAN;
     bool matchesPeak(uint32_t latest_peak,uint32_t now) const {
       return command_ms && width_ms && end_ms>=command_ms && end_ms-command_ms>=width_ms &&
           end_ms<peak_ms && peak_ms==latest_peak && peak_ms-command_ms<=520 &&
@@ -567,7 +567,7 @@ class FootAtReturnZero {
     }
   };
   void reset() {
-    count_=0;head_=0;command_side_=0;pending_side_=0;
+    count_=0;head_=0;last_ready_ms_=0;command_side_=0;pending_side_=0;
     samples_[0]={};samples_[1]={};
   }
   void observe(const return_observation_policy::FootFrame& f,uint16_t run) {
@@ -580,10 +580,12 @@ class FootAtReturnZero {
     head_=(head_+1)%kFrames;
     auto& entry=frames_[head_];
     entry.run=run;entry.ms=f.frame_ms;entry.left=valid?f.left_deg:NAN;entry.right=valid?f.right_deg:NAN;
+    last_ready_ms_=f.ready_ms;
     if (count_<kFrames) ++count_;
     if (pending_side_ && f.frame_ms>=samples_[pending_side_>0].ms) {
       auto& s=samples_[pending_side_>0];
       s.angle_deg=angleAt(pending_side_,s.ms);
+      if (std::isfinite(s.angle_deg)) s.excursion_deg=observedExcursion(pending_side_,s);
       pending_side_=0;
     }
   }
@@ -600,27 +602,59 @@ class FootAtReturnZero {
     if (command_side_==receiving && command_ms_<opposite_peak && opposite_peak<zero &&
         zero-command_ms_<=1500) {
       s.ms=zero;s.command_ms=command_ms_;s.end_ms=command_end_ms_;s.peak_ms=opposite_peak;s.width_ms=command_width_ms_;
-      s.rate_dps=command_rate_;s.work_j=command_work_;
+      s.rate_dps=command_rate_;s.work_j=command_work_;s.elapsed_work_j=command_elapsed_work_;
       s.apex_deg=angleAt(receiving,opposite_peak);
-      if (count_ && frames_[head_].ms>=zero) s.angle_deg=angleAt(receiving,zero);
+      if (count_ && frames_[head_].ms>=zero) {
+        s.angle_deg=angleAt(receiving,zero);
+        if (std::isfinite(s.angle_deg)) s.excursion_deg=observedExcursion(receiving,s);
+      }
       else pending_side_=receiving;
     }
     command_side_=0;
   }
   void commanded(int side,uint32_t zero,float rate,float work,uint16_t width_ms=0) {
     command_side_=side;command_ms_=zero;command_rate_=rate;command_work_=work;command_width_ms_=width_ms;
-    command_end_ms_=0;
+    command_end_ms_=0;command_elapsed_work_=NAN;
   }
-  void completed(int side,uint32_t zero,uint32_t start,uint32_t end) {
+  void completed(int side,uint32_t zero,uint32_t start,uint32_t end,float elapsed_work=NAN) {
     if (command_side_==side && command_ms_==zero && start>=zero && end>=start &&
-        command_width_ms_ && end-start>=command_width_ms_) command_end_ms_=end;
+        command_width_ms_ && end-start>=command_width_ms_) {
+      command_end_ms_=end;command_elapsed_work_=elapsed_work;
+    }
   }
   void interrupted(int side,uint32_t zero) {
     if (command_side_==side && command_ms_==zero) command_side_=0;
   }
   const Sample& sample(int side) const {return samples_[side>0];}
+  // This ZERO has just closed the latest left swing. Already received exposures
+  // bound its second-highest angle even while the crossing image is in flight.
+  float leftExcursionLowerBound(uint16_t run,uint32_t zero,uint32_t peak,uint32_t now) const {
+    const auto& left=sample(1);
+    if (!fresh(run,now) || last_ready_ms_>now || left.ms!=zero || !left.matchesPeak(peak,now) ||
+        !std::isfinite(left.elapsed_work_j) || peak-left.command_ms<50 ||
+        zero-peak<50 || zero-peak>520) return NAN;
+    return observedExcursion(1,left);
+  }
  private:
   struct Frame {uint16_t run=0;uint32_t ms=0;float left=NAN,right=NAN;};
+  float observedExcursion(int side,const Sample& s) const {
+    const float start=angleAt(side,s.command_ms);
+    if (!std::isfinite(start)) return NAN;
+    float high=-INFINITY,second=-INFINITY;
+    uint32_t newer=s.ms;
+    unsigned valid=0;
+    for (unsigned i=0;i<count_;++i) {
+      const auto& f=frames_[(head_+kFrames-i)%kFrames];
+      if (f.ms<s.command_ms) break;
+      const float v=side>0?f.left:f.right;
+      if (f.ms>s.ms || !std::isfinite(v)) continue;
+      if (newer-f.ms>75) return NAN;
+      newer=f.ms;++valid;
+      if (v>=high) {second=high;high=v;}
+      else if (v>second) second=v;
+    }
+    return valid>=6 && newer-s.command_ms<=75 ? second-start : NAN;
+  }
   float angleAt(int side,uint32_t ms) const {
     const Frame* after=nullptr;
     for (unsigned i=0;i<count_;++i) {
@@ -639,11 +673,12 @@ class FootAtReturnZero {
   static constexpr unsigned kFrames=64;
   Frame frames_[kFrames]{};
   unsigned count_=0,head_=0;
+  uint32_t last_ready_ms_=0;
   Sample samples_[2]{};
   int command_side_=0,pending_side_=0;
   uint32_t command_ms_=0,command_end_ms_=0;
   uint16_t command_width_ms_=0;
-  float command_rate_=NAN,command_work_=NAN;
+  float command_rate_=NAN,command_work_=NAN,command_elapsed_work_=NAN;
 };
 #endif
 // With a faster entry than calibrated passive returns, the previous completed
@@ -660,7 +695,74 @@ constexpr float kReachWorkJPerDegree=30.6e-6f;
 constexpr float kStrongPeakGain=1.0961082f; // Change in peak energy / change in wheel work.
 constexpr float kStrongReferenceDeg=6.5f;
 #if WALKING_EVENT_ENERGY
+struct ExcursionTarget {float foot_deg=NAN,body_deg=NAN,work_j=NAN;};
+inline float excursionBody(int side) {return side>0?(1.4f+1.34f)/.58f:(3.6f+4.46f)/1.59f;}
+inline bool excursionCycle(const gait_turn::Result& cycle,uint32_t now,float stage,
+    const FootAtReturnZero::Sample& own,const FootAtReturnZero::Sample& other,int side) {
+  if (!(stage>=5.5f && stage<=8.f && cycle.end_ms>cycle.start_ms && now>=cycle.end_ms &&
+        now-cycle.end_ms<=cycle.end_ms-cycle.start_ms && side!=0)) return false;
+  const auto signed_foot=gait_turn::footTurnSign(cycle);
+  if (cycle.reason==gait_turn::Reason::Confirmed)
+    return signed_foot==1 && cycle.turn_sign==1 && cycle.weak_side==-1;
+  if ((cycle.reason!=gait_turn::Reason::Balanced && cycle.reason!=gait_turn::Reason::NoTurn &&
+       cycle.reason!=gait_turn::Reason::Pending) || signed_foot<0 || cycle.turn_sign<0 ||
+      !own.command_ms || other.ms!=own.command_ms || !other.matchesPeak(other.peak_ms,now) ||
+      !std::isfinite(other.elapsed_work_j) || !std::isfinite(other.excursion_deg)) return false;
+  // Both completed swing windows must support the observed right-ahead gait.
+  return side>0?other.excursion_deg>=own.excursion_deg:own.excursion_deg>=other.excursion_deg;
+}
+// One achieved foot excursion per swing, measured relative to its start.
+// Each side has a different measured excursion-versus-body-angle relation.
+inline ExcursionTarget excursionTarget(const lateral_energy::Geometry& geometry,int side,
+    const FootAtReturnZero::Sample& previous,float prior_peak,float stage,float speed,float base_work) {
+  if ((side!=1 && side!=-1) || !(prior_peak>0 && stage>0 && stage<=8 && base_work>0) ||
+      !std::isfinite(previous.excursion_deg)) return {};
+  const bool left=side>0;
+  const auto c=lateral_energy::workCoefficients(side,true);
+  const float max_work=left?kLeftPlacementMaxJ:380.e-6f;
+  if (!(previous.elapsed_work_j>0 && previous.elapsed_work_j<=max_work &&
+        previous.rate_dps>=c.rate_min_dps && previous.rate_dps<=c.rate_max_dps &&
+        speed>=c.rate_min_dps && speed<=c.rate_max_dps)) return {};
+  const float foot=left?1.4f:3.6f;
+  const float body=std::fmin(stage,excursionBody(side));
+  // Only the right-swing fit improved with the change in entry kinetic energy.
+  const float entry_j=left?0.f:.11e-6f*(speed*speed-previous.rate_dps*previous.rate_dps);
+  float height_change=lateral_energy::potential(geometry,body)-lateral_energy::potential(geometry,prior_peak);
+  const float foot_error=foot-previous.excursion_deg;
+  // If the completed foot disagrees beyond the measured prediction error,
+  // hold its achieved peak instead of correcting height in the wrong direction.
+  if (std::fabs(foot_error)>(left?.2f:.5f) && height_change*foot_error<0) height_change=0;
+  const float missing=height_change-entry_j;
+  const float need=std::min(max_work,std::max(0.f,previous.elapsed_work_j+missing/(left?kLeftPeakGain:kStrongPeakGain)));
+  // Retain half of a proposed decrease to preserve momentum for the return.
+  ExcursionTarget out;
+  out.foot_deg=foot;out.body_deg=body;out.work_j=need<base_work?.5f*(base_work+need):need;
+  return out;
+}
 constexpr float kLeftSwingReferenceDeg=3.9f; // Observed lateral body peak associated with left-foot swing.
+constexpr float kReachLossSlope=29.4f, kReachLossOffset=116.2f; // deg/s² per degree, and deg/s²
+// The passive fit covers the next half degree only. Use it to corroborate
+// worsening loss; never extend its deceleration to the rest of the return.
+inline float earlyLeftReleaseFloor(const lateral_energy::Geometry& geometry,const gait_turn::Result& cycle,
+    const FootAtReturnZero::Sample& left,uint32_t left_peak_ms,uint32_t departure_ms,uint32_t now,
+    float left_peak_deg,float reach_deg,float observed_decel,float distance,float speed) {
+  const auto coeff=walking_energy_policy::passiveCoefficients(1);
+  if (cycle.reason!=gait_turn::Reason::Confirmed || cycle.weak_side!=-1 || cycle.turn_sign!=1 ||
+      gait_turn::footTurnSign(cycle)!=1 || !cycle.start_ms || cycle.end_ms<=cycle.start_ms ||
+      !(cycle.mid_ms<left_peak_ms && left_peak_ms<=cycle.end_ms && cycle.end_ms<departure_ms &&
+        departure_ms<now && now-cycle.end_ms<=cycle.end_ms-cycle.start_ms) ||
+      !left.matchesPeak(left_peak_ms,now) || !(left_peak_deg>0 && left_peak_deg<kLeftSwingReferenceDeg) ||
+      !(left.rate_dps>0 && std::isfinite(left.rate_dps) && distance>=1.45f && distance<=6.15f &&
+        speed>=20.75f && speed<=30.6f && reach_deg>=1.f && reach_deg<=8.f && observed_decel>0 &&
+        kReachLossSlope*reach_deg-kReachLossOffset>observed_decel))
+    return 0;
+  const float k=coeff.omega2_j*lateral_energy::kRadPerDeg*lateral_energy::kRadPerDeg;
+  const float missing_height=lateral_energy::potential(geometry,kLeftSwingReferenceDeg)-
+                             lateral_energy::potential(geometry,left_peak_deg);
+  const float reference=std::fmin(k*coeff.rate_max_dps*coeff.rate_max_dps,k*left.rate_dps*left.rate_dps+missing_height);
+  // A negative signed coast margin includes the work to reach the centre.
+  return std::fmax(0.f,reference-k*(speed*speed-2.f*observed_decel*distance));
+}
 constexpr float kTransferWorkFraction=.25f;
 constexpr float kTransferReferenceDeg=7.f; // Allow 0.5 degree of forecast error above 6.5.
 // Reduce the strong right swing only. Unused time is already carried to the

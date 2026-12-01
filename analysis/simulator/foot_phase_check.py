@@ -1,6 +1,7 @@
-"""Check whether adding both measured foot rates improves the ZERO-arrival predictor."""
+"""Check measured foot rates for ZERO arrival or foot placement for passive return loss."""
 import argparse
 from bisect import bisect_right
+from collections import Counter
 import json
 import math
 from pathlib import Path
@@ -12,6 +13,9 @@ import return_model
 
 
 SECTIONS = (4.5, 3., 2.)
+LOSS_TRAIN = (131124598, 257394779, 393487780, 523291856, 81979184,
+              36604545, 67404713, 178941299, 69864962)
+LOSS_TEST = (54978555, 164514366)
 
 
 def camera_checks(folder, history, episodes):
@@ -162,8 +166,145 @@ def run(recordings_root):
     return report
 
 
+def passive_loss_bands(folder, run_id):
+    """One unpowered, 0.5-degree inward arc per qualifying left-swing half-cycle.
+
+    Features use a published pair and a body sample delivered by the decision.
+    A pulse or missing measurement before the label censors the selected band.
+    """
+    from approach_energy import pose
+    from receiving_carry import audit
+
+    meta = json.loads((folder / 'metadata.json').read_bytes())
+    header = json.loads((folder / 'header.json').read_bytes())
+    if header['run_start_us'] != run_id or meta['walking_energy']['truncated']:
+        raise ValueError(f'Wrong or incomplete trial in {folder}')
+    epoch = audit.measurement_epoch(meta)
+    if epoch is None:
+        raise ValueError(f'Missing measurement epoch for {run_id}')
+    samples = list(return_model.read_rows(folder, 'timeseries'))
+    t, speed, angle = (np.asarray(series, dtype=float) for series in audit.gyro_samples(meta, samples, epoch))
+    control = [r for r in samples if r['state_id'] == '3' and r['body_rate_sample_time_us']]
+    # Logged deliveries have millisecond resolution. Wait out the final fraction.
+    ready = np.array([int(r['t_test_ms']) + 1 for r in control])
+    packets = list(return_model.read_rows(folder, 'foot_periodic'))
+    publish = np.array([int(p['publish_us']) / 1000 for p in packets])
+    frames = {f['sequence']: f for f in meta['foot_frames'] if f['state_id'] == 3}
+    energy = meta['walking_energy']
+    fore0 = energy['fore_aft_motion_guard']['start_roll_deg']
+    outputs = [r for r in energy['records'] if r['executed']]
+    flags = ('timestamp_valid', 'frame_valid', 'zero_ready', 'left_valid', 'right_valid',
+             'left_control_range_ok', 'right_control_range_ok')
+    peaks = meta['energy_control_autonomous_peak_events']
+    results = []
+    for index, peak in enumerate(peaks):
+        if peak['physical_peak_side'] != -1:
+            continue
+        pk = peak['peak_time_ms']
+        confirmed = peak['peak_telemetry_capture_time_ms']
+        until = min(pk + 900, peaks[index+1]['peak_time_ms'] if index+1 < len(peaks) else t[-1],
+                    *(r['output_start_ms'] for r in outputs if r['peak_ms'] == pk and r['output_start_ms'] > confirmed))
+        start, stop = np.searchsorted(publish, [max(pk + 60, confirmed), until])
+        for j in range(start, stop):
+            now = publish[j] + .01
+            ci = np.searchsorted(ready, now, side='right') - 1
+            p = packets[j]
+            if ci < 0 or p['left_sequence'] != p['right_sequence'] or not p['left_est_deg'] or not p['right_est_deg']:
+                continue
+            f = frames.get(int(p['left_sequence']))
+            if (not f or not all(f.get(k) for k in flags) or not 0 <= now-f['measurement_time_us']/1000 <= 75 or
+                    not epoch <= f['control_observed_us'] <= epoch+publish[j]*1000+1):
+                continue
+            r = control[ci]
+            g = np.searchsorted(t, ((int(r['body_rate_sample_time_us']) - epoch) & 0xffffffff)/1000)
+            if g >= len(t) or not 0 <= now-t[g] <= 10:
+                continue
+            distance = -angle[g]
+            returned = peak['peak_amplitude_deg'] - distance
+            if returned > 2.75:
+                break
+            if returned < 2 or not .85 <= distance <= 12 or not 3 <= speed[g] <= 35:
+                continue
+            left, right = float(p['left_est_deg']), float(p['right_est_deg'])
+            fore = float(r['roll_mekf_abs_deg']) - fore0
+            if max(abs(left), abs(right)) > 20 or abs(fore) > 10:
+                continue
+            # Camera forward is positive. CAD hinge angles have the opposite sign.
+            gap = pose(-left, -right, fore, angle[g])[1]
+            if gap < 0:
+                continue
+            h = np.searchsorted(t, t[g] - 20, side='right') - 1
+            if h < 0 or t[g]-t[h] > 30 or max(np.diff(t[h:g+1]), default=100) > 12:
+                continue
+            loss = (speed[h]-speed[g])*1000/(t[g]-t[h])
+            # Freeze this first eligible snapshot. Once chosen, do not substitute
+            # a later sample even when the future interval cannot be scored.
+            if loss < 0:
+                break
+            low, high = np.searchsorted(t, [now, min(until, now + 200)])
+            for end in range(low, high):
+                if t[end]-t[end-1] > 12 or speed[end] < 0:
+                    break
+                if angle[end] < angle[g] + .5:
+                    continue
+                if angle[end] <= angle[end-1]:
+                    break
+                alpha = (angle[g] + .5 - angle[end-1])/(angle[end]-angle[end-1])
+                end_ms = t[end-1] + alpha*(t[end]-t[end-1])
+                if end_ms-now < 8 or any(o['output_end_ms'] > t[g] and o['output_start_ms'] < t[end] for o in outputs):
+                    break
+                end_speed = speed[end-1] + alpha*(speed[end]-speed[end-1])
+                # Divisor 2*0.5°=1°; deceleration expressed in degrees/s².
+                results.append(dict(run=run_id, peak_ms=pk, decision_ms=now, band_end_ms=end_ms,
+                                    gyro_ms=t[g], exposure_ms=f['measurement_time_us']/1000,
+                                    body_distance_deg=distance, speed_dps=speed[g], gap_mm=gap,
+                                    foot_difference_deg=right-left, observed_decel=loss,
+                                    next_decel=speed[g]**2-end_speed**2))
+                break
+            break
+    return results
+
+
+def passive_loss_report(root):
+    """Fit on nine earlier trials and score on complete excluded trials."""
+    local = root.resolve()
+    rows = []
+    for run_id in LOSS_TRAIN + LOSS_TEST:
+        directory = local / str(run_id)
+        if (directory/'decoded').is_dir():
+            directory = directory/'decoded'
+        rows.extend(passive_loss_bands(directory, run_id))
+    def coefficients(group):
+        counts = Counter(r['run'] for r in group)
+        w = np.array([1/math.sqrt(counts[r['run']]) for r in group])
+        x = np.array([[1., r['foot_difference_deg']] for r in group])
+        return np.linalg.lstsq(x*w[:,None], np.array([r['next_decel'] for r in group])*w, rcond=None)[0]
+    reports = {}
+    for rid in LOSS_TRAIN + LOSS_TEST:
+        c = coefficients([r for r in rows if r['run'] in LOSS_TRAIN and r['run'] != rid])
+        reports[rid] = c.tolist()
+        for r in rows:
+            if r['run'] == rid:
+                r['forecast'] = max(r['observed_decel'], c[0] + c[1]*r['foot_difference_deg'])
+    score = {}
+    for name, ids in [('earlier_leave_one_trial_out', LOSS_TRAIN), ('latest_held_out', LOSS_TEST)]:
+        selected = [r for r in rows if r['run'] in ids]
+        y, baseline, forecast = (np.array([r[k] for r in selected]) for k in ('next_decel','observed_decel','forecast'))
+        # Positive-direction kinetic coefficient in µJ/(deg/s)^2, band width .5°.
+        k = .1019214
+        warned = forecast > baseline
+        worsened = y > baseline
+        score[name] = dict(count=len(selected), original_mae_uJ=float(k*np.abs(baseline-y).mean()),
+                           forecast_mae_uJ=float(k*np.abs(forecast-y).mean()),
+                           indications=int(np.sum(warned)), correct_indications=int(np.sum(warned & worsened)),
+                           false_indications=int(np.sum(warned & ~worsened)), missed=int(np.sum(~warned & worsened)))
+    return dict(scores=score, coefficients_per_test_run=reports, observations=rows)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('recordings_root', type=Path)
+    parser.add_argument('--passive-loss', action='store_true', help='Check positive-direction loss over 0.5 deg of unpowered travel')
     args = parser.parse_args()
-    print(json.dumps(run(args.recordings_root), indent=2, allow_nan=False))
+    result = passive_loss_report(args.recordings_root) if args.passive_loss else run(args.recordings_root)
+    print(json.dumps(result, indent=2, allow_nan=False))

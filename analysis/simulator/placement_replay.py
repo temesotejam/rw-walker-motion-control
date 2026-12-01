@@ -18,6 +18,14 @@ recorded right pulse, projects its time credit into the next left decision
 and evaluates the latter with the phase2 policy. It keeps the other recorded
 pulses and guard histories fixed. The change in right peak is a local
 sensitivity, not an observed change in the next mechanical crossing.
+
+With --stride-work, replay the bilateral foot-excursion targets against the
+physical ZERO main commands on decoded phase3 recordings. Use the recorded
+motion and completed pulses to reconstruct the information available at each
+decision. Elapsed-time differences affect the immediately following half's
+allowance. Results give outgoing widths, not a gait trajectory.
+The latest left-foot excursion lower bound uses only images already received
+when the right command was selected, even when its closing image arrives later.
 """
 import argparse
 import csv
@@ -33,7 +41,7 @@ import numpy as np
 
 from arrival_calibration import angle, potential
 from foot_placement import aligned_start, events as placement_events
-from foot_release_phase import CAMERA_FLAGS, RELEASE_DEG, events as release_events, read_samples
+from foot_release_phase import CAMERA_FLAGS, RELEASE_DEG, events as release_events, read_samples, relative_ms
 from foot_work_balance import PEAK_GAIN
 
 
@@ -66,6 +74,78 @@ int main() {
     }
     Input in;
     float tau;
+    if (op=='F') {
+      gait_turn::Result cycle;
+      gait_turn_energy::FootAtReturnZero::Sample history[2]; // own, opposite
+      static int last_ms=0,last_saving=0;
+      int reason,weak,turn,previous_ms,spent,remaining,timing,borrow,observed,inputs_valid;
+      float own_peak,observed_work,latest_left,latest_left_charge;
+      std::cin>>side>>ms>>rpm>>in.rate_dps>>in.body_angle_deg>>in.target_deg>>in.previous_peak_deg>>own_peak
+              >>in.initial_current_ma>>in.goal_current_ma>>tau>>in.pulse_residual_j>>previous_ms
+              >>spent>>remaining>>timing>>borrow>>observed>>observed_work>>inputs_valid
+              >>cycle.start_ms>>cycle.end_ms>>reason>>weak>>turn>>cycle.aligned_reach_right_minus_left_deg
+              >>cycle.left_swing_deg>>cycle.right_swing_deg>>latest_left>>latest_left_charge;
+      for (auto& h:history) {
+        float charge;
+        std::cin>>h.command_ms>>h.width_ms>>h.end_ms>>h.peak_ms>>h.ms>>h.excursion_deg>>h.rate_dps>>h.elapsed_work_j>>charge;
+        if (!lateral_energy::chargeSupported(lateral_energy::workCoefficients(side,true),charge,true)) h.elapsed_work_j=NAN;
+        if (!h.command_ms) h.excursion_deg=h.elapsed_work_j=NAN;
+      }
+      auto& own=history[0];auto& other=history[1];
+      cycle.weak_side=weak;cycle.turn_sign=turn;cycle.reason=static_cast<gait_turn::Reason>(reason);
+      // Keep the observed aids and lateness. Change only the preceding main's duration.
+      const int new_spent=std::max(0,spent-(last_ms==previous_ms?last_saving:0));
+      auto allowance=[](int used){return std::clamp(160-used,0,80);};
+      remaining=std::max(0,remaining+allowance(new_spent)-allowance(spent));
+      const int credit=borrow && new_spent>0 && new_spent<80?80-new_spent:0;
+      const int available=remaining+credit;
+      in.side=side;in.event_energy=true;in.same_side_peak_deg=own_peak;
+      in.cap_ms=std::min(timing,remaining);
+      if (!current.prepare(tau)) continue;
+      auto record=[&](int applied,int base_ms,float base_uJ,int width,float work_uJ,float target_uJ,float body,int cap){
+        last_ms=ms;last_saving=observed-width;
+        std::cout<<ms<<' '<<applied<<' '<<base_ms<<' '<<base_uJ<<' '<<width<<' '<<work_uJ<<' '
+                 <<target_uJ<<' '<<body<<' '<<cap<<' '<<credit<<' '<<available<<'\n';
+      };
+      auto fallback=[&](int reason=0,float want=0,float body=0){
+        const int width=std::min(observed,available);
+        auto old=in;old.cap_ms=std::max(1,available);
+        const auto held=evaluateWidth(geometry,current,old,width);
+        record(reason,observed,observed_work,width,width==observed?observed_work:held.predicted_work_j*1e6f,want,body,available);
+      };
+      if (!inputs_valid || !own.matchesPeak(own.peak_ms,ms) || own.peak_ms-own.command_ms<50 ||
+          own.ms-own.peak_ms<50 || own.ms-own.peak_ms>520 ||
+          !gait_turn_energy::excursionCycle(cycle,ms,in.target_deg,own,other,side)) {fallback();continue;}
+      const auto ordinary=decide(geometry,current,in);
+      auto original_guard=wheel;
+      const auto old_width=original_guard.limit(side,rpm,true,ms,ordinary.width_ms);
+      const auto base=evaluateWidth(geometry,current,in,old_width);
+      if (!in.cap_ms || !old_width || !base.valid || !base.work_rate_supported || !base.charge_supported) {fallback();continue;}
+      const auto target=gait_turn_energy::excursionTarget(geometry,side,own,own_peak,in.target_deg,in.rate_dps,base.predicted_work_j);
+      if (!std::isfinite(target.work_j)) {fallback();continue;}
+      if (side==-1 && !(in.previous_peak_deg>=4.f && other.ms==own.command_ms && other.matchesPeak(other.peak_ms,ms) &&
+                       other.excursion_deg>=1.f && latest_left>=1.f &&
+                       lateral_energy::chargeSupported(lateral_energy::workCoefficients(1,true),latest_left_charge,true))) {
+        fallback(4,target.work_j*1e6f,target.body_deg);continue;
+      }
+      auto guard=wheel;
+      in.cap_ms=timing;in.foot_pulse_work_j=target.work_j;
+      const auto proposal=decide(geometry,current,in);
+      const auto guarded=guard.limit(side,rpm,true,ms,proposal.width_ms);
+      in.cap_ms=half_cycle_energy_budget::supportedMainWidth(old_width,base.q_mas,in.initial_current_ma,
+          in.goal_current_ma,std::min(timing,available));
+      const auto after=evaluateWidth(geometry,current,in,std::min(guarded,in.cap_ms));
+      if (!proposal.valid || !after.width_ms || !after.valid || !after.work_rate_supported || !after.charge_supported) {
+        fallback();continue;
+      }
+      const bool weak_left=side==1 && own.excursion_deg<1.4f && own_peak<std::min(in.target_deg,gait_turn_energy::excursionBody(1));
+      const int old_feasible=std::min(observed,available);
+      if (weak_left && after.width_ms<old_feasible) fallback(2,target.work_j*1e6f,target.body_deg);
+      else if (side<0 && after.width_ms>=old_feasible) fallback(3,target.work_j*1e6f,target.body_deg);
+      else record(1,old_width,base.predicted_work_j*1e6f,after.width_ms,after.predicted_work_j*1e6f,
+                  target.work_j*1e6f,target.body_deg,in.cap_ms);
+      continue;
+    }
     if (op=='B') {
       // Run the release's right-work controller on successive measured cycles.
       static gait_turn_energy::RightWorkTransfer memory;
@@ -588,6 +668,156 @@ def replay(folder, exe, compare_peak_arrival=False, compare_right_transfer=False
                 eligible=len(decisions),events=list(decisions.values()))
 
 
+def stride_work_replay(folder, exe):
+    header = json.loads((folder/'header.json').read_bytes())
+    run = header['run_start_us']
+    meta = json.loads((folder/'metadata.json').read_bytes())
+    audit = meta['walking_energy']
+    if (audit['truncated'] or audit['total'] != len(audit['records']) or
+            meta.get('metadata_event_detail_truncated') or meta.get('energy_control_autonomous_event_overflow')):
+        raise ValueError(f'Incomplete motion events in {folder}')
+    records = audit['records']
+    mains = {w['peak_ms']: w for w in records if ordinary(w)}
+    zeros = {z['previous_peak_time_ms']: z for z in meta['energy_control_autonomous_zero_cross_events']
+             if z['event_kind'] == 'energy_control_zero_cross'}
+    peaks = meta['energy_control_autonomous_peak_events']
+    # Only a previous *complete* window can construct its sample. The fixture
+    # reconstructs the last required exposure's delivery before any use at ZERO.
+    (exposure, received, left, right), _ = read_samples(folder,meta)
+    raw = [f for f in meta['foot_frames'] if f['state_id']==3 and f['measurement_time_us']>0 and f['control_observed_us']]
+    raw_times = [f['measurement_time_us']/1000 for f in raw]
+    restart = meta['walking_restart']
+    restarts = [r[restart['columns'].index('start_ms')] for r in restart['rows']]
+    epoch_frame = next(f for f in meta['foot_frames'] if f['measurement_time_us'] > 0)
+    epoch = epoch_frame['frame_us'] - epoch_frame['measurement_time_us']
+    # The return-ZERO camera frame may still be in flight. The on-device
+    # buffer uses whole capture milliseconds; availability uses actual receipt.
+    frame_ms = np.asarray([f['measurement_time_us']//1000 for f in raw])
+    receipt_ms = [relative_ms(f['control_observed_us'],epoch) for f in raw]
+    if np.any(np.diff(receipt_ms)<0) or np.any(np.diff(frame_ms)<0):
+        raise ValueError(f'Unordered camera records in {folder}')
+    valid = np.array([f['run_id']==header['run_id'] and all(f[k] for k in CAMERA_FLAGS) and 0<=int(ready)-at<=75 and
+                      all(math.isfinite(f[k]) for k in ('left_deg','right_deg'))
+                      for f,at,ready in zip(raw,frame_ms,receipt_ms)])
+    def left_lower_bound(start,end,now):
+        available=bisect_right(receipt_ms,now)
+        if not available or not valid[available-1] or now-frame_ms[available-1]>75: return None
+        stop=min(available,np.searchsorted(frame_ms,end,'right'))
+        first=np.searchsorted(frame_ms,start)
+        if first==0 or stop<=first or available-first>=64: return None
+        if frame_ms[first]==start:
+            if not valid[first]: return None
+            origin=raw[first]['left_deg']
+        else:
+            if frame_ms[first]-frame_ms[first-1]>75 or not all(valid[first-1:first+1]): return None
+            origin=np.interp(start,frame_ms[first-1:first+1],[f['left_deg'] for f in raw[first-1:first+1]])
+        indices=np.flatnonzero(valid[first:stop])+first
+        if len(indices)<6 or np.any(np.diff(np.r_[start,frame_ms[indices],end])>75): return None
+        return float(np.partition([raw[i]['left_deg'] for i in indices],-2)[-2]-origin)
+
+    def sample(index, now, partial=False):
+        if index < 0: return None
+        departure, apex = peaks[index:index+2]
+        action = mains.get(departure['peak_time_ms'])
+        zero = zeros.get(departure['peak_time_ms'])
+        finish = zeros.get(apex['peak_time_ms'])
+        if not zero or not action or not finish: return None
+        start,end,peak = zero['zero_cross_time_ms'],finish['zero_cross_time_ms'],apex['peak_time_ms']
+        if (zero['physical_next_peak_side']!=apex['physical_peak_side'] or
+                finish['physical_next_peak_side']!=-apex['physical_peak_side'] or
+                not start<peak<end<=now or now-start>1500 or any(start<=t<=now for t in restarts) or
+                not finished_before_peak(action,start,peak) or action['completion_reason'] != 1 or
+                action['elapsed_q_pred_mas'] is None or action['elapsed_work_pred_j'] is None): return None
+        if partial:
+            if action['side']!=1 or not (50<=peak-start<=520 and 50<=end-peak<=520): return None
+            lower=left_lower_bound(start,end,now)
+            return (lower,action['elapsed_q_pred_mas']) if lower is not None else None
+        for stamp in (start,end):
+            j=bisect_left(raw_times,stamp)
+            if (not 0<j<len(raw) or raw_times[j]-raw_times[j-1]>75 or
+                    not all(f[k] for f in raw[j-1:j+1] for k in CAMERA_FLAGS)): return None
+        lo,hi = np.searchsorted(exposure,start), np.searchsorted(exposure,end,'right')
+        if (not 0<lo<hi<len(exposure) or hi-lo<6 or received[hi]>now or
+                max(np.diff(exposure[lo-1:hi+1]))>75): return None
+        foot=left if action['side']==1 else right
+        excursion=float(np.partition(foot[lo:hi],-2)[-2]-np.interp(start,exposure,foot))
+        return [start,action['guarded_ms'],action['output_end_ms'],peak,end,excursion,
+                action['start_rate_dps'],action['elapsed_work_pred_j'],action['elapsed_q_pred_mas']]
+
+    gait = meta['gait_turn']
+    cycles = [dict(zip(gait['columns'],row)) for row in gait['rows']]
+    ends = [c['end_ms'] for c in cycles]
+    ref = aligned_start(folder)
+    reasons = ['waiting','coverage','gyro_unavailable','below_asymmetry_gate','below_yaw_gate',
+               'pending','confirmed','phase','no_aligned_start']
+    with (folder/'timeseries.csv').open(encoding='utf-8-sig',newline='') as source:
+        imu = [(int(r['t_test_ms']),r['gyro_heading_valid']=='1',int(r['body_rate_sample_time_us']))
+               for r in csv.DictReader(source) if r['state_id']=='3' and r['body_rate_sample_time_us']]
+    ticks = [r[0] for r in imu]
+    with (folder/'foot_periodic.csv').open(encoding='utf-8-sig',newline='') as source:
+        packets = list(csv.DictReader(source))
+    confirmed = ref['valid'] and np.isfinite(ref['right_minus_left_deg'])
+    stream, candidates = [], []
+    for i,p in enumerate(peaks):
+        pk, side = p['peak_time_ms'], -p['physical_peak_side']
+        stream.append((pk,0,line('P',[-side,pk,p['peak_amplitude_deg'],int(p['pending_command_matched'])])))
+        z, w = zeros.get(pk), mains.get(pk)
+        if not z or not w: continue
+        t, rpm = w['time_ms'], z['pre_input_wheel_speed_rpm']
+        if rpm is not None and (w['executed'] or w['coast']):
+            stream.append((t,2,line('U',[side,t,rpm,w['requested_ms']])))
+        # Score historically issued ordinary commands; the completion of the
+        # current action and its ensuing peak never enter the controller input.
+        ci, gi = bisect_right(ends,t)-1, bisect_right(ticks,t)-1
+        slot = w['periodic_foot_packet']
+        if i < 2 or min(ci,gi) < 0 or not w['executed'] or w['side']!=side or rpm is None: continue
+        cycle = cycles[ci]
+        packet = packets[slot-1] if 0<slot<=len(packets) else None
+        sensor_ok = (confirmed and w['fore_aft_allowed'] and not z['side_mismatch_diagnostic'] and imu[gi][1] and
+            0 <= t*1000-((imu[gi][2]-epoch)&0xffffffff) <= 10000 and packet and
+            packet['left_sequence']==packet['right_sequence'] and int(packet['left_sequence']) and
+            all(packet[k] and math.isfinite(float(packet[k])) for k in
+                ('left_est_deg','right_est_deg','left_observed_deg','right_observed_deg')) and
+            0 <= t*1000-int(packet['publish_us']) <= 25000 and
+            0 <= t*1000-int(packet['publish_us'])+int(packet['left_age_us']) <= 75000)
+        own, other = sample(i-2,t), sample(i-3,t)
+        latest_left = sample(i-1,t,partial=True) if side<0 else None
+        if cycle['reason'] not in reasons: continue
+        opposite = mains.get(peaks[i-1]['peak_time_ms'])
+        previous_zero = zeros.get(peaks[i-2]['peak_time_ms'])
+        if not opposite or not previous_zero: continue
+        spent = sum(r['actual_elapsed_ms'] for r in records if r['peak_ms']==opposite['peak_ms'] and r['executed'])
+        stage = z['startup_target_deg']
+        timing = min(80,max(0,peaks[i-1]['peak_time_ms']-previous_zero['zero_cross_time_ms']-30))
+        fields = [side,t,rpm,z['zero_cross_abs_rate_dps'],z['detector_angle_after_deg'],stage,
+                  p['peak_amplitude_deg'],peaks[i-1]['peak_amplitude_deg'],z['aligned_initial_current_mA'],
+                  z['predicted_current_goal_mA'],z['predicted_current_rise_tau_s'],w['arrival_bias_j'] or 0]
+        reach = cycle['right_deg']-cycle['left_deg']-ref['right_minus_left_deg']
+        phase = [cycle['start_ms'],cycle['end_ms'],reasons.index(cycle['reason']),cycle['weak_side'],
+                 cycle['turn_sign'],reach,cycle['left_swing_deg'],cycle['right_swing_deg']]
+        old_work = w['output_work_pred_j']*1e6
+        borrow = side==1 and p['pending_command_matched'] and opposite['executed']
+        limits = [opposite['time_ms'],spent,w['envelope_before_ms'],timing,int(borrow),w['guarded_ms'],old_work,
+                  int(bool(sensor_ok and own and own[4] < pk))]
+        stream.append((t,1,line('F',fields+limits+phase+list(latest_left or [-999,0])+(own or [0]*9)+(other or [0]*9))))
+        candidates.append(dict(ms=t,side=side,archived_ms=w['guarded_ms'],archived_uJ=old_work,
+                               previous_excursion_deg=own[5] if own else None,
+                               received_left_lower_bound_deg=latest_left[0] if latest_left else None))
+
+    selected = []
+    rows = {r['ms']:r for r in candidates}
+    for response in evaluate(exe,[msg for _,_,msg in sorted(stream)]):
+        t,choice,b,base,width,work,target,body,limit,credit,available = map(float,response.split())
+        r = rows[int(t)]
+        selected.append(dict(**r,applied=choice==1,choice=int(choice),base_ms=int(b),base_uJ=base,selected_ms=int(width),
+            selected_uJ=work,target_uJ=target if choice else None,target_body_deg=body if choice else None,
+            available_ms=int(available),time_credit_ms=int(credit),effective_cap_ms=int(limit)))
+    return dict(run=run,scope='Recorded physical ZERO commands; observed motion fixed; propagate preceding issued time only.',
+                selection='Causal camera and IMU checks. Choices 0 inherited, 1 stride model, 2 keep weak left, 3 keep existing right, 4 missing left recovery.',
+                fallback='Uses the archived alternative clipped to the new adjacent time allowance. Future body and contact remain unmodeled.',
+                events=selected)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('decoded',nargs='+',type=Path)
@@ -602,6 +832,7 @@ def main():
                    help='Replay phase2 and compare against both the recorded width and phase1')
     comparisons.add_argument('--right-transfer',action='store_true',
                    help='Replay the right-work reduction and following left allowance on pre-phase3 recorded states')
+    comparisons.add_argument('--stride-work',action='store_true',help='Replay bilateral stride-work commands on phase3 logs')
     args=p.parse_args()
     root=Path(__file__).resolve().parents[2]
     if args.match_work:
@@ -613,7 +844,8 @@ def main():
             temp=Path(temp); source=temp/'replay.cpp'; exe=temp/'replay.exe'
             source.write_text(CPP,encoding='utf8')
             subprocess.run([args.compiler,'-std=c++17','-O2','-I'+str(root/'src'),str(source),'-o',str(exe)],check=True)
-            result={str(folder):replay(folder,exe,args.left_arrival,args.right_transfer) for folder in args.decoded}
+            result={str(folder):stride_work_replay(folder,exe) if args.stride_work else
+                    replay(folder,exe,args.left_arrival,args.right_transfer) for folder in args.decoded}
     content=json.dumps(result,indent=2,allow_nan=False)+'\n'
     if args.output: args.output.write_text(content,encoding='utf8')
     else: print(content,end='')

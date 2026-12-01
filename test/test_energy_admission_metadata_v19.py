@@ -119,6 +119,10 @@ fixture = fixture.replace(marker, marker + r'''
     }
 #if WALKING_EVENT_ENERGY
     if(i==3) {
+      a.excursion_target_deg=1.4f;a.excursion_measured_deg=.64f;a.excursion_body_deg=4.72f;
+      a.excursion_base_ms=23;a.excursion_base_j=.000105f;
+      a.excursion_choice=2;a.excursion_ceiling_ms=33;a.excursion_left_ms=1500;a.excursion_left_deg=.64f;
+      a.excursion_left_peak_deg=3.3f;a.excursion_left_lower_deg=.78f;a.excursion_request_j=.000149f;a.excursion_available_j=.000152f;
       a.left_peak_base_j=.00028f;
       a.right_transfer_state_j=41.e-6f;a.right_transfer_cut_j=12.e-6f;a.right_transfer_cut_ms=3;
       a.foot_target_deg=2.9f;a.foot_measure_ms=600;a.foot_measured_deg=3.5f;a.foot_apex_deg=6.2f;
@@ -147,6 +151,10 @@ fixture = fixture.replace(marker, r'''
     auto& second=runner.walking_energy_audit_[2];
     second=first;
     auto& continuation=first_continues?first:second;
+#if WALKING_EVENT_ENERGY && WALKING_TURN_OBSERVER
+    continuation.left_release_floor_j=61.e-6f;continuation.observed_inward_cap_ms=45;
+    continuation.previous_aid_width_ms=19;
+#endif
     continuation.return_evidence=8;
     continuation.post_release_deceleration_dps2=172.43f;
     continuation.post_response_window_ms=21.5f;
@@ -265,7 +273,7 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 [str(exe), 'mixed-first', '954133']).splitlines()
             assert first == retry and int(first_crc) == int(retry_crc) == zlib.crc32(retry)
             packed = parse(retry)
-            assert packed['walking_energy']['control_math_revision'] == 17
+            assert packed['walking_energy']['control_math_revision'] == 19
             assert packed['walking_energy']['below_fit_first_aid_loss'] == 'observed_to_zero_minimum_of_first_and_observed_beyond_zero'
             assert packed['walking_energy']['left_swing_zero_width_limit'] == 'minimum_of_wheel_time_and_supported_charge'
             budget = packed['walking_energy']
@@ -273,6 +281,13 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
             assert abs(budget['aligned_left_placement_gain_J_per_deg']-.25/2081.887)<1e-9
             assert abs(budget['left_peak_work_gain']-.5788042)<1e-6
             assert budget['right_transfer_fraction']==.25 and budget['right_transfer_reference_deg']==7
+            assert budget['early_left_loss_domain']==dict(distance_deg=[1.45,6.15],speed_dps=[20.75,30.6],
+                                                          reach_difference_deg=[1,8])
+            assert 'next_half_degree_only' in budget['early_left_loss_gate']
+            swing=budget['swing_excursion']
+            assert swing['target_L_R_deg']==[1.4,3.6] and swing['entry_uJ_per_dps2_L_R']==[0,.11]
+            assert swing['peak_energy_per_work_L_R']==[.5788042,1.0961082] and swing['min_stage_deg']==5.5
+            assert swing['right_trim_left_windows']=='previous_complete_and_just_ended_received_lower_bound'
             assert abs(budget['left_peak_placement_gain_J_per_deg']-1/2081.887)<1e-9
             assert abs(budget['aligned_left_work_max_J']-382e-6)<1e-9 and budget['aligned_left_arrival_limit']=='current_stage_target'
             assert abs(budget['yaw_work_gain_J_per_deg'] - 6e-6) < 1e-9 and abs(budget['yaw_work_fraction']-.1) < 1e-8
@@ -294,6 +309,9 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
             assert len(exported) == 7 and exported[0]['arc_approach_cap_ms'] == ''
             assert float(exported[1]['arc_response_window_ms']) == 21.5
             assert exported[1]['arc_main_reserve_ms'] == '50'
+            assert exported[1]['arc_observed_inward_cap_ms'] == '45'
+            assert exported[1]['arc_legacy_guarded_ms']=='19'
+            assert abs(float(exported[1]['arc_left_release_floor_j'])-61.e-6)<1.e-9
             assert abs(float(exported[1]['arc_post_release_decel_dps2'])-172.43) < 1.e-4
             assert exported[0]['right_phase_arrival_j'] == ''
             assert exported[0]['left_peak_base_j'] == ''
@@ -305,6 +323,12 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
             assert int(exported[3]['right_transfer_cut_ms']) == (3 if issued_transfer else 0)
             assert exported[3]['right_phase_base_ms'] == '78'
             assert exported[3]['foot_measure_ms'] == '600' and float(exported[3]['foot_predicted_deg']) == 3.5
+            assert exported[0]['excursion_target_deg']=='' and exported[3]['excursion_base_ms']=='23'
+            assert (exported[3]['excursion_ceiling_ms'],exported[3]['excursion_choice'],exported[3]['excursion_left_ms'])==('33','2','1500')
+            assert all(abs(float(exported[3][k])-v)<1.e-6 for k,v in [
+                ('excursion_target_deg',1.4),('excursion_measured_deg',.64),('excursion_body_ref_deg',4.72),
+                ('excursion_base_j',.000105),('excursion_left_body_deg',3.3),('excursion_left_deg',.64),('excursion_left_lower_deg',.78),
+                ('excursion_request_j',.000149),('excursion_existing_j',.000152)])
             assert abs(float(exported[3]['foot_requested_j'])+18.36e-6) < 1.e-9
             assert (exported[3]['foot_base_ms'],exported[3]['foot_final_ms']) == ('68','65')
             assert abs(float(exported[3]['foot_guarded_j'])+16.e-6) < 1.e-9
@@ -327,7 +351,7 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 raw, _ = map(parse, payload.splitlines())
                 model = raw['walking_energy']
                 assert raw['walking_profile'] == 'event_energy_v1'
-                assert model['control_math_revision'] == 17 and model['total'] == expected
+                assert model['control_math_revision'] == 19 and model['total'] == expected
                 assert raw['energy_model'] == raw['wheel_work_model_revision'] == model['selector_revision'] == 'event_energy_v1'
                 assert raw['early_energy_main']['active'] is False
                 assert all(e['free_model_revision'] == 'event_energy_v1' for e in raw['event_revision_checks'] if e['branch'] == 24)
@@ -341,7 +365,8 @@ with tempfile.TemporaryDirectory(prefix='admission_metadata_v19_') as folder:
                 for aid in expanded['arc_aids']:
                     assert set(aid) == {'row_index', 'arc_main_reserve_ms', 'arc_approach_cap_ms', 'arc_response_window_ms',
                                         'arc_predicted_transfer_ms', 'arc_predicted_terminal_deg', 'arc_post_increment_j',
-                                        'arc_post_elapsed_increment_j', 'arc_post_release_decel_dps2'}
+                                        'arc_post_elapsed_increment_j', 'arc_post_release_decel_dps2',
+                                        'arc_left_release_floor_j','arc_observed_inward_cap_ms','arc_legacy_guarded_ms'}
             continue
         if arrival:
             # Prior firmware failed at exactly byte 967452 with these synthetic

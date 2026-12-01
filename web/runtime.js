@@ -107,7 +107,7 @@ function supportTransferTrial(s) {
   return /^walking-support-transfer-v39(?:-|$)/.test(s?.diagnostic_build_id || '');
 }
 function footTargetWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[123])-start1$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-5])-start1$/.test(s?.diagnostic_build_id || '');
 }
 function selectableStartDirection(s = latest) {
   return footTargetWalking(s) || s?.diagnostic_build_id === 'walking-support-transfer-v39-walk8-energy9-start1';
@@ -371,7 +371,11 @@ function render(s) {
   renderGaitTurn(s.gait_turn);
   if (singleWalkingBuild(s)) {
     $('work-title').textContent = '歩行のエネルギー制御';
-    $('work-description').textContent = s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase3-start1'
+    $('work-description').textContent = s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase5-start1'
+      ? '始動前に足を前後にそろえてください。左右の足の振れ幅を目標にし、両足の動きを観測できた周期から胴体の傾きと必要なホイール仕事を決めます。測定は30秒です。'
+      : s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase4-start1'
+      ? '開始前に左右の足を前後にそろえてください。左足を振るための傾きが不足し、足角差から減速の増加を予測したときは、胴体が中央に戻る途中で仕事を加えます。左右の揺れの目標は±8°、測定は30秒です。'
+      : s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase3-start1'
       ? '開始前に左右の足を前後にそろえてください。左足の振り出し不足が続くと、胴体の揺れに余裕がある側の通電を調整します。左右の揺れの目標は±8°、測定は30秒です。'
       : s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase2-start1'
       ? '開始前に左右の足を前後にそろえてください。左足が十分に振れないときは、前回の胴体の揺れとホイールの仕事から次の振幅を予測して通電します。左右の揺れの目標は±8°、測定は30秒です。'

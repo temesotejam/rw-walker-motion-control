@@ -4,6 +4,14 @@
 
 ## エネルギー制御と画像からの3D復元を再現する
 
+左右の前振れがそろって出た低旋回区間、足を振るために必要な胴体の傾き、通常の中央通過で選ぶ通電幅とそれに対する胴体の応答を再計算できます。足の式の学習・検証は試行単位で分け、通電幅の再生は機体に組み込むC++の計算を呼び出します。[phase5の測定条件・係数・再現手順](../docs/SUPPORT_TRANSFER_V39.md#phase5)
+
+- `analysis/simulator/foot_release_phase.py --paired-stride` で左右の胴体ピーク・前振れ・ジャイロ旋回を照合する。
+- `analysis/simulator/placement_replay.py --stride-work` で、撮影・受信時刻と実際に終了した通電を対応付けながら、左右一続きの時間枠で新しい主通電の幅を再生する。
+- `analysis/simulator/contact_work_replay.py --stride-response` で、その幅を使い、支持移行で手前の運動変化をどれだけ引き継ぐかに応じて左右の傾きと滞在時間がどう変わるかを調べる。
+
+左足を振る前に足角から減速を予測できる範囲は、`python -B analysis/simulator/foot_phase_check.py analysis/local --passive-loss` で過去9走と直近2走に分けて検証できる。[phase4の式、通電幅、局所モデルの限界](../docs/SUPPORT_TRANSFER_V39.md#phase4)
+
 左右の足の出方の差が続いたとき、右足を振る側に使う仕事を減らすと次の左へどれだけ通電を回せるかは、`placement_replay.py --right-transfer` で照合できる。入力はphase3より前の展開済みRWLOG。[9走の再現コマンドと、床上の歩幅・旋回を評価する区間](../docs/SUPPORT_TRANSFER_V39.md#phase3)
 
 11月30日の2走について、過去6走から求めた予測式を計4走で検証した。通常の負方向ZEROから次の胴体ピークを予測する計算、左足の振れが正ピークまで続く条件、実測電流を早めた場合の仕事の比較を再実行できる。[energy9の検証と実行コマンド](../docs/SUPPORT_TRANSFER_V39.md#walk8-energy9)
