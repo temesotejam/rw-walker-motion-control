@@ -4,6 +4,7 @@ Controller angles are radians, energies joules, body torques N m. The controller
 sees a roll encoder/IMU and delayed foot angles. Only the evaluator sees the floor.
 """
 import argparse
+from bisect import bisect_right
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -28,6 +29,15 @@ FEET = ('left', 'right')
 SOLE_ARM_MM = 80.81111  # CAD hinge to the two sole-centre markers in the vertical direction
 STEP_MM = 8.  # representative ground step in the nominal 8° CAD trial at 0.52 s
 WEIGHT = plant.MASS * plant.GRAVITY
+WHEEL_INERTIA = .000028  # provisional kg m² from both November 30 recordings
+RPM_TO_RAD_S = math.tau/60
+# Plateau torques fitted to the *speed change* of 100 ms bench pulses, with
+# 1.6 mN m of wheel drag and the July current-rise curve. Magnitudes in N m.
+CURRENT_MA = (0.,50.,100.,200.,300.,400.,500.,700.)
+DRIVE_NM = (0.,.00155,.00590,.01060,.01435,.01575,.01690,.01660)
+# Same measured pulse increments after assigning the lower September coasting loss.
+SEPTEMBER_DRIVE_NM = (0.,.001247,.004948,.009493,.013278,.014744,.015952,.015768)
+RISE_S = (.0728,.07279,.07266,.07019,.06114,.04886,.04036,.032)
 
 
 def clip(value, bound):
@@ -73,7 +83,7 @@ class PitchController:
         elif not self.frames or frame.captured > self.frames[-1].captured:
             self.frames.append(frame)
 
-    def command(self, now, angle, rate, half, applied, centre=0.):
+    def command(self, now, angle, rate, half, applied, centre=0., *, yaw_rate=0., wheel_rate=0.):
         x = angle-centre
         side = self.side
         # Deadband keeps tiny reversals at the neutral point from starting a step.
@@ -155,6 +165,24 @@ class Case:
     brake: bool = True
     second_half: float = 0.
     step_mm: float = STEP_MM
+    right_loss: float = 0.
+    start_sign: int = 1
+    rest_start: bool = False
+    camera_delay: float = .030
+    gyro_bias_deg_s: float = 0.
+    roll_offset_deg: float = 0.
+    wheel_limit_rpm: float = 0.  # zero runs the original unbounded actuator comparison
+    initial_wheel_rpm: float = 0.
+    release_lag: float = 0.  # zero uses the same rise and release response as the original test
+    wheel_drag_nm: float = 0.
+    coast_to_body: float = 1.  # fraction of zero-current drag reacting on the torso
+    camera_skip: int = 0  # every N frames omit three consecutive images in the stress test
+    current_ceiling_ma: float = 0.  # optional May pulse calibration; zero preserves the ideal torque input
+    drive_gain: float = 1.  # sensitivity to uncertain effective motor output
+    wheel_sample_s: float = 0.
+    wheel_delay_s: float = 0.
+    speed_fade: bool = False  # sensitivity only; long-pulse logs lack simultaneous rpm
+    september_coast: bool = False  # drive and drag are re-calibrated together
 
 
 def true_runs(mask):
@@ -168,6 +196,7 @@ LOAD, GAP, SOLE_Y = slice(3,5), slice(5,7), slice(7,9)
 HIP_Y, YAW, POWER, BRAKING, HIP_X = range(9,14)
 SOLE_X = slice(14,16)
 DRIVING, FOOT_BRAKING = 16, 17
+TORQUE, WHEEL_RPM, WHEEL_LIMITED = 18, 19, 20
 
 
 def forward_distance(forward, lateral, yaw):
@@ -179,24 +208,59 @@ def sole_drift(track, foot):
     return float(np.max(np.abs(forward_distance(y-y[0], x-x[0], track[0,YAW]))))
 
 
-def simulate(case, geometry, *, on_sample=None, on_hold=None):
+def limit_wheel_torque(torque, wheel_rate, max_rate, dt):
+    """Keep drive inside the relative speed range; permit torque back toward zero."""
+    if max_rate <= 0.:
+        return torque
+    if torque > 0.:  # positive body torque reduces wheel speed
+        return min(torque, max(0., WHEEL_INERTIA*(wheel_rate+max_rate)/dt))
+    return max(torque, min(0., WHEEL_INERTIA*(wheel_rate-max_rate)/dt))
+
+
+def bench_drive(current_ma, curve=DRIVE_NM):
+    magnitude = min(abs(current_ma),CURRENT_MA[-1])
+    i = min(bisect_right(CURRENT_MA,magnitude)-1,len(CURRENT_MA)-2)
+    f = (magnitude-CURRENT_MA[i])/(CURRENT_MA[i+1]-CURRENT_MA[i])
+    torque = curve[i]+f*(curve[i+1]-curve[i])
+    return math.copysign(torque,current_ma), RISE_S[i]+f*(RISE_S[i+1]-RISE_S[i])
+
+
+def motoring_fraction(body_torque, wheel_rate, max_rate):
+    """Hypothetical speed/load effect above the range reached in a 100 ms pulse."""
+    if max_rate <= 400*RPM_TO_RAD_S or body_torque*wheel_rate >= 0.:
+        return 1.
+    above = max(0., abs(wheel_rate)-400*RPM_TO_RAD_S)
+    return 1.-.90*min(1., above/(max_rate-400*RPM_TO_RAD_S))
+
+
+def simulate(case, geometry, *, on_sample=None, on_hold=None, controller_factory=PitchController):
     """Optional observers read pre-integration world poses and scored floor events."""
     dt = case.dt
     model = plant.build(*geometry, dt, case.stations, case.friction, 0., .00015,
-                        1., 120., case.free_yaw, case.left_loss)
+                        1., 120., case.free_yaw, case.left_loss, case.right_loss)
     data = mj.MjData(model)
     hip = model.body('hip').id
     roll = model.joint('roll').dofadr[0]
+    heading = model.joint('heading').dofadr[0] if case.free_yaw else None
     hinges = [model.joint(s+'_foot').qposadr[0] for s in FEET]
     sites = [model.site(s+'_centre').id for s in FEET]
     bodies = [model.body(s).id for s in FEET]
     pads = [slice(model.body_geomadr[b], model.body_geomadr[b]+model.body_geomnum[b]) for b in bodies]
     force = np.zeros(6)
     pending = deque()
-    controller = PitchController(case.cap, case.lag, case.step_mm, boost=case.boost, brake=case.brake)
+    pending_wheel = deque()
+    sensed_wheel_rate = case.initial_wheel_rpm*RPM_TO_RAD_S
+    wheel_ticks = max(1,round(case.wheel_sample_s/dt))
+    controller = controller_factory(case.cap, case.lag, case.step_mm, boost=case.boost, brake=case.brake)
+    controller.phase = 0. if case.start_sign == 1 else math.pi
+    controller.side = case.start_sign
     torque = 0.
+    wheel_abs = None
+    max_wheel_rate = case.wheel_limit_rpm*RPM_TO_RAD_S
+    drive_curve = SEPTEMBER_DRIVE_NM if case.september_coast else DRIVE_NM
     ramp = -math.expm1(-dt/case.lag) if case.lag > 0 else 1.
-    warm = 4.16  # exactly eight common 0.52 s halves, both legs passive throughout
+    release = -math.expm1(-dt/case.release_lag) if case.release_lag > 0 else ramp
+    warm = 0. if case.rest_start else 4.16  # eight common 0.52 s halves for the moving start
     schedule = [case.half,case.second_half,case.half] if case.second_half else [case.half]
     ends = warm+16*np.cumsum(schedule)
     segment = 0
@@ -211,9 +275,9 @@ def simulate(case, geometry, *, on_sample=None, on_hold=None):
         if abs(x) >= math.asin(.045/.150):
             end_arc = t
             break
-        if tick%frame_ticks == 0:
+        if tick%frame_ticks == 0 and (not case.camera_skip or tick//frame_ticks%case.camera_skip >= 3):
             pending.append(Frame(t, tuple(data.qpos[hinges])))
-        while pending and pending[0].captured+.030 <= t+1e-10:
+        while pending and pending[0].captured+case.camera_delay <= t+1e-10:
             controller.observe(pending.popleft())
         if t < warm:
             omega = math.pi/.52
@@ -221,14 +285,42 @@ def simulate(case, geometry, *, on_sample=None, on_hold=None):
             scale_rate = .5*math.pi/1.04*math.sin(math.pi*t/1.04) if t<1.04 else 0.
             desired = AMP*scale*math.sin(omega*t)
             rate = AMP*(scale*omega*math.cos(omega*t)+scale_rate*math.sin(omega*t))
-            torque = 60*(desired-x)+.17*(rate-v)
+            torque = 60*(case.start_sign*desired-x)+.17*(case.start_sign*rate-v)
             mode = 'warm'
         else:
             if segment+1 < len(schedule) and t >= ends[segment]-1e-10:
                 segment += 1
-            torque = clip(torque,case.cap)
-            command, mode = controller.command(t, x, v, schedule[segment], torque)
-            torque += ramp*(command-torque)
+            if wheel_abs is None:
+                wheel_abs = v+case.initial_wheel_rpm*RPM_TO_RAD_S
+                drive_torque = clip(torque,case.cap)
+            wheel_rate = wheel_abs-v
+            if case.wheel_sample_s or case.wheel_delay_s:
+                if tick%wheel_ticks==0:
+                    pending_wheel.append((t+case.wheel_delay_s,wheel_rate))
+                while pending_wheel and pending_wheel[0][0]<=t+1e-10:
+                    _,sensed_wheel_rate=pending_wheel.popleft()
+            else:
+                sensed_wheel_rate=wheel_rate
+            yaw_rate = (data.qvel[heading] if heading is not None else 0.) + case.gyro_bias_deg_s*RAD
+            command, mode = controller.command(t, x+case.roll_offset_deg*RAD, v, schedule[segment], drive_torque,
+                                               yaw_rate=yaw_rate, wheel_rate=sensed_wheel_rate)
+            rise = ramp
+            if case.current_ceiling_ma:
+                command, tau_rise = bench_drive(case.current_ceiling_ma*command/case.cap, drive_curve)
+                rise = -math.expm1(-dt/tau_rise)
+            command *= case.drive_gain
+            if case.speed_fade:
+                command *= motoring_fraction(command, wheel_rate, max_wheel_rate)
+            response = release if drive_torque*command<0 or abs(command)<abs(drive_torque) else rise
+            drive_torque += response*(command-drive_torque)
+            # The coasting measurements give rotor deceleration. Only an assumed
+            # internal share reacts on the torso. Taper drag to zero at standstill.
+            coast = case.wheel_drag_nm*clip(wheel_rate/(30*RPM_TO_RAD_S),1.)
+            requested = drive_torque+coast
+            rotor_reaction = limit_wheel_torque(requested, wheel_rate, max_wheel_rate, dt)
+            drive_torque = rotor_reaction-coast
+            torque = drive_torque+case.coast_to_body*coast
+            wheel_abs -= rotor_reaction*dt/WHEEL_INERTIA
         data.qfrc_applied[roll] = torque
         # After step2 the contact forces correspond to the pre-integration pose.
         mj.mj_step2(model, data)
@@ -245,12 +337,13 @@ def simulate(case, geometry, *, on_sample=None, on_hold=None):
             rows.append((t, x, v, *loads, *gap, *(-1000*data.site_xpos[sites,1]),
                          -1000*data.xpos[hip,1], yaw, torque*v, float(mode.endswith('_brake')),
                          1000*data.xpos[hip,0], *(1000*data.site_xpos[sites,0]),
-                         float(mode=='drive'), float(mode=='foot_brake')))
+                         float(mode=='drive'), float(mode=='foot_brake'), torque, wheel_rate/RPM_TO_RAD_S,
+                         float(abs(rotor_reaction-requested)>1e-10)))
             if on_sample is not None:
                 on_sample(rows[-1], model, data)
     if any(w.number for w in data.warning):
         raise RuntimeError('MuJoCo solver warning')
-    a = np.array(rows).reshape(-1, FOOT_BRAKING+1)
+    a = np.array(rows).reshape(-1, WHEEL_LIMITED+1)
     blocks = []
     for half,end in zip(schedule,ends):
         subset = a[(a[:,TIME] >= end-12*half-1e-9) & (a[:,TIME] <= end+1e-9)]

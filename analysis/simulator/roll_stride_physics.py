@@ -111,7 +111,8 @@ def clearance_geometry(arcs, amplitude, side):
                 centre_advance_at_fixed_hip_mm=travel)
 
 
-def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_height_mm, free_yaw, left_loss_nm):
+def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_height_mm, free_yaw, left_loss_nm,
+          right_loss_nm=0.):
     root = Element('mujoco', model='CAD passive legs on a flat floor')
     SubElement(root, 'compiler', angle='degree', inertiafromgeom='false')
     SubElement(root, 'option', timestep=str(dt), gravity=f'0 0 {-GRAVITY}',
@@ -139,7 +140,7 @@ def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_heigh
     for side in PARTS:
         leg = SubElement(body, 'body', name=side)
         SubElement(leg, 'joint', name=side+'_foot', axis='-1 0 0', damping=str(drag),
-                   frictionloss=str(left_loss_nm if side=='left' else 0.))
+                   frictionloss=str(left_loss_nm if side=='left' else right_loss_nm))
         inertial(leg, leg_mass[side], groups[side][1], groups[side][2])
         arc = arcs[side]
         (xmin, _), *_, (xmax, _) = arc['profile_points_mm']
