@@ -179,7 +179,8 @@ def sole_drift(track, foot):
     return float(np.max(np.abs(forward_distance(y-y[0], x-x[0], track[0,YAW]))))
 
 
-def simulate(case, geometry):
+def simulate(case, geometry, *, on_sample=None, on_hold=None):
+    """Optional observers read pre-integration world poses and scored floor events."""
     dt = case.dt
     model = plant.build(*geometry, dt, case.stations, case.friction, 0., .00015,
                         1., 120., case.free_yaw, case.left_loss)
@@ -245,13 +246,15 @@ def simulate(case, geometry):
                          -1000*data.xpos[hip,1], yaw, torque*v, float(mode.endswith('_brake')),
                          1000*data.xpos[hip,0], *(1000*data.site_xpos[sites,0]),
                          float(mode=='drive'), float(mode=='foot_brake')))
+            if on_sample is not None:
+                on_sample(rows[-1], model, data)
     if any(w.number for w in data.warning):
         raise RuntimeError('MuJoCo solver warning')
     a = np.array(rows).reshape(-1, FOOT_BRAKING+1)
     blocks = []
     for half,end in zip(schedule,ends):
         subset = a[(a[:,TIME] >= end-12*half-1e-9) & (a[:,TIME] <= end+1e-9)]
-        block = score(subset, dt, case.step_mm)
+        block = score(subset, dt, case.step_mm, on_hold=on_hold)
         block['complete'] = end_arc is None or end_arc > float(end)
         if not block['complete']:
             block['body_mm_s'] = block['world_mm_s'] = None
@@ -277,7 +280,7 @@ def simulate(case, geometry):
     return result
 
 
-def score(rows, dt, step_mm):
+def score(rows, dt, step_mm, *, on_hold=None):
     """Use only achieved motion. Missing events break the placement sequence."""
     if len(rows) < 2:
         return {'actual_halves': 0, 'steps': []}
@@ -333,6 +336,8 @@ def score(rows, dt, step_mm):
                 hit = start+1+hits[0]
                 w = a[hit:load+round(.020/dt)]
                 target_holds.append((foot,sole_drift(w,foot),(t[load]-t[hit])*1000))
+                if on_hold is not None:
+                    on_hold(foot, t[hit], t[load], w[-1,TIME], target_holds[-1][1])
         top = start+int(np.argmax(gap[start:end,foot]))
         if gap[top,foot] >= .15:
             hits = np.flatnonzero((gap[top:next_end,foot] <= 0) & (forces[top:next_end,foot] > .005*WEIGHT))
