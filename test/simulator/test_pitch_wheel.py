@@ -1,4 +1,5 @@
 import importlib.util
+from dataclasses import replace
 import math
 import unittest
 
@@ -8,10 +9,93 @@ if has_physics:
     import numpy as np
     import pitch_gait_energy as gait
     import pitch_gait_trials as study
+    import pitch_machine_run as machine
 
 
 @unittest.skipUnless(has_physics, 'install the optional MuJoCo simulator dependencies')
 class PitchWheelTests(unittest.TestCase):
+    def test_machine_energy_error_adds_or_removes_work(self):
+        gains = machine.SELECTED
+        case = machine.Machine()
+        t = 2. * gains.half_period * 2
+        no_energy = replace(gains, energy=0.)
+        for rate, expected_sign in ((.1, 1.), (2., -1.)):
+            state = (t, gains.centre_deg*gait.RAD, rate, 0., 0., (0., 0.))
+            difference = (machine.requested_torque(gains, case, *state)
+                          - machine.requested_torque(no_energy, case, *state))
+            self.assertGreater(expected_sign*difference*rate, 0.)
+
+    def test_quantized_pulses_respect_the_requested_on_time(self):
+        period = .065
+        window = machine.PulseWindow(machine.Machine(max_command_ma=1200., pulse_period_s=period, max_duty=.175))
+        duration = 100*period
+        ticks = np.arange(round(duration/machine.SAMPLE))
+        emitted = [window.sample(i*machine.SAMPLE, 1200.) for i in ticks]
+        on_time = np.count_nonzero(emitted)*machine.SAMPLE
+        self.assertLessEqual(on_time, .175*duration + 1e-10)
+        self.assertLess(.175*duration-on_time, machine.SAMPLE+1e-10)
+
+    def test_offset_window_charges_at_most_one_partial_slot_at_interval_edges(self):
+        case = machine.Machine(max_command_ma=1200., pulse_period_s=.180, max_duty=.175, pulse_phase=.25)
+        policy = machine.PulseWindow(case)
+        duration = 100*case.pulse_period_s
+        ticks = np.arange(round(duration/machine.SAMPLE))
+        on = [policy.sample(i*machine.SAMPLE, 1200.) for i in ticks]
+        on_time = np.count_nonzero(on)*machine.SAMPLE
+        self.assertLessEqual(abs(on_time-case.max_duty*duration),
+                             case.max_duty*case.pulse_period_s + machine.SAMPLE)
+
+    def test_small_pulses_use_the_selected_driver_command(self):
+        for sign in (-1., 1.):
+            policy = machine.PulseWindow(machine.Machine(max_command_ma=200., pulse_period_s=.180, max_duty=.175))
+            self.assertEqual(policy.sample(0., sign*200.), sign*200.)
+            self.assertEqual(policy.sample(.07, sign*200.), 0.)
+
+    def test_machine_preserves_current_tail_and_measured_torque_ceiling(self):
+        average, end = machine.motor_interval(1200., 7.38, 0.)
+        self.assertGreater(end, average)
+        self.assertGreater(average, 0.)
+        self.assertLess(end, .01725)
+        self.assertAlmostEqual(machine.motor_goal(-1200., 7.38)[0], -.01725)
+        tail, next_end = machine.motor_interval(0., 7.38, end)
+        self.assertGreater(tail, next_end)
+        self.assertGreater(next_end, 0.)
+        self.assertAlmostEqual(next_end, end*math.exp(-machine.SAMPLE/.073))
+
+    def test_history_motor_includes_signed_coast_and_delayed_release(self):
+        for direction in (-1., 1.):
+            idle = machine.WheelHistory()
+            self.assertEqual(idle.step(0., 0., 7.4), 0.)
+            self.assertLess(direction*idle.step(0., direction*300., 7.4), 0.)
+            moving = machine.WheelHistory()
+            growing = [direction*moving.step(direction*1200., 0., 7.4) for _ in range(15)]
+            self.assertGreater(growing[-1], growing[0])
+            tail = [direction*moving.step(0., 0., 7.4) for _ in range(40)]
+            self.assertGreater(tail[0], tail[-1])
+            self.assertGreater(tail[-1], 0.)
+
+    def test_motor_acceleration_drops_as_encoder_speed_increases(self):
+        for direction in (-1., 1.):
+            moving, stopped = machine.WheelHistory(), machine.WheelHistory()
+            for _ in range(30):
+                fast = moving.step(direction*1200., direction*450., 7.4)
+                slow = stopped.step(direction*1200., 0., 7.4)
+            self.assertLess(direction*fast, direction*slow)
+            self.assertGreater(direction*fast, 0.)
+
+    def test_placement_is_relative_to_the_last_opposite_support(self):
+        a = np.zeros((60, 18))
+        a[:, 0] = (1 + np.arange(len(a)))*machine.SAMPLE
+        a[:, 3] = math.pi/2
+        for group, (side, right_mm) in enumerate(((0, 0.), (1, 8.), (0, 6.))):
+            window = slice(20*group, 20*(group+1))
+            a[window, 6+side] = gait.WEIGHT
+            a[window, 10+side] = right_mm
+        steps = machine.floor_steps(a)
+        self.assertEqual([s for _, s, _ in steps], [1, 0])
+        np.testing.assert_allclose([w for _, _, w in steps], [8., -2.])
+        self.assertFalse(machine.evaluate(a, 1.)['passed'])
+
     def test_fixed_axis_pulses_match_the_may_medians(self):
         for current, observed in [(50, 13.71), (100, 58.825), (300, 205.88),
                                   (400, 263.93), (700, 347.20), (-1200, -347.20)]:
