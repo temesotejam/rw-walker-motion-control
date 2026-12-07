@@ -312,18 +312,28 @@ def score(trace, seconds):
         rows = trials.intervals(trace, support_ms*.001)
         counts = [0, 0, 0]
         body_pairs = [0, 0, 0]
+        small_pairs = [0, 0, 0]
+        small_body_pairs = [0, 0, 0]
+        positive_widths = [[r['width'] for r in rows if r['side'] == side and r['width'] > 0.]
+                           for side in (0, 1)]
         for left, right in zip(rows, rows[1:]):
             if left['side'] != 0 or right['side'] != 1 or min(left['width'], right['width']) <= 1.:
                 continue
             block = min(2, int(3*left['start']/seconds))
             if right['time'] > boundaries[block+1]+1.e-9:
                 continue
+            small = max(left['width'], right['width']) <= 8.
             if min(left['hip_forward'], right['hip_forward']) > 0.:
                 counts[block] += 1
+                small_pairs[block] += int(small)
             times = [round(t/DT)-1 for t in (left['start'], left['time'], right['time'])]
             if np.all(np.diff(body_track[times]) > 0.):
                 body_pairs[block] += 1
+                small_body_pairs[block] += int(small)
         metrics[str(support_ms)] = dict(pairs=counts, body_pairs=body_pairs, gap_s=criteria['max_gap_s'],
+                                       small_pairs=small_pairs, small_body_pairs=small_body_pairs,
+                                       positive_step_count=[len(widths) for widths in positive_widths],
+                                       over_8mm_count=[sum(1 for width in widths if width > 8.) for widths in positive_widths],
                                        width_mm=criteria['step_median_mm'], in_target=criteria['target_fraction'],
                                        full_target=criteria['passed'])
     required = 2 if seconds >= 30. else 1
@@ -335,6 +345,8 @@ def score(trace, seconds):
     turns_allowed = (regular_support and min(body_thirds)>=5.*seconds/30. and
                      all(min(m['body_pairs']) >= required for m in metrics.values()))
     return dict(continued=bool(passes), continued_while_turning=bool(turns_allowed),
+                continued_small_initial=bool(passes and all(min(m['small_pairs']) >= required for m in metrics.values())),
+                continued_small_body=bool(turns_allowed and all(min(m['small_body_pairs']) >= required for m in metrics.values())),
                 complete=bool(complete), weakest_pairs=weakest,
                 forward_thirds_mm=forward, forward_mm=criteria['forward_mm'], yaw_deg=criteria['max_yaw_deg'],
                 body_forward_thirds_mm=body_thirds.tolist(), lateral_mm=criteria['max_lateral_mm'],

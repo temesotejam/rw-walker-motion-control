@@ -71,6 +71,26 @@ class PitchWheelTests(unittest.TestCase):
         self.assertEqual(second['status'], 'video_endpoint_not_observed')
         self.assertNotIn('model_initial_forward_mm', second)
 
+    def test_same_phase_floor_progress_uses_two_markers_and_keeps_missing_feet_unknown(self):
+        t = np.arange(64)/30.
+        floor = np.column_stack((t, np.zeros(len(t)), -10.*t))
+        markers = [dict(tracking='both') for _ in t]
+        halves = [dict(expected_swing=s, start_s=a, end_s=b, rise_deg=rise) for s, a, b, rise in
+                  [('left', .2, .6, 1.), ('right', .6, 1., None),
+                   ('left', 1., 1.4, 1.5), ('right', 1.4, 1.8, 2.)]]
+        for i in np.flatnonzero(abs(t-1.8) < .1):
+            markers[i]['tracking'] = 'right_only'
+        report = load_replay.measured_cycle_progress(markers, floor, np.array([0., 1.]), halves)
+        first, second = report['cycles']
+        for key in ('initial_forward_mm', 'min_one_frame_mm', 'max_one_frame_mm'):
+            self.assertAlmostEqual(first[key], -8.)
+            self.assertIsNone(second[key])
+        self.assertIsNone(first['right_rise_deg'])
+        self.assertEqual(second['right_rise_deg'], 2.)
+        self.assertEqual(load_replay.measured_cycle_progress(markers, floor, None, halves)['cycles'], [])
+        halves[1]['start_s'] = .7
+        self.assertEqual(len(load_replay.measured_cycle_progress(markers, floor, np.array([0., 1.]), halves)['cycles']), 1)
+
     def test_decisions_replay_current_and_wheel_limits_even_without_a_swing(self):
         rows = []
         cfg = step_energy.FROZEN
@@ -111,7 +131,14 @@ class PitchWheelTests(unittest.TestCase):
         track[:, 6], track[:, 7] = gait.WEIGHT*left, gait.WEIGHT*(~left)
         track[:, 4] = 20.*t
         track[:, 8:10] = (20.*t)[:, None]
-        self.assertTrue(step_energy.score(track, 30.)['continued'])
+        short = step_energy.score(track, 30.)
+        self.assertTrue(short['continued'] and short['continued_small_initial'] and short['continued_small_body'])
+        self.assertEqual(short['support']['80']['over_8mm_count'], [0, 0])
+        track[:, 8:10] = (100.*t)[:, None]
+        larger = step_energy.score(track, 30.)
+        self.assertTrue(larger['continued'])
+        self.assertFalse(larger['continued_small_initial'] or larger['continued_small_body'])
+        self.assertEqual(larger['support']['80']['over_8mm_count'], larger['support']['80']['positive_step_count'])
         track[:, 8:10] = 0.
         self.assertFalse(step_energy.score(track, 30.)['continued'])
         track[:, 3] = math.pi/2.
@@ -120,6 +147,8 @@ class PitchWheelTests(unittest.TestCase):
         scores = step_energy.score(track, 30.)
         self.assertTrue(scores['continued_while_turning'])
         self.assertFalse(scores['continued'])
+        self.assertTrue(scores['continued_small_body'])
+        self.assertFalse(scores['continued_small_initial'])
 
     def test_machine_energy_error_adds_or_removes_work(self):
         gains = machine.SELECTED

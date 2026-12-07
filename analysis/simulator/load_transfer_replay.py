@@ -121,8 +121,48 @@ class PassiveFeet:
         return ankle[count], result
 
 
+def measured_cycle_progress(frames, coordinates, axis, halves):
+    """Measure forward hip travel between two returns to the same roll phase."""
+    paired = [i for i, row in enumerate(frames) if row.get('tracking') in
+              ('both', 'both_white_foot_marks', 'two_external_sole_fiducials')]
+    periods = np.diff(coordinates[:, 0])
+    periods = periods[(periods > 0.) & (periods <= .080)]
+    if axis is None or len(paired) < 2 or not len(periods):
+        return dict(status='insufficient_floor_observations', cycles=[])
+
+    t = coordinates[paired, 0]
+    forward = coordinates[paired, 1:] @ axis
+    frame_s = float(np.median(periods))
+    def position(stamps):
+        right = np.searchsorted(t, stamps)
+        if np.any(stamps < t[0]) or np.any(stamps > t[-1]):
+            return None
+        between = right[t[right] > stamps]
+        if np.any(t[between]-t[between-1] > .080):
+            return None
+        return np.interp(stamps, t, forward)
+
+    results = []
+    for left, right in zip(halves, halves[1:]):
+        if ((left['expected_swing'], right['expected_swing']) != ('left', 'right')
+                or left['end_s'] != right['start_s']
+                or not all(.12 <= h['end_s']-h['start_s'] <= 1.2 for h in (left, right))):
+            continue
+        start, end = left['start_s'], right['end_s']
+        cycle = dict(start_s=start, end_s=end, left_rise_deg=left['rise_deg'], right_rise_deg=right['rise_deg'],
+                     initial_forward_mm=None, min_one_frame_mm=None, max_one_frame_mm=None)
+        shifts = np.array([-frame_s, 0., frame_s])
+        a, b = position(start+shifts), position(end+shifts)
+        if a is not None and b is not None:
+            progress = b-a
+            cycle.update(initial_forward_mm=float(progress[1]), min_one_frame_mm=float(min(progress)),
+                         max_one_frame_mm=float(max(progress)))
+        results.append(cycle)
+    return dict(status='evaluated', frame_shift_s=frame_s, cycles=results)
+
+
 def compare_floor_track(imu_s, roll_deg, rate_dps, geometry, track_csv, heading_anchors=None,
-                        gyro_heading=None):
+                        gyro_heading=None, measured_halves=()):
     """Drive the nominal passive CAD with measured roll. Compare on the recorded video clock.
 
     The track contains hip estimates on the calibrated floor, possibly assisted by the IMU.
@@ -228,7 +268,8 @@ def compare_floor_track(imu_s, roll_deg, rate_dps, geometry, track_csv, heading_
                 for k in sorted({f['tracking'] for f in frames if f.get('tracking')})},
                 max_video_gap_s=float(max(np.diff(observed[:, 0]), default=0.)),
                 model_until_s=float(grid[-1]) if len(grid) else None, first_imu_gap_over_75ms=bool(len(gaps)),
-                observed_initial_axis=axis is not None, windows=windows, optical_yaw=optical_yaw)
+                observed_initial_axis=axis is not None, windows=windows, optical_yaw=optical_yaw,
+                measured_cycle_progress=measured_cycle_progress(frames, observed, axis, measured_halves))
 
 
 def replay(folder, geometry, seconds=14., rear_relief_mm=.4, neutral_width_deg=1.8):

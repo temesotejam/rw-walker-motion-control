@@ -692,7 +692,8 @@ def diagnose(folder, cad, integrity, floor_track=None, floor_anchors=None):
         times, heading = raw['yaw']
         floor = compare_floor_track(stamps[valid], inertial[valid,0], inertial[valid,1],
                                     plant.gait.plant.read_cad(cad)[:2], floor_track, floor_anchors,
-                                    gyro_heading=(times,heading[:,0]) if len(times)>=2 else None)
+                                    gyro_heading=(times,heading[:,0]) if len(times)>=2 else None,
+                                    measured_halves=halves)
     return dict(run_id=header['run_id'], run_start_us=header['run_start_us'], firmware=meta.get('diagnostic_build_id'),
                 format=header['format_version'], integrity=integrity, clock_origin=origin, terminal=meta.get('terminal_state'),
                 controller_observation=step_observation(folder,meta,io,epoch,header['run_id']),
