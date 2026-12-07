@@ -6,6 +6,7 @@ the coupling force in MuJoCo makes the CAD follow this predicted coordinate.
 It is not an additional actuator available on the physical walker.
 """
 import argparse
+from collections import deque
 from dataclasses import dataclass
 import json
 import math
@@ -51,12 +52,13 @@ class Machine:
     foot_delay: float = .030
     wheel_delay: float = .005
     roll_model: str = 'with-feet'
-    motor_model: str = 'history'
+    motor_model: str = 'corrected'
     dt: float = .0005
     sole_stations: int = 11
     pulse_period_s: float = 0.
     max_duty: float = 1.
     pulse_phase: float = 0.
+    right_neutral_resistance: bool = False
 
 
 SAMPLE = .005
@@ -95,6 +97,12 @@ def roll_acceleration(coefficients, angle, rate, feet, torque):
     return value
 
 
+def right_joint_resistance(angle):
+    """Passive right-hinge friction in N m, estimated with imposed measured body roll."""
+    off_centre = (math.degrees(angle)-.4)/1.5
+    return .001*(1.+17.*max(0., 1.-off_centre*off_centre))
+
+
 def motor_goal(command_ma, voltage):
     torque, rise = gait.bench_drive(command_ma)
     high = min(1., max(0., (abs(command_ma) - 500.) / 700.))
@@ -113,15 +121,17 @@ def motor_interval(command_ma, voltage, previous):
 
 
 class WheelHistory:
-    """Two signed drive states and a speed-dependent load, fitted on 12 runs.
+    """Two signed drive states and speed-dependent load, fitted on 12 high-current runs.
 
-    The nine coefficients predict encoder acceleration in rpm/s. The returned
+    The optional moderate-command scaling uses a separate 23-run fit. The
+    nine coefficients predict encoder acceleration in rpm/s. The returned
     reaction on the body includes coasting drag. Positive driver commands
     accelerate the positive encoder and give a positive roll reaction.
     """
 
-    def __init__(self):
+    def __init__(self, correct_moderate=False):
         self.positive = self.negative = 0.
+        self.correct_moderate = correct_moderate
 
     @staticmethod
     def advance(previous, target, rise):
@@ -136,6 +146,12 @@ class WheelHistory:
             goal = magnitude*.83/300.
         else:
             goal = min(1., .83+(1.-.83)*(magnitude-300.)/900.)
+        if self.correct_moderate:
+            # Independent walking pulses give relative drive gains of 0.55
+            # at 300 mA and 0.80 at 400 mA. Preserve the 1200 mA reference.
+            to_four_hundred = min(1., max(0., (magnitude-300.)/100.))
+            to_full_drive = min(1., max(0., (magnitude-400.)/800.))
+            goal *= (1.-to_full_drive)*(.55+(.80-.55)*to_four_hundred) + to_full_drive
         rise = .061 if 0. < magnitude <= 300. else .038
         self.positive, pos = self.advance(self.positive, goal if command > 0. else 0., rise)
         self.negative, neg = self.advance(self.negative, goal if command < 0. else 0., rise)
@@ -195,6 +211,14 @@ def requested_torque(gains, machine, t, angle, rate, heading, momentum, feet):
     future_angle = centre + machine.sign*amplitude*math.sin(future_phase)
     future_rate = omega*amplitude*(machine.sign*math.cos(future_phase))
     future_accel = -omega**2*amplitude*(machine.sign*math.sin(future_phase))
+    return energy_torque(gains, angle, rate, momentum, feet, centre, amplitude,
+                         (reference, reference_rate), (future_angle, future_rate, future_accel))
+
+
+def energy_torque(gains, angle, rate, momentum, feet, centre, amplitude, reference_state,
+                  predicted_state):
+    reference, reference_rate = reference_state
+    future_angle, future_rate, future_accel = predicted_state
     passive = roll_acceleration(WITH_FEET, future_angle, future_rate, feet, 0.)
     # Difference in kinetic and potential energy per effective roll inertia.
     # WITH_FEET is always the design model, including when testing a different plant.
@@ -212,13 +236,153 @@ def requested_torque(gains, machine, t, angle, rate, heading, momentum, feet):
     return accel/(1000.*WITH_FEET[0]) + gains.momentum*momentum
 
 
-def floor_steps(track):
-    """Signed placements against the preceding opposite support in the local heading."""
+@dataclass(frozen=True)
+class TransferWindow:
+    """Apply extra body work while the coming foot is short, saving shaft speed for that interval."""
+
+    centre_deg: float
+    half_width_deg: float
+    extra_mnm: float
+    reserve_rpm: float
+    taper_rpm: float
+    prediction_s: float = .045
+
+    def command(self, machine, maximum_torque, base_torque, angle, rate, encoder_rpm, foot_lead_mm,
+                limit_ma=None):
+        direction = 1. if rate >= 0. else -1.
+        projected_deg = direction*(angle+self.prediction_s*rate)/gait.RAD
+        weight = max(0., 1.-abs(projected_deg-self.centre_deg)/self.half_width_deg)
+        missing_mm = min(12., max(0., 8.-direction*foot_lead_mm))
+        torque = base_torque + direction*.001*self.extra_mnm*weight*missing_mm/8.
+        limit = machine.max_command_ma if limit_ma is None else limit_ma
+        current = limit*gait.clip(torque/maximum_torque, 1.)
+        drive_sign = 1. if current >= 0. else -1.
+        room = machine.max_rpm-drive_sign*encoder_rpm
+        if drive_sign != direction or projected_deg < self.centre_deg:
+            room -= self.reserve_rpm
+        return current*min(1., max(0., room/self.taper_rpm))
+
+
+# SELECTED retains the earlier 320 mA comparison.
+SHORT_STEP_LIMIT_MA = 800.
+
+
+class FootReleaseAngles:
+    """Read roll at camera exposure when a foot advances 0.35 degrees for two images."""
+
+    def __init__(self):
+        self.roll_history = np.zeros(64)
+        self.angles = [deque(maxlen=4), deque(maxlen=4)]
+        self.previous_roll = None
+        self.previous_frame = -1
+        self.previous_feet = None
+        self.direction = 0
+        self.entered = False
+        self.pending = None
+        self.confirmed = False
+
+    def sample(self, tick, roll, capture, feet):
+        self.roll_history[tick % 64] = math.degrees(roll)
+        if capture < 0 or capture % 5 or capture == self.previous_frame:
+            return
+        angle = self.roll_history[capture % 64]
+        current = np.degrees(feet)
+        if self.previous_roll is not None:
+            crossed = 1 if self.previous_roll <= 0. < angle else -1 if self.previous_roll >= 0. > angle else 0
+            if crossed and (not self.direction or (self.entered and crossed != self.direction)):
+                self.direction = crossed
+                self.entered = self.confirmed = False
+                self.pending = None
+                self.baseline = self.previous_feet[0 if crossed > 0 else 1]
+                self.previous_delta = 0.
+            if self.direction:
+                side = 0 if self.direction > 0 else 1
+                delta = current[side]-self.baseline
+                fresh = capture - self.previous_frame <= 12
+                self.entered |= self.direction*angle >= 1.
+                if self.pending is not None and fresh and delta >= .35:
+                    self.angles[side].append(self.pending)
+                    self.confirmed = True
+                self.pending = None
+                if (fresh and not self.confirmed and self.previous_delta < .35 <= delta
+                        and self.direction*(angle-self.previous_roll) > 0.):
+                    fraction = (.35-self.previous_delta)/(delta-self.previous_delta)
+                    event = self.direction*(self.previous_roll + fraction*(angle-self.previous_roll))
+                    if event >= 0.:
+                        self.pending = event
+                self.previous_delta = delta
+        self.previous_roll, self.previous_feet, self.previous_frame = angle, current, capture
+
+
+class ShortStepControl:
+    """Schedule one roll-energy loop by the two observed foot-release angles."""
+
+    def __init__(self):
+        self.sensor = FootReleaseAngles()
+        self.observed = None
+        self.observation = None
+        self.blend = 0.
+        self.phase_offset = 0.
+        self.initial_feet = None
+        self.swing_side = None
+        self.swing_peak_mm = 0.
+        self.advance_mm = [8., 8.]
+
+    def command(self, machine, tick, capture, angle, rate, heading, momentum, feet):
+        t = tick*SAMPLE
+        if self.observed is None:
+            self.sensor.sample(tick, angle, capture, feet)
+            if min(map(len, self.sensor.angles)) >= 4:
+                left, right = (float(np.median(observations)) for observations in self.sensor.angles)
+                self.observed = max(0., min(1., (left-2.22)/.51, (right-.68)/.47))
+                self.observation = dict(time_s=t, left_release_deg=left, right_release_deg=-right,
+                                        fraction=self.observed)
+        self.blend += SAMPLE/.30*((self.observed or 0.)-self.blend)
+        g = self.blend
+        omega0 = math.pi/.43
+        phase = t*omega0+self.phase_offset
+        omega = math.pi/(.43+g*(.356-.43))
+        self.phase_offset += SAMPLE*(omega-omega0)
+        side = 0 if machine.sign*math.sin(phase) >= 0. else 1
+        if self.initial_feet is None:
+            self.initial_feet = feet.copy()
+        if side != self.swing_side:
+            if self.swing_side is not None:
+                prev = self.swing_side
+                self.advance_mm[prev] += .5*(self.swing_peak_mm-self.advance_mm[prev])
+            self.swing_side, self.swing_peak_mm, self.foot_start = side, 0., feet[side]
+        self.swing_peak_mm = max(self.swing_peak_mm, gait.SOLE_ARM_MM*(feet[side]-self.foot_start))
+        left_mm, right_mm = self.advance_mm
+        mean_error = 8.-(left_mm+right_mm)/2.
+        ramp = min(1., t)*gait.RAD
+        amp = (9.+g*(3.3+gait.clip(.22*mean_error, 2.)))*ramp
+        asym = -.7*g*ramp
+        centre = (1.-1.2*g+gait.clip((-.20+.02*g)*heading/gait.RAD, 2.+3.*g))*ramp
+
+        def reference(ph):
+            s, c = machine.sign*math.sin(ph), machine.sign*math.cos(ph)
+            return (centre+amp*s+asym*s*s, omega*(amp+2.*asym*s)*c,
+                    omega*omega*(-amp*s+2.*asym*(c*c-s*s)))
+
+        ref, speed, _ = reference(phase)
+        torque = energy_torque(SELECTED, angle, rate, momentum, feet, centre, amp, (ref, speed),
+                               reference(phase+omega*.041))
+        cap = min(machine.max_command_ma, 700.+100.*g)
+        window = TransferWindow(1., 2.4+.1*g, 20.-4.*g, 300.-220.*g, 140.)
+        encoder_rpm = (rate-momentum/gait.WHEEL_INERTIA)/gait.RPM_TO_RAD_S
+        aligned = feet-self.initial_feet
+        lead = gait.SOLE_ARM_MM*(aligned[0]-aligned[1])
+        return window.command(machine, motor_goal(cap, machine.voltage)[0], torque, angle, rate,
+                              encoder_rpm, lead, cap)
+
+
+def floor_steps(track, support_s=.020):
+    """Signed placements against the previous opposite support, after sustained loading."""
     total = track[:, 6] + track[:, 7]
     starts = []
     for side in (0, 1):
         supported = (total > .5 * gait.WEIGHT) & (track[:, 6 + side] > .60 * total)
-        starts.extend((i, side) for i, end in gait.true_runs(supported) if (end-i)*SAMPLE >= .020-1e-12)
+        starts.extend((i, side) for i, end in gait.true_runs(supported) if (end-i)*SAMPLE >= support_s-1e-12)
     sequence = []
     for start in sorted(starts):
         if not sequence or start[1] != sequence[-1][1]:
@@ -232,8 +396,8 @@ def floor_steps(track):
     return steps
 
 
-def evaluate(a, duration):
-    steps = floor_steps(a)
+def evaluate(a, duration, support_s=.020):
+    steps = floor_steps(a, support_s)
     widths = [[w for t, side, w in steps if t >= 1. and side == f] for f in (0, 1)]
     events = [t for t, _, _ in steps if t > 1.]
     gap = max(np.diff([min(1., a[-1, 0]), *events, a[-1, 0]]))
@@ -244,9 +408,12 @@ def evaluate(a, duration):
     forward, side = a[-1, 4], np.max(np.abs(a[:, 5]))
     turn = np.max(np.abs(a[:, 3])) / gait.RAD
     active = a[:, 0] >= 1.
-    return dict(duration_s=float(a[-1, 0]), transfers=len(steps), step_median_mm=medians,
+    budget = (a[:, 0] >= 2.) & (a[:, 0] < 14.)
+    return dict(duration_s=float(a[-1, 0]), support_s=support_s, transfers=len(steps), step_median_mm=medians,
                 positive_fraction=positive, target_fraction=inside, max_gap_s=float(gap),
                 forward_mm=float(forward), max_lateral_mm=float(side), max_yaw_deg=float(turn),
+                forward_thirds_mm=progress.tolist(),
+                mean_abs_command_ma_2_to_14=float(np.mean(abs(a[budget, 13]))) if np.any(budget) else None,
                 commanded_fraction=float(np.mean(abs(a[active, 13]) > 0.)) if np.any(active) else 0.,
                 encoder_rpm_range=[float(np.min(-a[:, 12])), float(np.max(-a[:, 12]))],
                 passed=bool(a[-1, 0] > duration-.01 and gap <= 1. and min(positive) >= .8
@@ -254,7 +421,7 @@ def evaluate(a, duration):
                             and side <= max(15., .2*forward) and turn <= 15.))
 
 
-def run(machine, gains, duration, cad):
+def run(machine, gains, duration, cad, short_step=False, diagnostics=None):
     m = gait.plant.build(*gait.plant.read_cad(cad)[:2], machine.dt, machine.sole_stations,
                          machine.mu, machine.pitch_deg, .00015, 1., 120., True,
                          machine.left_loss, machine.right_loss)
@@ -263,12 +430,15 @@ def run(machine, gains, duration, cad):
     heading = m.joint('heading').dofadr[0]
     body = m.body('hip').id
     hinges = [m.joint(s+'_foot').qposadr[0] for s in gait.FEET]
+    right_hinge = m.joint('right_foot').dofadr[0]
     sites = [m.site(s+'_centre').id for s in gait.FEET]
     geom_side = np.full(m.ngeom, -1)
     for j, name in enumerate(gait.FEET):
         geom_side[m.geom_bodyid == m.body(name).id] = j
     angle, rate = machine.start_roll_deg * gait.RAD, 0.
     d.qpos[roll] = angle
+    if machine.right_neutral_resistance:
+        m.dof_frictionloss[right_hinge] = .001
     mj.mj_step(m, d, nstep=round(.20/machine.dt))
     origin = d.xpos[body, :2].copy()
     heading_zero = d.qpos[heading]
@@ -282,7 +452,8 @@ def run(machine, gains, duration, cad):
     coeffs = WITH_FEET if machine.roll_model == 'with-feet' else ROLL_ONLY
     force = np.zeros(6)
     window = PulseWindow(machine)
-    history = WheelHistory() if machine.motor_model == 'history' else None
+    control = ShortStepControl() if short_step else None
+    history = None if machine.motor_model == 'pulse' else WheelHistory(machine.motor_model == 'corrected')
     samples = []
     for i in range(round(duration / SAMPLE)):
         t = i * SAMPLE
@@ -300,9 +471,13 @@ def run(machine, gains, duration, cad):
         captured = i - round(machine.foot_delay / SAMPLE)
         if captured % 5 == 0:
             feet = foot_history[captured % 64].copy()
-        request = requested_torque(gains, machine, t, angle, rate, yaw,
-                                   gait.WHEEL_INERTIA*(sensed+rate), feet)
-        command = window.sample(t, machine.max_command_ma * gait.clip(request/maximum, 1.))
+        momentum = gait.WHEEL_INERTIA*(sensed+rate)
+        if control is None:
+            request = requested_torque(gains, machine, t, angle, rate, yaw, momentum, feet)
+            wanted_current = machine.max_command_ma * gait.clip(request/maximum, 1.)
+        else:
+            wanted_current = control.command(machine, i, captured, angle, rate, yaw, momentum, feet)
+        command = window.sample(t, wanted_current)
         if history is None:
             average, electric = motor_interval(command, machine.voltage, electric)
             drag = .0016 * gait.clip(wheel/(30.*gait.RPM_TO_RAD_S), 1.)
@@ -314,6 +489,8 @@ def run(machine, gains, duration, cad):
         acceleration = roll_acceleration(coeffs, angle, rate, d.qpos[hinges], delivered)
         target = angle + machine.geometry_offset_deg*gait.RAD
         d.qfrc_applied[roll] = 60.*(target-d.qpos[roll]) + .17*(rate-d.qvel[roll])
+        if machine.right_neutral_resistance:
+            m.dof_frictionloss[right_hinge] = right_joint_resistance(d.qpos[hinges[1]])
         mj.mj_step(m, d, nstep=round(SAMPLE/machine.dt))
         loads = [0., 0.]
         for j in range(d.ncon):
@@ -332,6 +509,8 @@ def run(machine, gains, duration, cad):
         rate += SAMPLE * acceleration
     if any(w.number for w in d.warning):
         raise RuntimeError('MuJoCo numerical warning')
+    if short_step and diagnostics is not None:
+        diagnostics['first_four_swing_starts_per_foot'] = control.observation
     return np.asarray(samples)
 
 
@@ -341,30 +520,50 @@ if __name__ == '__main__':
     parser.add_argument('--seconds', type=float, default=30.)
     parser.add_argument('--rpm-limit', type=float, default=550.)
     parser.add_argument('--current-limit-ma', type=float,
-                        help='Maximum absolute driver command (320 mA for the selected setting)')
+                        help='Override the maximum absolute driver command in mA')
     parser.add_argument('--duty', type=float, choices=DUTY_TRIALS, default=1.,
                         help='Maximum fraction per pulse slot. 1 allows a continuous command.')
-    parser.add_argument('--reference-settings', action='store_true',
-                        help='Reproduce the 8.4 degree command-budget comparison with the same law')
+    previous = parser.add_mutually_exclusive_group()
+    previous.add_argument('--previous-settings', action='store_true',
+                          help='Reproduce the earlier 320 mA, 458 ms short-step controller')
+    previous.add_argument('--reference-settings', action='store_true',
+                          help='Reproduce the historical 8.4 degree command-budget comparison')
     parser.add_argument('--reverse', action='store_true')
     parser.add_argument('--roll-model', choices=('with-feet', 'roll-only'), default='with-feet')
-    parser.add_argument('--motor', choices=('history','pulse'), default='history',
-                        help='Full walking command history or the independent single-pulse calibration')
+    parser.add_argument('--motor', choices=('corrected','history','pulse'), default=Machine.motor_model,
+                        help='Walking current calibration, historical high-current fit, or isolated-pulse fit')
+    parser.add_argument('--plant', choices=('camera-fit', 'original'),
+                        help='Use the foot-camera fit or the original passive legs; the latter reproduces historical runs')
+    parser.add_argument('--geometry-offset-deg', type=float,
+                        help='Offset from estimated body roll to CAD roll, in degrees')
+    parser.add_argument('--support-ms', type=float, default=20.,
+                        help='Minimum continuous load on a receiving foot for scoring (default 20 ms)')
+    parser.add_argument('--right-neutral-resistance', action='store_true',
+                        help='Test the passive right-hinge loss inferred from the foot-camera recordings')
     parser.add_argument('--samples', type=Path, help='Optional local NPZ containing the simulated trace')
     args = parser.parse_args()
-    gains = COMPARISON if args.reference_settings else SELECTED
-    current_limit = args.current_limit_ma
-    if current_limit is None:
-        current_limit = 1200. if args.reference_settings else Machine.max_command_ma
-    if args.seconds < 1. or args.rpm_limit <= 0. or not 0. < current_limit <= 1200.:
-        parser.error('use positive rpm, a current limit up to 1200 mA, and at least one second')
-    slots = DUTY_TRIALS if args.motor == 'history' else PULSE_DUTY_TRIALS
+    gains, short_step, default_ma = SELECTED, True, SHORT_STEP_LIMIT_MA
+    if args.previous_settings:
+        short_step, default_ma = False, 320.
+    elif args.reference_settings:
+        gains, short_step, default_ma = COMPARISON, False, 1200.
+    current_limit = default_ma if args.current_limit_ma is None else args.current_limit_ma
+    if args.seconds < 1. or args.rpm_limit <= 0. or not 0. < current_limit <= 1200. or args.support_ms <= 0.:
+        parser.error('use positive rpm and support time, a current limit up to 1200 mA, and at least one second')
+    slots = PULSE_DUTY_TRIALS if args.motor == 'pulse' else DUTY_TRIALS
     period, phase = slots[args.duty]
+    camera_fit = args.plant == 'camera-fit' if args.plant else short_step
+    offset = args.geometry_offset_deg if args.geometry_offset_deg is not None else (-2. if camera_fit else -1.)
     case = Machine(max_rpm=args.rpm_limit, max_command_ma=current_limit,
-                   sign=-1 if args.reverse else 1,
+                   sign=-1 if args.reverse else 1, geometry_offset_deg=offset,
+                   right_neutral_resistance=args.right_neutral_resistance or camera_fit,
                    roll_model=args.roll_model, motor_model=args.motor, pulse_period_s=period,
                    max_duty=args.duty, pulse_phase=phase)
-    trace = run(case, gains, args.seconds, args.cad)
+    diagnostics = {}
+    trace = run(case, gains, args.seconds, args.cad, short_step, diagnostics)
     if args.samples:
         np.savez_compressed(args.samples, samples=trace, columns=TRACE_COLUMNS)
-    print(json.dumps(evaluate(trace, args.seconds), indent=2))
+    result = evaluate(trace, args.seconds, args.support_ms/1000.)
+    print(json.dumps(dict(motor=case.motor_model, max_command_ma=current_limit,
+                          geometry_offset_deg=case.geometry_offset_deg,
+                          right_neutral_resistance=case.right_neutral_resistance, **diagnostics, **result), indent=2))

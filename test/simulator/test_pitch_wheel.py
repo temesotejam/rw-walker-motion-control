@@ -83,6 +83,32 @@ class PitchWheelTests(unittest.TestCase):
             self.assertLess(direction*fast, direction*slow)
             self.assertGreater(direction*fast, 0.)
 
+    def test_walking_pulse_calibration_changes_drive_but_preserves_coast(self):
+        for sign in (-1., 1.):
+            for magnitude, gain in ((100., .55), (300., .55), (350., .675), (400., .80),
+                                    (800., .90), (1200., 1.)):
+                with self.subTest(sign=sign, magnitude=magnitude):
+                    old = machine.WheelHistory()
+                    calibrated = machine.WheelHistory(correct_moderate=True)
+                    self.assertAlmostEqual(calibrated.step(sign*magnitude, 0., 7.4),
+                                           gain*old.step(sign*magnitude, 0., 7.4))
+            self.assertAlmostEqual(machine.WheelHistory(True).step(0., sign*300., 7.4),
+                                   machine.WheelHistory().step(0., sign*300., 7.4))
+
+    def test_transfer_uses_the_advancing_foot_and_the_signed_speed_margin(self):
+        case = machine.Machine(max_command_ma=400.)
+        transfer = machine.TransferWindow(2.5, 2., 18., 300., 120.)
+        for sign in (-1., 1.):
+            rate = sign*.5
+            angle = sign*2.5*gait.RAD-transfer.prediction_s*rate
+            def command(rpm, lead, base=0., position=angle):
+                return transfer.command(case, .02, base, position, rate, rpm, lead)
+            self.assertAlmostEqual(command(0., 0.), sign*360.)
+            self.assertAlmostEqual(command(0., sign*8.), 0.)
+            self.assertAlmostEqual(command(sign*case.max_rpm, 0.), 0.)
+            self.assertAlmostEqual(command(-sign*case.max_rpm, 0.), sign*360.)
+            self.assertAlmostEqual(command(sign*300., sign*8., sign*.01, angle-sign*3.*gait.RAD), 0.)
+
     def test_placement_is_relative_to_the_last_opposite_support(self):
         a = np.zeros((60, 18))
         a[:, 0] = (1 + np.arange(len(a)))*machine.SAMPLE
@@ -95,6 +121,45 @@ class PitchWheelTests(unittest.TestCase):
         self.assertEqual([s for _, s, _ in steps], [1, 0])
         np.testing.assert_allclose([w for _, _, w in steps], [8., -2.])
         self.assertFalse(machine.evaluate(a, 1.)['passed'])
+        self.assertEqual(machine.floor_steps(a, .105), [])
+
+    def test_right_hinge_dry_friction_is_bounded_about_its_neutral_angle(self):
+        self.assertAlmostEqual(machine.right_joint_resistance(.4*gait.RAD), .018)
+        for sign in (-1., 1.):
+            self.assertAlmostEqual(machine.right_joint_resistance((.4+sign*.75)*gait.RAD), .01375)
+            self.assertAlmostEqual(machine.right_joint_resistance((.4+sign*2.)*gait.RAD), .001)
+
+    def test_swing_start_uses_two_exposures_and_the_roll_at_capture(self):
+        for direction, side in ((1., 0), (-1., 1)):
+            with self.subTest(direction=direction):
+                observer = machine.FootReleaseAngles()
+                roll_deg = [-2., -1., 1., 2., 3., 4., 5., 6.]
+                foot_deg = [0., 0., 0., .20, .50, .60, .70, .80]
+                for tick in range(32):
+                    capture = tick-6
+                    feet = np.zeros(2)
+                    feet[side] = foot_deg[max(0, capture)//5]*gait.RAD
+                    observer.sample(tick, direction*roll_deg[tick//5]*gait.RAD, capture, feet)
+                    if tick < 31:
+                        self.assertFalse(observer.angles[side])
+                self.assertAlmostEqual(observer.angles[side][0], 2.5)
+                self.assertFalse(observer.angles[1-side])
+
+    def test_work_schedule_waits_for_both_feet_and_respects_the_driver_limit(self):
+        case = machine.Machine(max_command_ma=320.)
+        loop = machine.ShortStepControl()
+        loop.sensor.angles[0].extend([2.8]*4)
+        loop.sensor.angles[1].extend([1.5]*3)
+        feet = np.zeros(2)
+        loop.command(case, 1, -5, .01, .3, 0., 0., feet)
+        self.assertIsNone(loop.observed)
+        self.assertEqual(loop.blend, 0.)
+        loop.sensor.angles[1].append(1.5)
+        request = loop.command(case, 2, -4, .01, .3, 0., 0., feet)
+        self.assertEqual(loop.observed, 1.)
+        self.assertAlmostEqual(loop.blend, machine.SAMPLE/.30)
+        self.assertLessEqual(abs(request), 320.)
+        self.assertAlmostEqual(loop.observation['right_release_deg'], -1.5)
 
     def test_fixed_axis_pulses_match_the_may_medians(self):
         for current, observed in [(50, 13.71), (100, 58.825), (300, 205.88),
