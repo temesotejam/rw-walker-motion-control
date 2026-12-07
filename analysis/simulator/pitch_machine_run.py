@@ -319,7 +319,8 @@ class FootReleaseAngles:
 class ShortStepControl:
     """Schedule one roll-energy loop by the two observed foot-release angles."""
 
-    def __init__(self):
+    def __init__(self, reference_offset=None):
+        self.reference_offset = reference_offset
         self.sensor = FootReleaseAngles()
         self.observed = None
         self.observation = None
@@ -361,14 +362,18 @@ class ShortStepControl:
         asym = -.7*g*ramp
         centre = (1.-1.2*g+gait.clip((-.20+.02*g)*heading/gait.RAD, 2.+3.*g))*ramp
 
-        def reference(ph):
+        def reference(ph, ahead=0.):
             s, c = machine.sign*math.sin(ph), machine.sign*math.cos(ph)
-            return (centre+amp*s+asym*s*s, omega*(amp+2.*asym*s)*c,
-                    omega*omega*(-amp*s+2.*asym*(c*c-s*s)))
+            state = (centre+amp*s+asym*s*s, omega*(amp+2.*asym*s)*c,
+                     omega*omega*(-amp*s+2.*asym*(c*c-s*s)))
+            if self.reference_offset is None:
+                return state
+            offset = self.reference_offset(t+ahead, ph, omega)
+            return tuple(a+b for a, b in zip(state, offset))
 
         ref, speed, _ = reference(phase)
         torque = energy_torque(SELECTED, angle, rate, momentum, feet, centre, amp, (ref, speed),
-                               reference(phase+omega*.041))
+                               reference(phase+omega*.041, .041))
         cap = min(machine.max_command_ma, 700.+100.*g)
         window = TransferWindow(1., 2.4+.1*g, 20.-4.*g, 300.-220.*g, 140.)
         encoder_rpm = (rate-momentum/gait.WHEEL_INERTIA)/gait.RPM_TO_RAD_S
@@ -438,7 +443,7 @@ def evaluate(a, duration, support_s=.020):
                             and side <= max(15., .2*forward) and turn <= 15.))
 
 
-def run(machine, gains, duration, cad, short_step=False, diagnostics=None):
+def run(machine, gains, duration, cad, short_step=False, diagnostics=None, controller=None):
     m = gait.plant.build(*gait.plant.read_cad(cad)[:2], machine.dt, machine.sole_stations,
                          machine.mu, machine.pitch_deg, .00015, 1., 120., True,
                          machine.left_loss, machine.right_loss, machine.right_heel_relief_mm)
@@ -469,7 +474,9 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None):
     coeffs = WITH_FEET if machine.roll_model == 'with-feet' else ROLL_ONLY
     force = np.zeros(6)
     window = PulseWindow(machine)
-    control = ShortStepControl() if short_step else None
+    control = controller
+    if control is None and short_step:
+        control = ShortStepControl()
     history = None if machine.motor_model == 'pulse' else WheelHistory(machine.motor_model == 'corrected')
     samples = []
     for i in range(round(duration / SAMPLE)):
