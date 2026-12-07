@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+from typing import Optional
 
 import mujoco as mj
 import numpy as np
@@ -35,6 +36,7 @@ class Gains:
 COMPARISON = Gains()
 SELECTED = Gains(half_period=.458, target_deg=6.1, centre_deg=.2, advance_s=.041,
                  roll_frequency=12.2, damping_ratio=1., energy=.38, momentum=3., heading=0.)
+FIELD_WHEEL_MODEL = 'field-20261207'
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,10 @@ class Machine:
     right_neutral_resistance: bool = False
     right_heel_relief_mm: float = 0.
     right_resistance_width_deg: float = 1.5
+    wheel_model: str = 'legacy'
+    camera_phase_ticks: Optional[int] = None  # First exposure on the 5-tick frame clock; None replays preloaded images.
+    roll_contact: bool = False
+    contact_height_band_m: float = .0015  # Effective pad-height tolerance, identified on twelve older runs.
 
 
 @dataclass(frozen=True)
@@ -107,6 +113,46 @@ def roll_acceleration(coefficients, angle, rate, feet, torque):
         value += left * feet[0] + right * feet[1]
         value += plus_angle * max(angle, 0.) + plus_rate * max(rate, 0.)
     return value
+
+
+class RollContact:
+    """Low-speed holding moment from two nearly co-height sole contacts on a flat floor."""
+
+    moving_rate = 8.*gait.RAD  # Existing roll fit's transition to sliding friction.
+
+    def __init__(self, model, machine):
+        self.height_band_m = machine.contact_height_band_m
+        if self.height_band_m <= 0.:
+            raise ValueError('Contact height tolerance must be positive')
+        self.pads = tuple(model.geom_pos[model.geom_bodyid == model.body(side).id].T.copy()
+                          for side in gait.FEET)
+        self.offset = machine.geometry_offset_deg*gait.RAD
+        self.pitch = machine.pitch_deg*gait.RAD
+
+    def support_moment_nm(self, roll, feet):
+        # All sole pads have the same radius. Comparing their centre heights
+        # therefore includes the simulated heel relief and each actual CAD edge.
+        phi = roll+self.offset
+        sine, cosine = math.sin(phi), math.cos(phi)
+        contacts = []
+        for (x, y, z), foot in zip(self.pads, feet):
+            beta = self.pitch-foot
+            local_z = math.sin(beta)*y + math.cos(beta)*z
+            height = cosine*local_z - sine*x
+            j = int(np.argmin(height))
+            contacts.append((height[j], cosine*x[j]+sine*local_z[j]))
+        (hl, xl), (hr, xr) = contacts
+        closeness = max(0., 1.-abs(hl-hr)/self.height_band_m)
+        return .5*gait.WEIGHT*abs(xr-xl)*closeness
+
+    def acceleration(self, roll, rate, feet, foot_rates, free_acceleration, torque_gain):
+        speed = max(abs(rate), abs(foot_rates[0]), abs(foot_rates[1]))
+        if speed >= self.moving_rate:
+            return free_acceleration
+        capacity = torque_gain*1000.*self.support_moment_nm(roll, feet)*(1.-speed/self.moving_rate)
+        # A support reaction can remove only available angular momentum. If the
+        # applied moment exceeds that capacity the body breaks away in this step.
+        return free_acceleration-gait.clip(rate/SAMPLE+free_acceleration, capacity)
 
 
 def right_joint_resistance(angle, width_deg=1.5):
@@ -178,6 +224,43 @@ class WheelHistory:
                         1510.064644176991, 1174.3478692279373, 707.2207903807536)
         rpm_acceleration = sum(c*f for c,f in zip(coefficients, terms))
         return gait.WHEEL_INERTIA*gait.RPM_TO_RAD_S*rpm_acceleration
+
+
+def field_wheel_torque(command_ma, encoder_rpm, voltage):
+    """Effective body reaction torque, signed in driver coordinates, including coast.
+
+    Fit to accepted commands and changes in position-derived shaft speed on run
+    87390277. The first 400 mA and the remaining demand have distinct slopes.
+    The terms opposing shaft speed represent coasting loss and the loss of
+    available drive at speed. Voltage sensitivity is inherited from the prior
+    12-run drive fit, referenced to the calibration run's median 7.92 V.
+    """
+    demand = command_ma / 800.
+    low = gait.clip(demand, .5)
+    drive = 13540.6*low + 7963.4*(demand-low) + 707.2*(voltage-7.92)*demand
+    loss = (1.0304 + 6.2522*abs(demand))*encoder_rpm
+    return gait.WHEEL_INERTIA*gait.RPM_TO_RAD_S*(drive-loss)
+
+
+class FieldWheelRegister:
+    """80 ms first-order speed observation, published every 10 ms; driver sign."""
+
+    def __init__(self):
+        self.previous_rpm = 0.
+        self.filtered_rpm = 0.
+        self.held_rpm = 0.
+        self.fraction = -math.expm1(-SAMPLE/.080)
+
+    def sample(self, tick, physical_rpm):
+        if tick == 0:
+            self.filtered_rpm = physical_rpm
+        else:
+            mean_rpm = .5*(self.previous_rpm+physical_rpm)
+            self.filtered_rpm += self.fraction*(mean_rpm-self.filtered_rpm)
+        self.previous_rpm = physical_rpm
+        if tick % 2 == 0:
+            self.held_rpm = self.filtered_rpm
+        return self.held_rpm
 
 
 class PulseWindow:
@@ -454,6 +537,8 @@ def evaluate(a, duration, support_s=.020):
 
 
 def run(machine, gains, duration, cad, short_step=False, diagnostics=None, controller=None, changes=()):
+    if machine.wheel_model not in ('legacy', FIELD_WHEEL_MODEL):
+        raise ValueError('Unknown wheel model: '+machine.wheel_model)
     m = gait.plant.build(*gait.plant.read_cad(cad)[:2], machine.dt, machine.sole_stations,
                          machine.mu, machine.pitch_deg, .00015, 1., 120., True,
                          machine.left_loss, machine.right_loss, machine.right_heel_relief_mm)
@@ -462,6 +547,8 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
     heading = m.joint('heading').dofadr[0]
     body = m.body('hip').id
     hinges = [m.joint(s+'_foot').qposadr[0] for s in gait.FEET]
+    contact = RollContact(m, machine) if machine.roll_contact else None
+    hinge_rates = [m.joint(s+'_foot').dofadr[0] for s in gait.FEET] if contact else None
     right_hinge = m.joint('right_foot').dofadr[0]
     sites = [m.site(s+'_centre').id for s in gait.FEET]
     geom_side = np.full(m.ngeom, -1)
@@ -477,7 +564,9 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
     wheel_abs, held_speed = d.qvel[roll], 0.
     feet = d.qpos[hinges].copy()
     held_feet = feet.copy()
+    frame_phase = machine.camera_phase_ticks or 0
     wheel_history = np.zeros(64)
+    register = FieldWheelRegister() if machine.wheel_model == FIELD_WHEEL_MODEL else None
     foot_history = np.tile(feet, (64, 1))
     electric = 0.
     maximum = motor_goal(machine.max_command_ma, machine.voltage)[0]
@@ -490,7 +579,7 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
     control = controller
     if control is None and short_step:
         control = ShortStepControl()
-    history = None if machine.motor_model == 'pulse' else WheelHistory(machine.motor_model == 'corrected')
+    history = None if register is not None or machine.motor_model == 'pulse' else WheelHistory(machine.motor_model == 'corrected')
     samples = []
     for i in range(round(duration / SAMPLE)):
         t = i * SAMPLE
@@ -503,15 +592,18 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
             coeffs = (*nominal_coeffs[:2], nominal_coeffs[2]*change.restoring_scale, *nominal_coeffs[3:])
         yaw = d.qpos[heading] - heading_zero
         wheel = wheel_abs - rate
-        if i % 2 == 0:
-            held_speed = wheel
-        wheel_history[i % 64] = held_speed
-        sensed = wheel_history[(i-round(machine.wheel_delay/SAMPLE)) % 64]
-        if i % 5 == 0:
+        if register is not None:
+            sensed = -gait.RPM_TO_RAD_S*register.sample(i, -wheel/gait.RPM_TO_RAD_S)
+        else:
+            if i % 2 == 0:
+                held_speed = wheel
+            wheel_history[i % 64] = held_speed
+            sensed = wheel_history[(i-round(machine.wheel_delay/SAMPLE)) % 64]
+        if i % 5 == frame_phase:
             held_feet = d.qpos[hinges].copy()
         foot_history[i % 64] = held_feet
         captured = i - round(machine.foot_delay / SAMPLE)
-        if captured % 5 == 0:
+        if captured % 5 == frame_phase:
             feet = foot_history[captured % 64].copy()
         momentum = gait.WHEEL_INERTIA*(sensed+rate)
         if control is None:
@@ -520,16 +612,23 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
         else:
             wanted_current = control.command(machine, i, captured, angle, rate, yaw, momentum, feet)
         command = window.sample(t, wanted_current)
-        if history is None:
+        if register is not None:
+            net = field_wheel_torque(command, -wheel/gait.RPM_TO_RAD_S, machine.voltage)
+        elif history is None:
             average, electric = motor_interval(command, machine.voltage, electric)
             drag = .0016 * gait.clip(wheel/(30.*gait.RPM_TO_RAD_S), 1.)
             net = average + drag
         else:
             net = history.step(command, -wheel/gait.RPM_TO_RAD_S, machine.voltage)
         net *= drive_scale
-        delivered = gait.limit_wheel_torque(net, wheel, machine.max_rpm*gait.RPM_TO_RAD_S, SAMPLE)
+        # The controller sees its speed register and tapers its own current.
+        # Only legacy replays also imposed a physical clamp at the policy limit.
+        delivered = net if register is not None else gait.limit_wheel_torque(net, wheel, machine.max_rpm*gait.RPM_TO_RAD_S, SAMPLE)
         wheel_abs -= delivered * SAMPLE / gait.WHEEL_INERTIA
-        acceleration = roll_acceleration(coeffs, angle, rate, d.qpos[hinges], delivered)
+        foot_pose = d.qpos[hinges]
+        acceleration = roll_acceleration(coeffs, angle, rate, foot_pose, delivered)
+        if contact and d.ncon:
+            acceleration = contact.acceleration(angle, rate, foot_pose, d.qvel[hinge_rates], acceleration, coeffs[0])
         target = angle + machine.geometry_offset_deg*gait.RAD
         d.qfrc_applied[roll] = 60.*(target-d.qpos[roll]) + .17*(rate-d.qvel[roll])
         if machine.right_neutral_resistance:
@@ -574,7 +673,9 @@ if __name__ == '__main__':
     parser.add_argument('--reverse', action='store_true')
     parser.add_argument('--roll-model', choices=('with-feet', 'roll-only'), default='with-feet')
     parser.add_argument('--motor', choices=('corrected','history','pulse'), default=Machine.motor_model,
-                        help='Walking current calibration, historical high-current fit, or isolated-pulse fit')
+                        help='Drive variant when replaying the legacy wheel')
+    parser.add_argument('--wheel-model', choices=('legacy',FIELD_WHEEL_MODEL), default=Machine.wheel_model,
+                        help='Wheel dynamics and speed-register model')
     parser.add_argument('--plant', choices=('load-fit', 'camera-fit', 'original'),
                         help='Effective loaded heel, historical foot-release fit, or original passive legs')
     parser.add_argument('--geometry-offset-deg', type=float,
@@ -593,7 +694,7 @@ if __name__ == '__main__':
     current_limit = default_ma if args.current_limit_ma is None else args.current_limit_ma
     if args.seconds < 1. or args.rpm_limit <= 0. or not 0. < current_limit <= 1200. or args.support_ms <= 0.:
         parser.error('use positive rpm and support time, a current limit up to 1200 mA, and at least one second')
-    slots = PULSE_DUTY_TRIALS if args.motor == 'pulse' else DUTY_TRIALS
+    slots = PULSE_DUTY_TRIALS if args.wheel_model == 'legacy' and args.motor == 'pulse' else DUTY_TRIALS
     period, phase = slots[args.duty]
     load_fit = args.plant == 'load-fit' if args.plant else short_step
     camera_fit = load_fit or args.plant == 'camera-fit'
@@ -602,14 +703,15 @@ if __name__ == '__main__':
                    sign=-1 if args.reverse else 1, geometry_offset_deg=offset,
                    right_neutral_resistance=args.right_neutral_resistance or camera_fit,
                    right_heel_relief_mm=.4 if load_fit else 0., right_resistance_width_deg=1.8 if load_fit else 1.5,
-                   roll_model=args.roll_model, motor_model=args.motor, pulse_period_s=period,
+                   roll_model=args.roll_model, motor_model=args.motor, wheel_model=args.wheel_model, pulse_period_s=period,
                    max_duty=args.duty, pulse_phase=phase)
     diagnostics = {}
     trace = run(case, gains, args.seconds, args.cad, short_step, diagnostics)
     if args.samples:
         np.savez_compressed(args.samples, samples=trace, columns=TRACE_COLUMNS)
     result = evaluate(trace, args.seconds, args.support_ms/1000.)
-    print(json.dumps(dict(motor=case.motor_model, max_command_ma=current_limit,
+    print(json.dumps(dict(motor=case.motor_model if case.wheel_model=='legacy' else case.wheel_model,
+                          wheel_model=case.wheel_model, max_command_ma=current_limit,
                           geometry_offset_deg=case.geometry_offset_deg,
                           right_neutral_resistance=case.right_neutral_resistance,
                           right_heel_relief_mm=case.right_heel_relief_mm, **diagnostics, **result), indent=2))

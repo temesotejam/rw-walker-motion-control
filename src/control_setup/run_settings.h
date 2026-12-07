@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cmath>
+#include "../walking/step_energy_policy.h"
 
 namespace autonomous_input_current {
 constexpr int16_t kDefaultMa = 300;
@@ -70,10 +71,10 @@ inline bool parse(const char* text, float& target_deg) {
 } // namespace autonomous_target
 
 namespace walking_trial {
-enum class Profile : uint8_t { None, Turn3, SmallStep, RightArrival, CarryHistory, ReturnPrediction, LeftTransferCarryV1, LeftTransferCarryV2, LeftTransferCarryV3, LeftTransferCarryV4, LeftTransferCarryV5, LeftTransferCarryV6, LeftTransferCarryV7, EventEnergyV1, StepEnergyFrozen };
+enum class Profile : uint8_t { None, Turn3, SmallStep, RightArrival, CarryHistory, ReturnPrediction, LeftTransferCarryV1, LeftTransferCarryV2, LeftTransferCarryV3, LeftTransferCarryV4, LeftTransferCarryV5, LeftTransferCarryV6, LeftTransferCarryV7, EventEnergyV1, StepEnergy };
 
 inline bool supportsStartDirection(Profile profile) {
-  return profile == Profile::EventEnergyV1 || profile == Profile::StepEnergyFrozen;
+  return profile == Profile::EventEnergyV1 || profile == Profile::StepEnergy;
 }
 
 inline bool hasPostAidContinuation(Profile profile) {
@@ -89,7 +90,7 @@ inline bool hasRecovery(Profile profile) {
 inline Profile forRun(bool wheel_work, float target_deg, float input_percent) {
   if (!wheel_work || target_deg!=8.f || input_percent!=0.f) return Profile::None;
 #if WALKING_STEP_ENERGY
-  return Profile::StepEnergyFrozen;
+  return Profile::StepEnergy;
 #elif WALKING_SMALL_STEP_AB && WALKING_RETURN_HISTORY && WALKING_RECOVERY_V6 && WALKING_EVENT_ENERGY
   return Profile::EventEnergyV1;
 #elif WALKING_SMALL_STEP_AB && WALKING_RETURN_HISTORY && WALKING_RECOVERY_V6
@@ -117,7 +118,7 @@ inline const char* name(Profile profile) {
     case Profile::LeftTransferCarryV4: return "left_transfer_carry_v4";
     case Profile::LeftTransferCarryV6: return "left_transfer_carry_v6";
     case Profile::EventEnergyV1: return "event_energy_v1";
-    case Profile::StepEnergyFrozen: return "step_energy_frozen_v1";
+    case Profile::StepEnergy: return step_energy::kPolicyId;
     case Profile::LeftTransferCarryV7: return "left_transfer_carry_v7";
     case Profile::LeftTransferCarryV5: return "left_transfer_carry_v5";
     default: return "none";

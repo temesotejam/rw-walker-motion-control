@@ -1267,7 +1267,7 @@ bool ExperimentRunner::startEnergyControlAutonomousCapture(bool reverse_start) {
   }
   resetEnergyControlAutonomous();
 #if WALKING_STEP_ENERGY
-  if (profile == walking_trial::Profile::StepEnergyFrozen) {
+  if (profile == walking_trial::Profile::StepEnergy) {
     lateral_target_energy_j_ = 0.001 * step_energy::kTargetMj;
   } else
 #endif
@@ -10035,7 +10035,9 @@ void ExperimentRunner::tryWalkingEnergyFoot(uint32_t t,uint32_t sample,float ang
 void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
 #if WALKING_STEP_ENERGY
   if (stepEnergyWalking()) {
-    json += ",\"walking_energy\":{\"revision\":\"step_energy_frozen_v1\",\"control_math_revision\":21,"
+    json += ",\"walking_energy\":{\"revision\":\"";
+    json += step_energy::kPolicyId;
+    json += "\",\"control_math_revision\":22,"
             "\"target_step_proxy_mm\":8,\"roll_energy_reference_deg\":7.3,\"decision_period_us\":5000,"
             "\"current_limit_mA\":800,\"rpm_taper_start\":455,\"rpm_taper_end\":550}";
     return;

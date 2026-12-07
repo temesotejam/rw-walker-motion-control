@@ -19,7 +19,7 @@
 
 | 現在の30秒歩行 | 実装 |
 | --- | --- |
-| 足の振り出し、胴体のエネルギー、左右の補償、位相、電流への変換 | [step_energy_policy.h](walking/step_energy_policy.h) |
+| 足の振り出しと中央復帰による歩調調整、胴体のエネルギー、左右の補償、位相、電流への変換 | [step_energy_policy.h](walking/step_energy_policy.h) · [式と実測](../docs/SUPPORT_TRANSFER_V39.md#step3-transfer) |
 | センサーの符号・撮影時刻、5 ms周期、出力許可と停止 | [step_energy_run.cpp](walking/step_energy_run.cpp) |
 | 各判断、受付電流、ドライバ書き込み結果のバイナリ記録 | [step_energy_log.h](step_energy_log.h) |
 

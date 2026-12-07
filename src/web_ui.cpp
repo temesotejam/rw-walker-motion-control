@@ -547,8 +547,10 @@ void WebUi::status() {
   json += ",\"pitch_deg\":" + num(s.pitch_deg) + ",\"rate_dps\":" + num(s.rate_dps);
   json += ",\"mekf\":" + mekfAttitudeJson(s.mekf_attitude, micros(), s.imu_ok);
 #if WALKING_STEP_ENERGY
-  if (s.walking_profile == walking_trial::Profile::StepEnergyFrozen) {
-    json += ",\"steering\":{\"profile\":\"step_energy_frozen_v1\",\"enabled\":true,\"feedback_enabled\":true,\"heading_enabled\":true,\"response_check_enabled\":false}";
+  if (s.walking_profile == walking_trial::Profile::StepEnergy) {
+    json += ",\"steering\":{\"profile\":\"";
+    json += walking_trial::name(s.walking_profile);
+    json += "\",\"enabled\":true,\"feedback_enabled\":true,\"heading_enabled\":true,\"response_check_enabled\":false}";
   } else
 #endif
   {

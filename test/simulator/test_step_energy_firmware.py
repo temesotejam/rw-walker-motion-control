@@ -4,12 +4,14 @@ import math
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 if all(importlib.util.find_spec(m) is not None for m in ('numpy', 'mujoco')):
     import numpy as np
+    sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'analysis/simulator'))
     import robust_step_energy as pc
 else:
     pc = None
@@ -88,7 +90,7 @@ class StepEnergyFirmwareTests(unittest.TestCase):
         sessions = []
         for case in pc.cases(542315,2):
             rows = []
-            sensors = pc.Sensors(case,pc.FROZEN,rows.append)
+            sensors = pc.Sensors(case,pc.TRANSFER_V2,rows.append)
             for tick in range(6000):
                 t = tick*pc.DT
                 half = .42
@@ -118,7 +120,7 @@ class StepEnergyFirmwareTests(unittest.TestCase):
         angles = [0.,1.49,0.,-1.49,0.,1.5,2.51,2.5,0.,-1.5,-2.51,-2.5,0.]
         speeds = [455.,550.,550.01,-455.,-550.,-550.01]
         rows = []
-        policy = pc.StepEnergy(pc.FROZEN,-1,rows.append)
+        policy = pc.StepEnergy(pc.TRANSFER_V2,-1,rows.append)
         feet = np.array([.02,.01]); capture = -1
         for tick in range(600):
             if tick>=7 and tick%11==0:
@@ -135,7 +137,7 @@ class StepEnergyFirmwareTests(unittest.TestCase):
         values = probe(self.binary,samples)
         np.testing.assert_array_equal(values[:,0],[1,0,0,0,1])
         np.testing.assert_array_equal(values[1:4,-1],[0,0,0])
-        self.assertAlmostEqual(values[0,5],4.*pc.DT*math.pi/pc.FROZEN.half_s)
+        self.assertAlmostEqual(values[0,5],4.*pc.DT*math.pi/pc.TRANSFER_V2.start_half_s)
         self.assertAlmostEqual(values[-1,5],values[0,5]+9.*pc.DT*values[0,6])
         measured = probe(self.binary,[samples[0],samples[1],samples[2],samples[-1]])
         np.testing.assert_array_equal(measured,values[[0,-1]])
@@ -143,9 +145,9 @@ class StepEnergyFirmwareTests(unittest.TestCase):
     def test_aligned_feet_and_irregular_clock_match_python_throughout_both_sides(self):
         aligned = np.array([.13,-.07])
         rows, unaligned = [], []
-        measured = pc.StepEnergy(pc.FROZEN,-1,rows.append)
+        measured = pc.StepEnergy(pc.TRANSFER_V2,-1,rows.append)
         measured.set_aligned_feet(*aligned)
-        other = pc.StepEnergy(pc.FROZEN,-1,unaligned.append)
+        other = pc.StepEnergy(pc.TRANSFER_V2,-1,unaligned.append)
         last_frame = -1
         feet = aligned+np.array([.025,-.017])
         for tick in range(4,1305):
@@ -162,6 +164,91 @@ class StepEnergyFirmwareTests(unittest.TestCase):
         explicit = np.array(rows)
         self.assertGreater(np.max(abs(explicit[:,14]-np.array(unaligned)[:,14])),.3)
         same_inputs(self.binary,[(-1,rows)],aligned)
+
+    def test_cadence_requires_two_fresh_forward_swings_and_two_body_returns(self):
+        sessions = []
+        for sign in (1,-1):
+            for mode in ('both','left_only','fixed_offset','isolated_outliers','stale'):
+                rows = []
+                policy = pc.StepEnergy(pc.TRANSFER_V2,sign,rows.append)
+                policy.set_aligned_feet(0.,0.)
+                progress = []
+                feet = np.zeros(2)
+                capture = -1
+                for tick in range(601):
+                    phase = .5*math.pi+sign*math.pi/2. + 2.*math.pi*(tick+.1)*pc.DT
+                    angle = .12*math.sin(phase)
+                    rate = .12*2.*math.pi*math.cos(phase)
+                    if tick%5==0:
+                        # Forward movement of each swing leg begins after its roll crossing.
+                        foot = 0 if angle>0. else 1
+                        feet = np.zeros(2)
+                        feet[foot] = .15*abs(math.sin(phase))
+                        if mode=='left_only':
+                            feet[1] = 0.
+                        elif mode=='fixed_offset':
+                            feet[:] = [.18,.12]
+                        elif mode=='isolated_outliers':
+                            feet[:] = .12
+                            if tick%100 in (20,60):
+                                feet[foot] += .15 if tick%100==20 else -.15
+                        capture = tick if mode!='stale' else tick-21
+                    policy.command(tick,capture,angle,rate,0.,0.,feet)
+                    progress.append(policy.cadence_fraction)
+                self.assertEqual(max(progress[:200]),0.)
+                if mode=='both':
+                    self.assertAlmostEqual(progress[-1],1.)
+                    self.assertAlmostEqual(policy.nominal_half_s,pc.FROZEN.half_s)
+                    # The same image and static posture cannot sustain earlier cadence.
+                    for tick in range(601,1080):
+                        policy.command(tick,600,-.12,0.,0.,0.,feet)
+                    self.assertEqual(policy.cadence_fraction,0.)
+                    self.assertEqual(policy.nominal_half_s,pc.TRANSFER_V2.start_half_s)
+                else:
+                    self.assertEqual(max(progress),0.)
+                sessions.append((sign,rows))
+        same_inputs(self.binary,sessions,(0.,0.))
+
+    def test_late_motionless_lean_keeps_inward_work_and_yaw_cannot_flip_work(self):
+        for lean_sign in (-1,1):
+            rows = []
+            policy = pc.StepEnergy(pc.TRANSFER_V2,lean_sign,rows.append)
+            for tick in range(720):
+                policy.command(tick,tick,lean_sign*9.*pc.RAD,0.,lean_sign*45.*pc.RAD,
+                               lean_sign*540.,np.zeros(2))
+            d = np.array(rows)
+            # A normal transfer keeps steering authority. Two missed half-periods
+            # protect the remaining rocking work from persistent heading error.
+            late = d[:,0]*pc.DT >= 2.*pc.TRANSFER_V2.start_half_s
+            base = d[:,21]-d[:,20]
+            self.assertTrue(np.all(np.abs(d[late,20]) <= pc.TRANSFER_V2.yaw_share*np.abs(base[late])+1.e-10))
+            self.assertFalse(np.any(d[late,21]*base[late] < -1.e-9))
+            inward = late&(d[:,3]==-lean_sign)
+            self.assertGreater(inward.sum(),20)
+            self.assertGreaterEqual(d[inward,21].min(),.5*pc.FROZEN.loss_mj-1.e-10)
+            self.assertGreater((-lean_sign*d[inward,25]).max(),100.)
+            self.assertEqual(policy.cadence_fraction,0.)
+            # A truly moving body can still be braked when its energy exceeds the target.
+            for tick in range(720,820):
+                policy.command(tick,tick,lean_sign*9.*pc.RAD,lean_sign*3.,0.,0.,np.zeros(2))
+            self.assertLess(np.min(np.array(rows)[720:,21]),-1.)
+            same_inputs(self.binary,[(lean_sign,rows)])
+
+    def test_initial_work_allows_for_outward_rise_only_while_driving_outward(self):
+        for sign in (-1,1):
+            for rate in (-1.,0.,1.):
+                rows = []
+                control = pc.StepEnergy(pc.TRANSFER_V2,sign,rows.append)
+                angle = sign*3.*pc.RAD
+                control.command(0,0,angle,rate,0.,0.,np.zeros(2))
+                d = rows[0]
+                mechanical = 500.*(pc.I_ROLL*rate**2+pc.STIFFNESS*angle**2)
+                predicted = 0.
+                if d[3]*rate>0. and angle*rate>0.:
+                    predicted = 500.*pc.STIFFNESS*((angle+pc.TRANSFER_V2.lead_s*rate)**2-angle**2)
+                    self.assertGreater(predicted,0.)
+                self.assertAlmostEqual(d[16],mechanical+predicted)
+                same_inputs(self.binary,[(sign,rows)])
 
 
 if __name__=='__main__':

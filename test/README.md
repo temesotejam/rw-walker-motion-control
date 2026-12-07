@@ -77,7 +77,7 @@ PC上の回帰試験は [run.py](run.py) から実行します。無駆動の実
 </details>
 
 <details>
-<summary>シミュレータの回帰試験（11件）</summary>
+<summary>シミュレータの回帰試験（16件）</summary>
 
 | ファイル | 役割 |
 | --- | --- |
@@ -86,6 +86,11 @@ PC上の回帰試験は [run.py](run.py) から実行します。無駆動の実
 | [simulator/test_add_early_watch.py](simulator/test_add_early_watch.py) | 監視位相を増やした評価で、見逃しと判断保留を母数に残すことを確認する。 |
 | [simulator/test_aid_current_delivery.py](simulator/test_aid_current_delivery.py) | 補助電流の符号付き積分、欠測と電流指令境界の扱いを検査する。 |
 | [simulator/test_foot_kinematics.py](simulator/test_foot_kinematics.py) | 足の角速度計算で重複発行、欠測、失効、未来の値を正しく扱うか検査する。 |
+| [simulator/test_pitch_wheel.py](simulator/test_pitch_wheel.py) | 床上での前進と旋回、条件を変えた試験、ホイールの仕事と揺動を検査する。 |
+| [simulator/test_roll_breakaway.py](simulator/test_roll_breakaway.py) | 平床の両足支持で胴体が静止する条件と、十分な仕事を与えたときの左右の動き出しを検査する。 |
+| [simulator/test_step_energy_firmware.py](simulator/test_step_energy_firmware.py) | PCと実機C++に同じ観測を与え、歩調と符号付き電流の判断を照合する。 |
+| [simulator/test_walk_run_diagnostics.py](simulator/test_walk_run_diagnostics.py) | RWLOGから復元した仕事と電流を、記録された実機の判断・書き込みと照合する。 |
+| [simulator/test_wheel_observation.py](simulator/test_wheel_observation.py) | 物理回転と速度レジスタの時間応答を分け、欠測・再開時の扱いを検査する。 |
 | [simulator/test_loss_observer.py](simulator/test_loss_observer.py) | 損失補正が判断前の観測を使い、減速と不足の継続を反映するか検査する。 |
 | [simulator/test_post_zero_carry.py](simulator/test_post_zero_carry.py) | 中心通過後の評価で、同じ試行の結果や別入力の結果を予測に混ぜないことを確認する。 |
 | [simulator/test_receiving_carry.py](simulator/test_receiving_carry.py) | 受け側での到達と折り返しを、その時点の観測・入力から区別できるか検査する。 |

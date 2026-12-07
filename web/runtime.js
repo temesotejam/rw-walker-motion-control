@@ -110,7 +110,7 @@ function footTargetWalking(s = latest) {
   return stepEnergyWalking(s) || /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-step[12]-start1$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-step[123]-start1$/.test(s?.diagnostic_build_id || '');
 }
 function pitchWalking(s = latest) {
   return s?.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase6-start1';
@@ -290,7 +290,8 @@ function renderOffline() {
   $('run-adaptation').textContent = requestedAdaptation === null
     ? '学習補正の設定はWeb復帰後に確認します。'
     : `開始要求：予測誤差の学習補正 ${requestedAdaptation ? '使用する' : '使用しない'}`;
-  if (walking && stepEnergyWalking()) renderWalkingProfile('step_energy_frozen_v1');
+  if (walking && stepEnergyWalking()) renderWalkingProfile(latest?.walking_profile ||
+    (latest?.diagnostic_build_id?.endsWith('step3-start1') ? 'step_energy_transfer_v2' : 'step_energy_frozen_v1'));
   for (const id of ['pitch', 'current', 'right', 'left', 'fps']) $(id).textContent = '—';
   $('guide').textContent = `本体で制御・観測・記録を行います。開始5秒＋測定${['work_control','bridge_probe_batch','bridge_probe_extended','bridge_probe_positive_current'].includes(requestedEnergyModel) ? 30 : 15}秒＋終了5秒が予定時間です。前後90°以上の傾斜でSTOPします。横倒しは姿勢STOPの対象にしません。表示時間はPC側の目安で、実際の進行・終了を確認した値ではありません。` +
     (walkingAdmissionTrial() ? ' 前後の持続逸脱でも入力を停止します。' : '');
@@ -384,7 +385,9 @@ function render(s) {
   renderGaitTurn(s.gait_turn);
   if (singleWalkingBuild(s)) {
     $('work-title').textContent = '歩行のエネルギー制御';
-    $('work-description').textContent = stepEnergyWalking(s)
+    $('work-description').textContent = s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-step3-start1'
+      ? '左右の足を前後にそろえてから開始してください。30秒間、左右の足の前振れと胴体の戻りを観測して歩調を上げます。各側の前後差の目標は8 mmです。'
+      : stepEnergyWalking(s)
       ? '左右の足を前後にそろえてから開始してください。足角から求める前後差の目標は各側8 mm、胴体のエネルギー基準は7.3°です。30秒間、揺れと足の出方、旋回に応じてホイールの電流を更新します。'
       : pitchWalking(s)
       ? '小歩幅のピッチ歩行を30秒測定します。開始前に左右の足を前後にそろえてください。胴体の目標振幅は5.5°を上限とし、機体の揺れに合わせて通電します。'
@@ -664,10 +667,12 @@ async function poll() {
   finally { setTimeout(poll, statusPollDelayMs()); }
 }
 function renderWalkingProfile(profile) {
-  if (profile === 'step_energy_frozen_v1') {
+  if (profile === 'step_energy_frozen_v1' || profile === 'step_energy_transfer_v2') {
     $('run-target').textContent = '足の前後差の目標8 mm · 胴体のエネルギー基準7.3°';
     $('run-model').textContent = '胴体の位置・運動エネルギー、足の前後差、旋回からホイールに必要な仕事を求めます。';
-    $('run-percent').textContent = '5 msごとに位相と必要な仕事から電流指令を更新します。';
+    $('run-percent').textContent = profile === 'step_energy_transfer_v2'
+      ? '左右の前振れと胴体の戻りに合わせて歩調を上げます。中央への戻りが遅れたときは、旋回補正を弱めて戻るための仕事を残します。'
+      : '5 msごとに位相と必要な仕事から電流指令を更新します。';
     $('run-adaptation').textContent = '右傾と左傾で、目標と実測ピークのエネルギー差を補償します。';
     $('run-brake').textContent = '電流指令の上限は±800 mA。輪速が同方向に455～550 rpmに達すると加速指令を絞ります。';
   } else if (profile === 'v14_small_step') {

@@ -93,8 +93,8 @@ int main(){
     if(target==8 && WALKING_SMALL_STEP_AB) {
 #if WALKING_RETURN_HISTORY
 #if WALKING_STEP_ENERGY
-      assert(measured == Profile::StepEnergyFrozen);
-      assert(!std::strcmp(walking_trial::name(measured),"step_energy_frozen_v1"));
+      assert(measured == Profile::StepEnergy);
+      assert(!std::strcmp(walking_trial::name(measured),"step_energy_transfer_v2"));
       assert(!r.isEventEnergyProfile() && !r.isRecoveryWalkingProfile());
 #elif WALKING_EVENT_ENERGY
       assert(!std::strcmp(walking_trial::name(measured),"event_energy_v1") && r.isEventEnergyProfile());

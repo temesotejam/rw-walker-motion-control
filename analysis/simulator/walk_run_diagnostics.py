@@ -25,7 +25,7 @@ import robust_step_energy as step_model
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
-from convert_rwlog_to_csv import (convert, periodic_foot_rows, STEP_ENERGY_POLICY, STEP_ENERGY_FIELDS,
+from convert_rwlog_to_csv import (convert, periodic_foot_rows, STEP_ENERGY_POLICIES, STEP_ENERGY_TRANSFER, STEP_ENERGY_FIELDS,
                                   STEP_ENERGY_FLAG_NAMES, STEP_ENERGY_WRITE_FIELDS)
 
 DT = plant.SAMPLE
@@ -121,6 +121,8 @@ def streams(rows, meta, epoch):
 
     raw = {
         'encoder': channel('roller_speed_sample_time_us', ['roller_speed_rpm'], 'roller_speed_valid'),
+        'position': channel('roller_position_sample_time_us', ['roller_position_deg'], 'roller_position_valid'),
+        'shaft_body_rate': channel('body_rate_sample_time_us', ['physical_roll_rate_dps']),
         'readback': channel('roller_current_sample_time_us', ['roller_actual_current_mA'], 'roller_current_valid'),
         'imu': channel('body_rate_sample_time_us', ['pitch_mekf_detector_relative_deg', 'gy_dps', 'mekf_bias_y_dps', 'roll_mekf_abs_deg']),
     }
@@ -129,7 +131,7 @@ def streams(rows, meta, epoch):
     if len(imu):
         imu[:, 1] = (imu[:, 1]-imu[:, 2])*gyro_scale if gyro_scale is not None else np.nan
     audit = meta.get('step_energy_audit')
-    if isinstance(audit,dict) and audit.get('policy')==STEP_ENERGY_POLICY:
+    if isinstance(audit,dict) and audit.get('policy') in STEP_ENERGY_POLICIES:
         # This policy uses the absolute MEKF roll and the signed physical rate seen by the runner.
         raw['imu'] = channel('body_rate_sample_time_us',['pitch_mekf_abs_deg','physical_roll_rate_dps',
                                                          'mekf_bias_y_dps','roll_mekf_abs_deg'])
@@ -227,6 +229,110 @@ def balance_windows(grid, cmd, rpm, voltage, angle, rate, feet):
     return windows
 
 
+def field_commands(folder, meta, epoch, raw, midpoints):
+    """Prefer all timestamped driver writes. The sampled fallback preserves sequence gaps."""
+    sampled = commands(raw,midpoints)
+    block = meta.get('step_energy_audit') or {}
+    path = folder/'step_energy_writes.csv'
+    if not block.get('available') or block.get('write_dropped') != 0 or not path.is_file():
+        return sampled, 'sampled applied sequence with unconfirmed gaps excluded'
+    with path.open(encoding='utf-8-sig',newline='') as stream:
+        rows = list(csv.DictReader(stream))
+    if len(rows) != block.get('write_count'):
+        return np.full(len(midpoints),np.nan), 'driver write archive count mismatch'
+    states = {}
+    for r in rows:
+        kind = int(r['kind'])
+        if kind in (3,5):
+            continue  # cancelled/expired before writing
+        stamp = relative_ms(int(r['boot_us']),epoch)*.001
+        states[stamp] = (float(r['current_ma']) if kind in (1,2,4,6) and int(r['ok']) else np.nan,)
+    times, values = series(states,1)
+    if len(times):
+        i = np.searchsorted(times,midpoints,side='right')-1
+        present = i>=0
+        sampled[present] = values[i[present],0]
+    return sampled,'completed driver-write archive; sampled applied state before first write'
+
+
+def wheel_field_diagnostics(raw, grid, drive_ma, voltage, meta, command_source):
+    """Condition the two field-wheel stages separately on observations at measurement time."""
+    pt,values = raw['position']
+    finite = np.isfinite(pt) & np.isfinite(values[:,0])
+    pt,values = pt[finite],values[finite]
+    rt,speed = raw['encoder']
+    inside = (rt>=grid[0]) & (rt<=grid[-1])
+    rt, observed = rt[inside],speed[inside,0]
+    response = dict(model=plant.FIELD_WHEEL_MODEL, time_unit='seconds from RWLOG measurement epoch',
+                    command_source=command_source, raw_position_samples=len(pt), speed_register_samples=len(rt),
+                    position_method='Signed continuous shaft degrees; linear interpolation at t-10 and t+10 ms; degree difference divided by 0.120 yields rpm at t. Position gaps above 25 ms and unresolved endpoints are excluded.',
+                    register_method='80 ms first-order filter of position-derived rpm on a 5 ms grid, evaluated at each actual register read timestamp. Omit first 400 ms after initialisation or a position gap.',
+                    drive_method='Each nonoverlapping 100 ms window starts at measured shaft rpm. Integrate accepted current (mA), battery (V), and concurrent body-rate change (deg/s) at 5 ms. Error is observed endpoint minus predicted endpoint in rpm.',
+                    groups='command_on/zero use all midpoint commands in the 100 ms window; shaft_still means all position-derived |rpm| <= 20. Groups may overlap.')
+    sign = meta.get('wheel_position_to_speed_sign',1)
+    body_sign = meta.get('wheel_speed_to_body_sign',-1)
+    if len(pt)<2 or sign not in (-1,1):
+        return dict(response,status='unavailable',reason='No usable position samples or unknown position-to-speed sign',windows_100ms=[])
+    # The driver supplies signed int32 centidegrees. A wrap of its accumulator
+    # should not create a speed impulse near the branch cut.
+    full_turn = (2**32)*.01
+    delta = (np.diff(values[:,0])+full_turn/2) % full_turn-full_turn/2
+    position = np.r_[0.,np.cumsum(delta)][:,None]
+    v = (interpolate(pt,position,grid+.010,.025)-interpolate(pt,position,grid-.010,.025))[:,0]*sign/.120
+    model = plant.FieldWheelRegister()
+    filtered = np.full(len(grid),np.nan)
+    count = 0
+    for i,n in enumerate(v):
+        if not np.isfinite(n):
+            count = 0
+            continue
+        model.sample(count,n)
+        if count*DT>=.400:
+            filtered[i] = model.filtered_rpm
+        count += 1
+    predicted = interpolate(grid,filtered[:,None],rt,DT+1e-9)[:,0]
+    errors = observed-predicted
+    rate = interpolate(*raw['shaft_body_rate'],grid,.025)[:,0]
+    windows = []
+    groups = {k:([],[]) for k in ('all','command_on','command_zero','shaft_still')}
+    def error_stats(samples):
+        x = np.asarray(samples); x = x[np.isfinite(x)]
+        return dict(count=len(x),mae_rpm=q([np.mean(abs(x))]) if len(x) else None,
+                    bias_rpm=q([np.mean(x)]) if len(x) else None,p90_abs_rpm=q(abs(x),90))
+    width = round(.100/DT)
+    for i in range(0,len(grid)-width,width):
+        j = i+width
+        pick = (rt>=grid[i])&(rt<grid[j])
+        sample = errors[pick]
+        u,n,b = drive_ma[i:j],v[i:j+1],voltage[i:j]
+        names = ['all']
+        if np.isfinite(u).all():
+            names.append('command_on' if np.any(u!=0.) else 'command_zero')
+        if np.isfinite(n).all() and np.max(abs(n))<=20.:
+            names.append('shaft_still')
+        end = residual = None
+        if (body_sign in (-1,1) and np.isfinite(n).all() and np.isfinite(u).all()
+                and np.isfinite(b).all() and np.isfinite(rate[i:j+1]).all()):
+            end = n[0]
+            for command,volts,delta_rate in zip(u,b,np.diff(rate[i:j+1])):
+                torque = plant.field_wheel_torque(command,end,volts)
+                end += DT*torque/(plant.gait.WHEEL_INERTIA*RPM)-body_sign*delta_rate/6.
+            residual = n[-1]-end
+        for label in names:
+            groups[label][0].extend(sample)
+            if residual is not None:
+                groups[label][1].append(residual)
+        windows.append(dict(start_s=round(grid[i],3),end_s=round(grid[j],3),groups=names[1:],
+                            speed_register_reads=int(pick.sum()),register_residual=error_stats(sample),
+                            position_end_rpm=q(n[-1:]),predicted_position_end_rpm=q([end]) if end is not None else None,
+                            drive_residual_rpm=q([residual]) if residual is not None else None))
+    return dict(response,status='evaluated' if np.isfinite(v).any() else 'insufficient_position_coverage',
+                position_velocity_slots=int(np.isfinite(v).sum()),position_velocity_rpm_range=[q(v,0),q(v,100)],
+                matched_register_reads=int(np.isfinite(errors).sum()), unmatched_register_reads=int(np.sum(~np.isfinite(errors))),
+                summary={k:dict(register_residual=error_stats(a),drive_endpoint_residual=error_stats(b)) for k,(a,b) in groups.items()},
+                windows_100ms=windows)
+
+
 def passive_replay(cad, angle, rate):
     model_foot = np.full((len(angle),2), np.nan)
     if not cad.is_file():
@@ -287,7 +393,7 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
                   pc_step_energy_internal_state='unavailable: the StepEnergy decision archive is absent; model internals are not imputed')
     if block is None:
         return result
-    if not isinstance(block,dict) or block.get('revision') != 1 or block.get('policy') != STEP_ENERGY_POLICY:
+    if not isinstance(block,dict) or block.get('revision') != 1 or block.get('policy') not in STEP_ENERGY_POLICIES:
         result['pc_step_energy_internal_state'] = 'unsupported decision archive revision or policy'
         return result
     result.update(policy=block['policy'], configuration=block)
@@ -325,7 +431,8 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
     measured_t, measured = raw['readback']
     start = block.get('start_sign')
     sink = []
-    replay = step_model.StepEnergy(step_model.FROZEN,start,sink.append) if start in (-1,1) and block.get('period_us')==5000 else None
+    settings = step_model.TRANSFER_V2 if block['policy'] == STEP_ENERGY_TRANSFER else step_model.FROZEN
+    replay = step_model.StepEnergy(settings,start,sink.append) if start in (-1,1) and block.get('period_us')==5000 else None
     if replay and all(block.get(s) is not None for s in ('initial_left_rad','initial_right_rad')):
         replay.set_aligned_feet(block['initial_left_rad'],block['initial_right_rad'])
     inspected = []
@@ -389,7 +496,7 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
             sink.clear()
         if valid and evaluated:
             work = value('target_mj')-value('energy_mj')+sum(value(k) for k in ('loss_mj','correction_mj','foot_mj','yaw_mj'))
-            phase = value('phase_rad')+step_model.FROZEN.lead_s*value('phase_rate_rad_s')
+            phase = value('phase_rad')+settings.lead_s*value('phase_rate_rad_s')
             unconstrained = .001*work*np.cos(phase)*step_model.CURRENT_LIMIT/(step_model.WORK_ANGLE*step_model.DRIVE_TORQUE)
             limited = np.clip(unconstrained,-step_model.CURRENT_LIMIT,step_model.CURRENT_LIMIT)
             room = step_model.RPM_LIMIT-(1. if limited>=0. else -1.)*value('encoder_rpm')
@@ -443,12 +550,21 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
         stored += [int(r[name]) for name in STEP_ENERGY_FIELDS[20:]]
         lag = 1000.*(wrote-decision) if wrote is not None else None
         derived = [predicted,algebra,lag,measured_ma,read_lag]
+        if block['policy'] == STEP_ENERGY_TRANSFER:
+            mechanical = 500.*(step_model.I_ROLL*value('rate_rad_s')**2 + step_model.STIFFNESS*value('angle_rad')**2)
+            derived.extend([mechanical, value('energy_mj')-mechanical] if evaluated and valid else [None,None])
+            derived.extend([replay.nominal_half_s, replay.return_work_mj] if predicted is not None else [None,None])
         derived = [round(float(v),6) if v is not None and np.isfinite(v) else None for v in derived]
         inspected.append(stored + [status,actual,predicted_submitted] + derived)
     def errors(a):
         return dict(count=len(a),max_abs_ma=q(abs(np.asarray(a)),100),p95_abs_ma=q(abs(np.asarray(a)),95),
                     above_0_03_ma=int(np.count_nonzero(abs(np.asarray(a))>.03)))
     ticks = np.array([int(r['tick']) for r in decisions],dtype=np.int64)
+    active = [r for r in decisions if int(r['valid']) and not int(r['fore_aft_guard'])]
+    def samples(field):
+        return np.array([float(r[field]) for r in active])
+    result['longest_heading_lock_s'] = step_model.heading_lock_seconds(samples('tick'),samples('angle_rad'),
+            samples('input_side'),samples('requested_ma'),samples('yaw_mj'),samples('work_mj'))
     diff = np.diff(ticks)
     scheduling = np.array([int(r['decision_us']) for r in decisions])-ticks*block.get('period_us',5000)
     for check in image_checks.values():
@@ -469,7 +585,9 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
                   replay_discrete_disagreements=discrete_errors,
                   replay_term_errors={k:dict(count=len(v),max_abs=max(map(abs,v)) if v else None) for k,v in term_errors.items()},
                   decision_columns=list(STEP_ENERGY_FIELDS)+['write_outcome','driver_accepted_ma','sensor_replay_submitted_ma','sensor_replay_ma',
-                                    'reconstructed_from_work_ma','write_latency_ms','first_fresh_readback_ma','readback_after_write_ms'],
+                                    'reconstructed_from_work_ma','write_latency_ms','first_fresh_readback_ma','readback_after_write_ms']+
+                                   (['mechanical_roll_energy_mj','outward_work_margin_mj','replayed_nominal_half_s','replayed_return_work_mj']
+                                    if block['policy']==STEP_ENERGY_TRANSFER else []),
                   decisions=inspected, driver_write_columns=list(STEP_ENERGY_WRITE_FIELDS),
                   driver_writes=[[int(w[n]) for n in STEP_ENERGY_WRITE_FIELDS] for w in writes],
                   signals=dict(output_ma='Signed policy output before hardware submission. Only meaningful for evaluated, valid decisions.',
@@ -486,6 +604,7 @@ def diagnose(folder, cad, integrity, floor_track=None, floor_anchors=None):
     io = dict(readback=series({relative_ms(t,epoch)*.001:v for t,v in driver_readbacks.items()},1))
     if not rows:
         return dict(run_start_us=header['run_start_us'], integrity=integrity, observation_status=origin,
+                    field_wheel_observation=dict(status='unavailable',reason='no onboard measurement samples',windows_100ms=[]),
                     floor_observation=dict(status='unobserved',reason='no onboard measurement samples for synchronization'),
                     controller_observation=step_observation(folder,meta,io,epoch,header['run_id']))
     raw, latency = streams(rows, meta, epoch)
@@ -499,6 +618,8 @@ def diagnose(folder, cad, integrity, floor_track=None, floor_anchors=None):
     cmd = commands(raw, grid)
     voltage = interpolate(*raw['voltage'], grid,.040)[:,0]
     windows = balance_windows(grid, cmd, rpm, voltage, angle, rate, feet)
+    field_ma, field_source = field_commands(folder,meta,epoch,raw,grid+.5*DT)
+    field_wheel = wheel_field_diagnostics(raw,grid,field_ma,voltage,meta,field_source)
     model_foot, status = passive_replay(cad, angle, rate)
     halves = lobes(grid, angle, rate, feet, model_foot, raw, yaw, cmd, rpm)
     summary = {}
@@ -585,6 +706,7 @@ def diagnose(folder, cad, integrity, floor_track=None, floor_anchors=None):
                              last_nonzero_end_s=q([ct[off]]) if off<len(ct) and values[off,0]==0. else None,
                              last_applied_ma=q([values[-1,0]]) if len(values) else None),
                 data_quality=quality, readback_during_command=electrical, measured_roll_cad_replay=status, floor_observation=floor,
+                field_wheel_observation=field_wheel,
                 interpretation={'residual':'Measured minus conditional model, over non-overlapping 100 ms. The encoder comparison reports the historical drive response and the same drive with the nominal PC wheel-speed limit. Driven denotes nonzero applied command in this or the preceding window. Unknown command sequences are masked and wheel-memory estimates recover after 0.5 s.',
                                 'actuation':'Applied command means accepted by the driver interface. Current readback is a separate electrical observation. Wheel work is inferred from rotor angular momentum and gyro with provisional inertia/sign.',
                                 'feet':'Excursions use the valid raw image timestamps of each foot independently. Frame time is the camera-driver timestamp. Periodic held/estimated angles are used only for the cadence counters.',

@@ -511,7 +511,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   json.clear();
   if (!json.ok()) return false;
 #if WALKING_STEP_ENERGY
-  const bool continuous_step = walking_profile_ == walking_trial::Profile::StepEnergyFrozen;
+  const bool continuous_step = walking_profile_ == walking_trial::Profile::StepEnergy;
 #else
   const bool continuous_step = false;
 #endif
@@ -624,9 +624,11 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   const char* walking_energy_revision=return_energy_mode ? "walking_return_energy_v17" : early_energy_mode ? walking_energy_policy_v15::kRevision : walking_energy_policy::kRevision;
 #endif
   if (continuous_step) {
-    json+="\"energy_model\":\"step_energy_frozen_v1\",\"energy_control_autonomous_policy\":\"continuous_phase_locked_work_5ms\","
+    json+="\"energy_model\":\"";
+    json+=step_energy::kPolicyId;
+    json+="\",\"energy_control_autonomous_policy\":\"continuous_phase_locked_work_5ms\","
           "\"lateral_energy_units\":\"radians;mJ;mA;rpm\",\"autonomous_duration_ms\":30000,"
-          "\"gradual_start\":{\"active\":false},\"pulse_lifecycle\":{\"active\":false},";
+          "\"gradual_start\":{\"active\":true,\"basis\":\"observed_alternating_swings\"},\"pulse_lifecycle\":{\"active\":false},";
     char left[40]="null", right[40]="null";
     if (step_archive_.rows && isfinite(step_archive_.initial_left) && isfinite(step_archive_.initial_right)) {
       snprintf(left,sizeof(left),"%.17g",step_archive_.initial_left);

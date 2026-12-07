@@ -269,7 +269,7 @@ private:
 #if WALKING_STEP_ENERGY
   bool stepEnergyWalking() const {
     return energy_control_autonomous_mode_ && logger_ &&
-        logger_->walkingTrialProfile() == walking_trial::Profile::StepEnergyFrozen;
+        logger_->walkingTrialProfile() == walking_trial::Profile::StepEnergy;
   }
   void beginStepEnergyWalking();
   void updateStepEnergyWalking(const RollerTelemetry& feedback);

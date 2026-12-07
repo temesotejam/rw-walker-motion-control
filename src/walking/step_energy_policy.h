@@ -3,15 +3,17 @@
 #include <cmath>
 #include <cstdint>
 
-// Port of robust_step_energy.FROZEN. All angles are radians. Output is signed
+// Port of robust_step_energy.TRANSFER_V2. All angles are radians. Output is signed
 // driver current (mA). Call once per 5 ms control sample after reset().
 namespace step_energy {
 
-constexpr char kPolicyId[] = "step_energy_frozen_v1";
+constexpr char kPolicyId[] = "step_energy_transfer_v2";
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kRad = kPi / 180.0;
 constexpr double kDt = .005;
 constexpr double kHalfPeriod = .417;
+constexpr double kStartHalfPeriod = .47;
+constexpr double kYawWorkShare = .50;
 constexpr double kLead = .067;
 constexpr double kPeakRad = 7.3 * kRad;
 constexpr double kPhaseFeedback = 4.6;
@@ -67,13 +69,19 @@ public:
         for (int i = 0; i < 2; ++i) {
             length_[i] = kTargetMm;
             loss_correction_[i] = 0.0;
+            completed_motion_[i] = 0.;
+            motion_tick_[i] = 0;
         }
         last_capture_us_ = -1;
         initial_left_ = initial_right_ = foot_lead_ = foot_lead_rate_ = 0.0;
         previous_yaw_ = yaw_rate_ = 0.0;
         have_tick_ = false;
         last_tick_ = 0;
-        last_phase_rate_ = kPi / kHalfPeriod;
+        last_phase_rate_ = kPi / kStartHalfPeriod;
+        cross_tick_ = 0;
+        motion_capture_us_ = -1;
+        have_minimum_ = false;
+        minimum_foot_ = previous_foot_ = motion_mm_ = 0.;
     }
 
     void setAlignedFeet(double left_rad, double right_rad) {
@@ -94,16 +102,20 @@ public:
         const uint32_t skipped = have_tick_ ? s.tick - last_tick_ - 1U : s.tick;
         const double elapsed_s = (static_cast<double>(skipped) + 1.0) * kDt;
         if (skipped) phase_ = std::fmod(phase_ + last_phase_rate_ * (skipped * kDt), 2.0 * kPi);
+        const int old_side = side_;
+        const bool new_image = s.capture_us > last_capture_us_;
         observe_swing(s.angle_rad, measured_lead(s));
-        const double nominal_rate = kPi / kHalfPeriod;
+        const double progress = observe_transfer(s, new_image, old_side);
+        const double half_period = kStartHalfPeriod + (kHalfPeriod - kStartHalfPeriod)*progress;
+        const double nominal_rate = kPi / half_period;
         const double sine = std::sin(phase_);
         const double phase_error = (s.angle_rad * std::cos(phase_) - s.rate_rad_s * sine / nominal_rate) / kPeakRad;
         yaw_rate_ += (s.yaw_right_rad - previous_yaw_ - elapsed_s * yaw_rate_) / (.25 + elapsed_s);
         previous_yaw_ = s.yaw_right_rad;
         const double projected_yaw_deg = (s.yaw_right_rad + .4 * yaw_rate_) / kRad;
         d.phase_rad = phase_;
-        d.phase_rate_rad_s = (nominal_rate + kPhaseFeedback * clip(phase_error, 1.0))
-                        * (1.0 + sine * clip(kTurnTimingPerDeg * projected_yaw_deg, .50));
+        d.phase_rate_rad_s = (nominal_rate + kPhaseFeedback*(kHalfPeriod/half_period)*clip(phase_error, 1.0))
+                        * (1.0 + sine*clip(kTurnTimingPerDeg * projected_yaw_deg, .50));
         const double push = std::cos(phase_ + d.phase_rate_rad_s * kLead);
         d.swing_side = side_;
         d.input_side = push >= 0.0 ? 1 : -1;
@@ -111,10 +123,26 @@ public:
         d.step_mm = length_[index];
         d.target_mj = kTargetMj;
         d.energy_mj = 500.0 * (kInertia * (s.rate_rad_s * s.rate_rad_s) + kStiffness * (s.angle_rad * s.angle_rad));
+        if (d.input_side*s.rate_rad_s > 0. && s.angle_rad*s.rate_rad_s > 0.) {
+            const double future = s.angle_rad + kLead*s.rate_rad_s;
+            const double further_rise = 500.*kStiffness*(future*future - s.angle_rad*s.angle_rad);
+            // Outward work adds to the rise already expected over the drive lead.
+            d.energy_mj += (1.-progress)*std::fmax(0.,further_rise);
+        }
         d.loss_mj = kLossMj;
         d.correction_mj = loss_correction_[index];
         d.foot_mj = kFootMjPerMm * clip(kTargetMm - d.step_mm, 10.0);
-        d.yaw_mj = d.input_side * kYawMjPerDeg * clip(s.yaw_right_rad / kRad, 35.0);
+        const double base = d.target_mj - d.energy_mj + d.loss_mj + d.correction_mj + d.foot_mj;
+        const double late = std::fmax(0.,std::fmin(1.,(s.tick-cross_tick_)*kDt/kStartHalfPeriod-1.));
+        const double kinetic = 500.*kInertia*(s.rate_rad_s*s.rate_rad_s);
+        // A late return must cover the measured model's crossing loss. Braking
+        // can use kinetic energy; gravity at a motionless stance is not itself free drive.
+        const double floor = (d.input_side*s.angle_rad < 0. ? kLossMj : 0.) - kinetic;
+        const double recovery = late*std::fmax(0.,floor-base);
+        d.loss_mj += recovery;
+        const double yaw_work = d.input_side*kYawMjPerDeg*clip(s.yaw_right_rad/kRad,35.);
+        const double limited_yaw = clip(yaw_work,kYawWorkShare*std::abs(base+recovery));
+        d.yaw_mj = yaw_work + late*(limited_yaw-yaw_work);
         d.work_mj = d.target_mj - d.energy_mj + d.loss_mj + d.correction_mj + d.foot_mj + d.yaw_mj;
         const double torque = .001 * d.work_mj * push / kWorkAngle;
         d.torque_limited = std::abs(torque) > kMaxTorqueNm;
@@ -134,6 +162,40 @@ public:
 
 private:
     static int index_for(int side) { return side > 0 ? 0 : 1; }
+
+    double observe_transfer(const Sensors& s, bool new_image, int old_side) {
+        if (old_side != side_) {
+            if (old_side) {
+                const int i = index_for(old_side);
+                completed_motion_[i] = std::fmax(0.,std::fmin(1.,(motion_mm_-1.)/(kTargetMm-1.)));
+                motion_tick_[i] = s.tick;
+            }
+            cross_tick_ = s.tick;
+            motion_mm_ = 0.;
+            motion_capture_us_ = -1;
+            have_minimum_ = false;
+        }
+        const int64_t at = int64_t(s.tick)*5000;
+        if (side_ && new_image && int64_t(cross_tick_)*5000 <= s.capture_us
+                && s.capture_us <= at && at-s.capture_us <= 75000) {
+            const double foot = side_ > 0 ? s.left_rad : s.right_rad;
+            if (motion_capture_us_ < 0 || s.capture_us-motion_capture_us_ > 75000) {
+                have_minimum_ = false;
+            } else {
+                // A single anomalous image cannot supply the minimum or the peak.
+                const double trough = std::fmax(previous_foot_,foot);
+                minimum_foot_ = have_minimum_ ? std::fmin(minimum_foot_,trough) : trough;
+                have_minimum_ = true;
+                const double advance = std::fmin(previous_foot_,foot) - minimum_foot_;
+                motion_mm_ = std::fmax(motion_mm_,kSoleArmMm*advance);
+            }
+            previous_foot_ = foot;
+            motion_capture_us_ = s.capture_us;
+        }
+        const uint32_t oldest = motion_tick_[0] < motion_tick_[1] ? motion_tick_[0] : motion_tick_[1];
+        const double recent = std::fmax(0.,std::fmin(1.,3.-(s.tick-oldest)*kDt/kStartHalfPeriod));
+        return recent*std::fmin(completed_motion_[0],completed_motion_[1]);
+    }
 
     double measured_lead(const Sensors& s) {
         if (!have_feet_) {
@@ -191,6 +253,10 @@ private:
     bool have_tick_;
     uint32_t last_tick_;
     double last_phase_rate_;
+    double completed_motion_[2], minimum_foot_, previous_foot_, motion_mm_;
+    uint32_t motion_tick_[2], cross_tick_;
+    int32_t motion_capture_us_;
+    bool have_minimum_;
 };
 
 }  // namespace step_energy

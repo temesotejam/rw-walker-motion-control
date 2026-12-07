@@ -47,6 +47,8 @@ CSV_COLUMNS_V56 = ['time_s'] + [field[1] for field in FIELDS_V56] + ['roller_pos
 # These fixed-size extensions occupy the existing v56 summary and event sections.
 # The base v56 sensor layout is identical for recordings with and without them.
 STEP_ENERGY_POLICY = 'step_energy_frozen_v1'
+STEP_ENERGY_TRANSFER = 'step_energy_transfer_v2'
+STEP_ENERGY_POLICIES = (STEP_ENERGY_POLICY, STEP_ENERGY_TRANSFER)
 STEP_ENERGY_DECISION = struct.Struct('<6d14fIIiIIIIIhhHbb')
 STEP_ENERGY_FIELDS = (
     'angle_rad', 'rate_rad_s', 'yaw_right_rad', 'encoder_rpm', 'left_rad', 'right_rad',
@@ -68,7 +70,7 @@ def write_step_energy(data, header, metadata, out_dir):
     if block is None:
         return
     if (header['format_version'] != 56 or not isinstance(block,dict) or
-            block.get('revision') != 1 or block.get('policy') != STEP_ENERGY_POLICY):
+            block.get('revision') != 1 or block.get('policy') not in STEP_ENERGY_POLICIES):
         # Future policies may define different records. Their base sensor data remains readable.
         return
     count, writes = header['event_count'], header['summary_count']
@@ -1417,10 +1419,10 @@ def write_walking_energy_diagnostics(metadata: dict, out_dir: Path) -> int:
     block = metadata.get('walking_energy')
     if block is None:
         return 0
-    if isinstance(block, dict) and block.get('revision') == STEP_ENERGY_POLICY and 'records' not in block:
+    if isinstance(block, dict) and block.get('revision') in STEP_ENERGY_POLICIES and 'records' not in block:
         # This profile stores settings here. Its decision rows are in the binary audit.
         audit = metadata.get('step_energy_audit')
-        if isinstance(audit, dict) and audit.get('revision') == 1 and audit.get('policy') == STEP_ENERGY_POLICY:
+        if isinstance(audit, dict) and audit.get('revision') == 1 and audit.get('policy') == block['revision']:
             return 0
     if not isinstance(block, dict) or not isinstance(block.get('records'), list):
         raise ValueError('Invalid walking energy diagnostics')

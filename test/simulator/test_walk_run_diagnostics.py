@@ -25,7 +25,8 @@ if has_physics:
 def write_decision_log(path, block, decisions, writes):
     """Construct a v56 transport independently of the decoder's extension struct constants."""
     metadata = json.dumps({'diagnostic_build_id':'PC fixture','step_energy_audit':block,
-                           'walking_energy':{'revision':'step_energy_frozen_v1','control_math_revision':21,
+                           'walking_energy':{'revision':block['policy'],
+                                             'control_math_revision':22 if block['policy']=='step_energy_transfer_v2' else 21,
                                              'target_step_proxy_mm':8,'roll_energy_reference_deg':7.3}}).encode()
     sample = bytes(struct.calcsize(converter.SAMPLE_FORMAT_V56))
     driver_data = b''.join(struct.pack('<IIhBB', *w) for w in writes)
@@ -84,7 +85,7 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
     def test_actual_firmware_record_layout_and_decisions(self):
         tests = '1 0.01012345678912345 -.012\n0 -1 .0003 .2 0 0 .01012345678912345 -.012 0 0\n4 5137 .033 .8 .001 521.22 .019 -.017 2 2\n'
-        block = dict(revision=1,policy='step_energy_frozen_v1',available=True,start_sign=1,period_us=5000,
+        block = dict(revision=1,policy='step_energy_transfer_v2',available=True,start_sign=1,period_us=5000,
                      initial_left_rad=.01012345678912345,initial_right_rad=-.012,epoch_boot_us=321000,seal_boot_us=420000,
                      count=2,dropped=0,capacity=6000,write_count=0,write_dropped=0,write_capacity=6064)
         with tempfile.TemporaryDirectory() as tmp:
@@ -101,6 +102,11 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
             self.assertEqual(archive['decisions'][0][archive['decision_columns'].index('left_rad')],.01012345678912345)
             self.assertEqual(archive['replay_discrete_disagreements']['input_side'],0)
             self.assertEqual(archive['sensor_replay']['count'],2)
+            for row in archive['decisions']:
+                measured = dict(zip(archive['decision_columns'],row))
+                self.assertAlmostEqual(measured['mechanical_roll_energy_mj'] + measured['outward_work_margin_mj'],
+                                       measured['energy_mj'], places=5)
+                self.assertGreaterEqual(measured['outward_work_margin_mj'], -1.e-6)
             self.assertLess(archive['sensor_replay']['max_abs_ma'],.001)
             self.assertEqual(archive['command_outcomes'],{'no_result_in_retained_writes':2})
             self.assertEqual(archive['integer_submission_replay']['compared'],2)

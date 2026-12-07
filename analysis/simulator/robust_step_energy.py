@@ -41,6 +41,14 @@ class Settings:
 FROZEN = Settings(half_s=.417, lead_s=.067, peak_deg=7.3, sync=4.6, loss_mj=1.5,
                   foot_mj_mm=.15, yaw_mj_deg=.12, memory=.19, turn_timing=-.040)
 
+@dataclass(frozen=True)
+class TransferSettings(Settings):
+    start_half_s: float = .47
+    yaw_share: float = .50
+
+
+TRANSFER_V2 = TransferSettings(**asdict(FROZEN))
+
 
 class StepEnergy:
     """Lock the energy input to the observed roll and update each side on return."""
@@ -62,7 +70,17 @@ class StepEnergy:
         self.lead_mm = self.lead_rate = 0.
         self.previous_yaw = self.yaw_rate = 0.
         self.last_tick = -1
-        self.last_phase_rate = math.pi/settings.half_s
+        self.adaptive = isinstance(settings,TransferSettings)
+        self.nominal_half_s = settings.start_half_s if self.adaptive else settings.half_s
+        self.last_phase_rate = math.pi/self.nominal_half_s
+        self.cadence_fraction = self.return_work_mj = 0.
+        self.cross_tick = 0
+        self.completed_motion = {1:0.,-1:0.}
+        self.motion_tick = {1:0,-1:0}
+        self.foot_minimum = None
+        self.motion_mm = 0.
+        self.motion_capture_us = -1
+        self.previous_foot = 0.
 
     def set_aligned_feet(self, left, right):
         """Use the measured pre-start aligned pose until the first accepted IMU sample."""
@@ -113,24 +131,48 @@ class StepEnergy:
         elapsed = (skipped+1)*DT
         cfg = self.cfg
         amplitude = cfg.peak_deg*RAD
-        omega = math.pi/cfg.half_s
         target = 500.*STIFFNESS*amplitude**2
+        old_side = self.side
+        new_image = capture>self.last_capture
         self.observe_swing(angle, self.foot_lead(tick, capture, feet), target)
+        if self.adaptive:
+            self.observe_transfer(tick,capture,feet,new_image,old_side)
+        omega = math.pi/(self.nominal_half_s if self.adaptive else cfg.half_s)
         sine, cosine = math.sin(self.phase), math.cos(self.phase)
         # The signed phase error is linear in the observed angle and angular rate.
         phase_error = (angle*cosine - rate*sine/omega)/amplitude
-        speed = omega + cfg.sync*sim.gait.clip(phase_error, 1.)
+        sync = cfg.sync*(cfg.half_s/self.nominal_half_s) if self.adaptive else cfg.sync
+        speed = omega + sync*sim.gait.clip(phase_error, 1.)
         self.yaw_rate += (yaw-self.previous_yaw-elapsed*self.yaw_rate)/(.25+elapsed)
         self.previous_yaw = yaw
         projected_yaw = (yaw+.4*self.yaw_rate)/RAD
         # Lengthen one unloading phase and shorten the other as measured heading drifts.
-        speed *= 1.+sine*sim.gait.clip(cfg.turn_timing*projected_yaw, .50)
+        steer_timing = sim.gait.clip(cfg.turn_timing*projected_yaw, .50)
+        speed *= 1.+sine*steer_timing
         push = math.cos(self.phase+speed*cfg.lead_s)
         side = 1 if push >= 0. else -1
         energy = 500.*(I_ROLL*rate**2 + STIFFNESS*angle**2)
+        if self.adaptive and side*rate>0. and angle*rate>0.:
+            # While adding work outward, allow for further rise during the measured drive lead.
+            # Its weight falls as both feet demonstrate the target excursion and body return.
+            future_angle = angle + cfg.lead_s*rate
+            further_rise = 500.*STIFFNESS*(future_angle**2 - angle**2)
+            energy += (1.-self.cadence_fraction)*max(0.,further_rise)
         foot_work = cfg.foot_mj_mm*sim.gait.clip(TARGET_MM-self.length_mm[side], 10.)
         yaw_work = side*cfg.yaw_mj_deg*sim.gait.clip(yaw/RAD, 35.)
-        work = target-energy + cfg.loss_mj + self.correction_mj[side] + foot_work + yaw_work
+        loss = cfg.loss_mj
+        if self.adaptive:
+            base = target-energy+loss+self.correction_mj[side]+foot_work
+            late = max(0.,min(1.,(tick-self.cross_tick)*DT/cfg.start_half_s-1.))
+            # During a missed return, retain the cost of crossing toward centre.
+            # Braking on either side can draw at most the measured kinetic energy.
+            kinetic = 500.*I_ROLL*rate**2
+            floor = (cfg.loss_mj if side*angle<0. else 0.)-kinetic
+            self.return_work_mj = late*max(0.,floor-base)
+            loss += self.return_work_mj
+            limited_yaw = sim.gait.clip(yaw_work,cfg.yaw_share*abs(base+self.return_work_mj))
+            yaw_work += late*(limited_yaw-yaw_work)
+        work = target-energy + loss + self.correction_mj[side] + foot_work + yaw_work
         torque = .001*work*push/WORK_ANGLE
         requested = CURRENT_LIMIT*sim.gait.clip(torque/DRIVE_TORQUE, 1.)
         direction = 1. if requested >= 0. else -1.
@@ -139,11 +181,40 @@ class StepEnergy:
         if self.decision_sink is not None:
             self.decision_sink((tick, capture, self.side, side, abs(torque)>DRIVE_TORQUE, bool(requested and room<TAPER_RPM),
                                 angle, rate, yaw, rpm, *feet, self.phase, speed,
-                                self.length_mm[side], target, energy, cfg.loss_mj, self.correction_mj[side],
+                                self.length_mm[side], target, energy, loss, self.correction_mj[side],
                                 foot_work, yaw_work, work, CURRENT_LIMIT*(torque/DRIVE_TORQUE), requested, room, output))
         self.phase = (self.phase+speed*DT) % math.tau
         self.last_tick, self.last_phase_rate = tick, speed
         return output
+
+    def observe_transfer(self,tick,capture,feet,new_image,old_side):
+        """A completed excursion is certified by a real foot advance followed by a roll crossing."""
+        cfg=self.cfg
+        if old_side!=self.side:
+            if old_side:
+                self.completed_motion[old_side]=max(0.,min(1.,(self.motion_mm-1.)/(TARGET_MM-1.)))
+                self.motion_tick[old_side]=tick
+            self.cross_tick=tick
+            self.motion_mm=0.
+            self.foot_minimum=None
+            self.motion_capture_us=-1
+        capture_us=round(capture*5000)
+        if self.side and new_image and self.cross_tick*5000<=capture_us<=tick*5000 and tick*5000-capture_us<=75000:
+            foot=feet[0 if self.side>0 else 1]
+            if self.motion_capture_us<0 or capture_us-self.motion_capture_us>75000:
+                self.foot_minimum=None
+            else:
+                # Two consecutive raw images must support both the trough and the rise.
+                trough=max(self.previous_foot,foot)
+                self.foot_minimum=trough if self.foot_minimum is None else min(self.foot_minimum,trough)
+                advance=min(self.previous_foot,foot)-self.foot_minimum
+                self.motion_mm=max(self.motion_mm,sim.gait.SOLE_ARM_MM*advance)
+            self.previous_foot=foot
+            self.motion_capture_us=capture_us
+        age=(tick-min(self.motion_tick.values()))*DT
+        recent=max(0.,min(1.,3.-age/cfg.start_half_s))
+        self.cadence_fraction=recent*min(self.completed_motion.values())
+        self.nominal_half_s=cfg.start_half_s+(cfg.half_s-cfg.start_half_s)*self.cadence_fraction
 
 
 @dataclass(frozen=True)
@@ -177,6 +248,27 @@ def cases(seed, count, switch=False, fine=False):
     return sample
 
 
+def field_cases(seed, stress=False):
+    """Pair old and new policies on identical plants, without exposing plant parameters to either."""
+    n = 24 if stress else 32
+    result = []
+    for i, case in enumerate(cases(seed, n, switch=stress)):
+        m = case.machine
+        changes = case.changes
+        machine = replace(m, wheel_model=sim.FIELD_WHEEL_MODEL, voltage=m.voltage+(7.92-7.39),
+                          roll_contact=True, camera_phase_ticks=4)
+        if stress:
+            # Extend previously sampled ranges and reverse friction, drive, and restoring strength at 15 s.
+            changes = tuple(replace(c, friction=.20+2.*(c.friction-.20), drive_scale=1.+2.*(c.drive_scale-1.),
+                                    restoring_scale=1.+2.*(c.restoring_scale-1.)) for c in changes)
+            machine = replace(machine, mu=changes[0].friction, voltage=7.92+2.*(m.voltage-7.39),
+                              left_loss=.006+2.*(m.left_loss-.006), start_roll_deg=2.*m.start_roll_deg,
+                              foot_delay=.035+2.*(m.foot_delay-.035), camera_phase_ticks=i%5,
+                              contact_height_band_m=(.00075, .0015, .003)[i%3])
+        result.append(replace(case, machine=machine, changes=changes))
+    return result
+
+
 class Sensors:
     """Identical measurements for both policies. Neither receives the case parameters."""
 
@@ -192,9 +284,14 @@ class Sensors:
     def command(self, machine, tick, captured, angle, rate, heading, momentum, feet):
         if self.feet is None:
             self.feet = feet.copy()
-        if captured >= 0 and captured % 5 == 0 and (captured//5+1) % self.miss != 0:
+            if machine.camera_phase_ticks is not None and self.control is not None:
+                self.control.set_aligned_feet(*self.feet)
+        frame_phase = machine.camera_phase_ticks or 0
+        if captured >= 0 and captured % 5 == frame_phase and (captured//5+1) % self.miss != 0:
             self.feet = feet.copy()
             self.capture = captured
+        if machine.camera_phase_ticks is not None and self.capture < 0:
+            return 0.
         yaw = heading + tick*DT*self.drift
         if self.old is not None:
             return self.old.command(self.design, tick, self.capture, angle, rate, yaw, momentum, self.feet)
@@ -244,12 +341,45 @@ def score(trace, seconds):
                 support=metrics, mean_command_ma=criteria['mean_abs_command_ma_2_to_14'])
 
 
+def heading_lock_seconds(tick, roll, phase, requested, heading_work, total_work):
+    """Longest same-lean, same-demand run across both phases with heading dominant. Break at missing ticks."""
+    if not len(tick):
+        return 0.
+    eligible = np.isin(phase, (-1, 1)) & (abs(heading_work) > abs(total_work-heading_work))
+    lean = np.sign(roll)
+    demand = np.sign(requested)
+    changes = (np.diff(tick) != 1) | (lean[1:] != lean[:-1]) | (demand[1:] != demand[:-1]) | (eligible[1:] != eligible[:-1])
+    edges = np.flatnonzero(np.r_[True, changes, True])
+    longest = max((hi-lo for lo,hi in zip(edges,edges[1:])
+                   if eligible[lo] and abs(lean[lo])==1 and abs(demand[lo])==1 and np.any(phase[lo:hi]!=phase[lo])), default=0)
+    return float(longest*DT)
+
+
+def field_metrics(trace, decisions):
+    """Compare the control failure with physical lean and floor progress in the same run."""
+    roll = trace[:, 1]
+    longest_lean = max((end-start for sign in (-1, 1) for start,end in sim.gait.true_runs(sign*roll > 0.)), default=0)
+    first_second = trace[:, 0] <= 1.
+    result = dict(longest_one_sided_lean_s=float(longest_lean*DT),
+                  first_second_max_roll_deg=float(np.max(abs(roll[first_second]))/RAD),
+                  first_second_max_yaw_deg=float(np.max(abs(trace[first_second, 3]))/RAD))
+    rows = np.array(decisions, dtype=DECISION_DTYPE)
+    first = rows['tick']*DT < 1.
+    result.update(longest_heading_lock_s=heading_lock_seconds(rows['tick'], rows['roll_rad'], rows['work_side'],
+                      rows['current_clipped_ma'], rows['yaw_mj'], rows['work_mj']),
+                  first_second_max_register_rpm=float(np.max(abs(rows['encoder_rpm'][first]))) if np.any(first) else None)
+    return result
+
+
 def run_one(job):
     case, settings, secs, cad = job
-    sensor = Sensors(case, settings)
+    decisions = [] if case.machine.wheel_model == sim.FIELD_WHEEL_MODEL else None
+    sensor = Sensors(case, settings, decisions.append if decisions is not None else None)
     trace = sim.run(case.machine, sim.SELECTED, secs, cad, controller=sensor, changes=case.changes)
-    return dict(case=case.name, settings=asdict(settings) if settings is not None else None,
-                **score(trace, secs))
+    result = dict(case=case.name, settings=asdict(settings) if settings is not None else None, **score(trace, secs))
+    if decisions is not None:
+        result.update(start_sign=case.machine.sign, plant=sim.FIELD_WHEEL_MODEL, **field_metrics(trace, decisions))
+    return result
 
 
 def ranking(rows):
@@ -401,14 +531,29 @@ def audit_one(directory, cad):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stage', choices=('screen','design','timing','steering','check','switch','steady','coarse','fine','validation','audit'))
+    parser.add_argument('stage', nargs='?', default='field',
+                        choices=('field','field-stress','screen','design','timing','steering','check','switch','steady','coarse','fine','validation','audit'),
+                        help='Default: compare the two deployed controllers on the field-calibrated plant; other stages reproduce the earlier study.')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--from-results', type=Path)
     parser.add_argument('--workers', type=int, default=5)
+    parser.add_argument('--field-seed', type=int, help='Override the fixed seed of the paired field study.')
+    parser.add_argument('--reverse-field-start', action='store_true',
+                        help='Repeat the field study with the opposite start on each identical physical condition.')
     parser.add_argument('--cad', type=Path, default=sim.gait.plant.SOURCE)
     args = parser.parse_args()
     if args.workers < 1:
         parser.error('at least one worker is required')
+    if args.reverse_field_start and args.stage not in ('field', 'field-stress'):
+        parser.error('--reverse-field-start applies to the field studies')
+    if args.stage in ('field','field-stress'):
+        stress = args.stage == 'field-stress'
+        seed = args.field_seed if args.field_seed is not None else (716043 if stress else 20261208)
+        plants = field_cases(seed, stress)
+        if args.reverse_field_start:
+            plants = [replace(c, machine=replace(c.machine, sign=-c.machine.sign)) for c in plants]
+        batch([(p, k, 30., args.cad) for p in plants for k in (FROZEN, TRANSFER_V2)], args.workers, args.out)
+        return
     if args.stage == 'audit':
         audit_one(args.out, args.cad)
         return

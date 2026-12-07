@@ -19,6 +19,34 @@ if has_physics:
 
 @unittest.skipUnless(has_physics, 'install the optional MuJoCo simulator dependencies')
 class PitchWheelTests(unittest.TestCase):
+    def test_field_stress_switches_only_the_plant_and_exercises_each_start_direction(self):
+        stress = step_energy.field_cases(716043, stress=True)
+        self.assertEqual(len(stress), 24)
+        self.assertEqual({c.machine.camera_phase_ticks for c in stress}, set(range(5)))
+        for band in (.00075, .0015, .003):
+            group = [c for c in stress if c.machine.contact_height_band_m == band]
+            self.assertEqual([sum(c.machine.sign == sign for c in group) for sign in (-1, 1)], [4, 4])
+        for c in stress:
+            first, second = c.changes
+            self.assertEqual((first.at_s, second.at_s), (0., 15.))
+            self.assertAlmostEqual(first.friction+second.friction, .4)
+            self.assertAlmostEqual(first.drive_scale+second.drive_scale, 2.)
+            self.assertAlmostEqual(first.restoring_scale+second.restoring_scale, 2.)
+
+    def test_heading_lock_requires_both_phases_and_contiguous_valid_samples(self):
+        tick = np.array([0, 1, 2, 7, 8, 9, 10, 11, 12])
+        roll = np.ones(9)
+        work_side = np.array([-1, 1, 1, -1, 1, 1, 0, -1, -1])
+        requested = np.ones(9)
+        yaw = np.full(9, 2.)
+        total = np.full(9, 3.)
+        def duration():
+            return step_energy.heading_lock_seconds(tick, roll, work_side, requested, yaw, total)
+        self.assertEqual(duration(), 3 * step_energy.DT)
+        requested[0] = 0.
+        roll[3] = -1.
+        self.assertEqual(duration(), 0.)
+
     def test_floor_check_uses_signed_measured_heading_and_leaves_hidden_endpoints_empty(self):
         grid = np.arange(0., 6.1, machine.SAMPLE)
         with tempfile.TemporaryDirectory() as folder, patch.object(load_replay, 'PassiveFeet') as passive:
