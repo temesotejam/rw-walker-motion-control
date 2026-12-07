@@ -1,7 +1,10 @@
 import importlib.util
 from dataclasses import replace
 import math
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 
 has_physics = all(importlib.util.find_spec(m) is not None for m in ('mujoco', 'numpy'))
@@ -10,6 +13,7 @@ if has_physics:
     import pitch_gait_energy as gait
     import pitch_gait_trials as study
     import pitch_machine_run as machine
+    import load_transfer_replay as load_replay
 
 
 @unittest.skipUnless(has_physics, 'install the optional MuJoCo simulator dependencies')
@@ -123,11 +127,118 @@ class PitchWheelTests(unittest.TestCase):
         self.assertFalse(machine.evaluate(a, 1.)['passed'])
         self.assertEqual(machine.floor_steps(a, .105), [])
 
+        # At a right-angle heading the earlier support moves 3 mm to the right.
+        # The right step's remaining 5 mm are the current separation of the soles.
+        a[:, 0] += 1.
+        a[20:40, 10] = 3.
+        placements = machine.floor_placements(a, .020)
+        np.testing.assert_allclose(placements[0][2:], [8., 5., 3.])
+        result = machine.evaluate(a, 1.3)['step_components_mean_mm']
+        np.testing.assert_allclose([result['right']['separation'], result['right']['old_sole_travel']], [5., 3.])
+
     def test_right_hinge_dry_friction_is_bounded_about_its_neutral_angle(self):
         self.assertAlmostEqual(machine.right_joint_resistance(.4*gait.RAD), .018)
         for sign in (-1., 1.):
             self.assertAlmostEqual(machine.right_joint_resistance((.4+sign*.75)*gait.RAD), .01375)
             self.assertAlmostEqual(machine.right_joint_resistance((.4+sign*2.)*gait.RAD), .001)
+
+    def test_heel_relief_changes_only_the_right_rear_contact_and_keeps_leg_mass(self):
+        if not gait.plant.SOURCE.is_file():
+            self.skipTest('requires the supplied walker CAD')
+        args = (*gait.plant.read_cad(gait.plant.SOURCE)[:2], .0005, 3, .20, .4, .00015, 1., 120., True, .006)
+        flat = gait.plant.build(*args)
+        relieved = gait.plant.build(*args, right_heel_relief_mm=.4)
+        def positions(model, side):
+            return model.geom_pos[model.geom_bodyid == model.body(side).id]
+        np.testing.assert_allclose(positions(flat, 'left'), positions(relieved, 'left'))
+        np.testing.assert_allclose(flat.body_mass, relieved.body_mass)
+        for end, height_change in ((np.min, 0.), (np.max, .0004)):
+            def edge(model):
+                p = positions(model, 'right')
+                return p[np.isclose(p[:, 1], end(p[:, 1])), 2]
+            np.testing.assert_allclose(edge(relieved)-edge(flat), height_change, atol=1e-10)
+
+    def test_foot_prediction_compensates_repeated_error_and_can_unwind(self):
+        residual = load_replay.FootResidual()
+        for _ in range(6):
+            residual.observe(1, 15., .5)
+        self.assertEqual(residual.predict(1, .5), 4.5)
+        self.assertEqual(residual.predict(0, .5), .5)
+        for _ in range(4):
+            residual.observe(1, -.5, .5)
+        self.assertAlmostEqual(residual.predict(1, .5), -.5, delta=.03)
+
+    def test_small_residuals_stay_quiet_with_a_continuous_transition(self):
+        residual = load_replay.FootResidual(gain=1.)
+        for sign in (-1., 1.):
+            for observed, expected in ((.19, 0.), (.2, 0.), (.3, .2), (.4, .4), (1., 1.)):
+                residual.observe(0, sign*observed, 0.)
+                self.assertAlmostEqual(residual.predict(0, 0.), sign*expected)
+
+    def test_load_fraction_uses_closing_speed_and_requires_valid_gyro_history(self):
+        share = gait.plant.support_share
+        roll, feet, pitch = gait.RAD, (0., 0.), .4*gait.RAD
+        self.assertAlmostEqual(share(roll, 0., 0., feet, pitch), .2810752688)
+        self.assertGreater(share(roll, .3, .3, feet, pitch), share(roll, 0., 0., feet, pitch))
+        self.assertEqual(share(roll, 10., 10., feet, pitch), 1.)
+        self.assertEqual(share(roll, -10., -10., feet, pitch), 0.)
+        for interval in (0., float('nan')):
+            with self.assertRaises(ValueError):
+                share(roll, 0., 0., feet, pitch, interval)
+
+    def test_receiving_event_needs_a_new_rise_and_the_entire_dwell_interval(self):
+        hit = load_replay.next_sustained_rise
+        self.assertIsNone(hit([.7]*9, .6))
+        self.assertIsNone(hit([.2, .7, .7, .7, .7], .6))
+        self.assertEqual(hit([.2, .7, .3, .7, .7, .7, .7, .7], .6), 3)
+
+    def test_forecast_leaves_the_imu_replay_state_and_joint_friction_intact(self):
+        if not gait.plant.SOURCE.is_file():
+            self.skipTest('requires the supplied walker CAD')
+        model = load_replay.PassiveFeet(gait.plant.read_cad(gait.plant.SOURCE)[:2], 2.5)
+        base = model.state.qpos.copy()
+        friction = model.model.dof_frictionloss.copy()
+        raw, _ = model.forecast(0, 2.5, -25., 0., 1.)
+        only_zero, events = model.forecast(0, 2.5, -25., 0., 1., loads=False)
+        self.assertAlmostEqual(raw, only_zero)
+        self.assertFalse(events)
+        np.testing.assert_array_equal(model.state.qpos, base)
+        np.testing.assert_array_equal(model.model.dof_frictionloss, friction)
+
+    def test_saved_walk_reconstructs_capture_and_delivery_without_ground_force_inputs(self):
+        trace = np.full((15, len(machine.TRACE_COLUMNS)), np.nan)
+        ticks = np.arange(len(trace))
+        trace[:, 0] = (ticks+1)*machine.SAMPLE
+        trace[:, 1:3] = 0.
+        trace[:, 16] = ticks*gait.RAD
+        trace[:, 17] = -trace[:, 16]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'walk.npz'
+            np.savez(path, samples=trace)
+            with patch.object(load_replay, 'replay_observations') as sample:
+                load_replay.replay_trace(path, None, foot_delay_s=.055)
+        name, _, capture, delivery, (left, right), imu, roll, pitch, rate, _ = sample.call_args.args
+        self.assertEqual(name, 'walk')
+        np.testing.assert_allclose(capture, [.025, .050])
+        np.testing.assert_allclose(delivery-capture, .055)
+        np.testing.assert_allclose(left, [4., 9.])
+        np.testing.assert_allclose(right, -left)
+        np.testing.assert_allclose(imu, ticks*machine.SAMPLE, atol=1e-12)
+        self.assertTrue(np.isfinite([roll, pitch, rate]).all())
+
+    def test_return_replay_uses_only_delivered_observations_of_the_same_event_and_side(self):
+        def event(label, side, decision, available):
+            return dict(label=label, side=side, decision_s=decision, available_s=available,
+                        model_deg=0., measured_deg=2.)
+        history = [event('zero', 1, 0., .95), event('zero', 1, .8, 1.2),
+                   event('60', 1, .85, .99), event('zero', 0, 1., 1.2),
+                   event('zero', 1, 1.1, 1.3)]
+        score = load_replay.evaluate(history, .75, save_predictions=True)
+        self.assertAlmostEqual(score['zero'][1]['mae_deg'], (2.+2.+.5)/3)
+        self.assertEqual(score['60'][1]['mae_deg'], 2.)
+        self.assertEqual(score['zero'][0]['mae_deg'], 2.)
+        self.assertEqual(history[-1]['predicted_deg'], 1.5)
+        self.assertEqual(history[1]['applied_bias_deg'], 0.)
 
     def test_swing_start_uses_two_exposures_and_the_roll_at_capture(self):
         for direction, side in ((1., 0), (-1., 1)):

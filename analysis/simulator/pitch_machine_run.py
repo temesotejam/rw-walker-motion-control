@@ -59,6 +59,8 @@ class Machine:
     max_duty: float = 1.
     pulse_phase: float = 0.
     right_neutral_resistance: bool = False
+    right_heel_relief_mm: float = 0.
+    right_resistance_width_deg: float = 1.5
 
 
 SAMPLE = .005
@@ -97,9 +99,9 @@ def roll_acceleration(coefficients, angle, rate, feet, torque):
     return value
 
 
-def right_joint_resistance(angle):
+def right_joint_resistance(angle, width_deg=1.5):
     """Passive right-hinge friction in N m, estimated with imposed measured body roll."""
-    off_centre = (math.degrees(angle)-.4)/1.5
+    off_centre = (math.degrees(angle)-.4)/width_deg
     return .001*(1.+17.*max(0., 1.-off_centre*off_centre))
 
 
@@ -376,8 +378,8 @@ class ShortStepControl:
                               encoder_rpm, lead, cap)
 
 
-def floor_steps(track, support_s=.020):
-    """Signed placements against the previous opposite support, after sustained loading."""
+def floor_placements(track, support_s):
+    """Measure each step and separate the two displacements along the same heading."""
     total = track[:, 6] + track[:, 7]
     starts = []
     for side in (0, 1):
@@ -392,14 +394,29 @@ def floor_steps(track, support_s=.020):
         forward = track[j, 8 + new] - track[i, 8 + old]
         right = track[j, 10 + new] - track[i, 10 + old]
         direction = .5 * (track[i, 3] + track[j, 3])
-        steps.append((track[j, 0], new, float(gait.forward_distance(forward, right, direction))))
+        step = float(gait.forward_distance(forward, right, direction))
+        separation = float(gait.forward_distance(track[j, 8+new]-track[j, 8+old],
+                                                  track[j, 10+new]-track[j, 10+old], direction))
+        # The old sole centre can move through rolling or slipping during support.
+        steps.append((track[j, 0], new, step, separation, step-separation))
     return steps
 
 
+def floor_steps(track, support_s=.020):
+    """Signed placements against the previous opposite support, after sustained loading."""
+    return [row[:3] for row in floor_placements(track, support_s)]
+
+
 def evaluate(a, duration, support_s=.020):
-    steps = floor_steps(a, support_s)
-    widths = [[w for t, side, w in steps if t >= 1. and side == f] for f in (0, 1)]
-    events = [t for t, _, _ in steps if t > 1.]
+    steps = floor_placements(a, support_s)
+    by_side = [[row for row in steps if row[0] >= 1. and row[1] == f] for f in (0, 1)]
+    widths = [[row[2] for row in side] for side in by_side]
+    components = {
+        name: dict(separation=float(np.mean([row[3] for row in side])),
+                   old_sole_travel=float(np.mean([row[4] for row in side])))
+        if side else None for name, side in zip(gait.FEET, by_side)
+    }
+    events = [row[0] for row in steps if row[0] > 1.]
     gap = max(np.diff([min(1., a[-1, 0]), *events, a[-1, 0]]))
     medians = [float(np.median(w)) if w else None for w in widths]
     positive = [float(np.mean(np.asarray(w) > 1.)) if w else 0. for w in widths]
@@ -410,7 +427,7 @@ def evaluate(a, duration, support_s=.020):
     active = a[:, 0] >= 1.
     budget = (a[:, 0] >= 2.) & (a[:, 0] < 14.)
     return dict(duration_s=float(a[-1, 0]), support_s=support_s, transfers=len(steps), step_median_mm=medians,
-                positive_fraction=positive, target_fraction=inside, max_gap_s=float(gap),
+                step_components_mean_mm=components, positive_fraction=positive, target_fraction=inside, max_gap_s=float(gap),
                 forward_mm=float(forward), max_lateral_mm=float(side), max_yaw_deg=float(turn),
                 forward_thirds_mm=progress.tolist(),
                 mean_abs_command_ma_2_to_14=float(np.mean(abs(a[budget, 13]))) if np.any(budget) else None,
@@ -424,7 +441,7 @@ def evaluate(a, duration, support_s=.020):
 def run(machine, gains, duration, cad, short_step=False, diagnostics=None):
     m = gait.plant.build(*gait.plant.read_cad(cad)[:2], machine.dt, machine.sole_stations,
                          machine.mu, machine.pitch_deg, .00015, 1., 120., True,
-                         machine.left_loss, machine.right_loss)
+                         machine.left_loss, machine.right_loss, machine.right_heel_relief_mm)
     d = mj.MjData(m)
     roll = m.joint('roll').dofadr[0]
     heading = m.joint('heading').dofadr[0]
@@ -490,7 +507,7 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None):
         target = angle + machine.geometry_offset_deg*gait.RAD
         d.qfrc_applied[roll] = 60.*(target-d.qpos[roll]) + .17*(rate-d.qvel[roll])
         if machine.right_neutral_resistance:
-            m.dof_frictionloss[right_hinge] = right_joint_resistance(d.qpos[hinges[1]])
+            m.dof_frictionloss[right_hinge] = right_joint_resistance(d.qpos[hinges[1]], machine.right_resistance_width_deg)
         mj.mj_step(m, d, nstep=round(SAMPLE/machine.dt))
         loads = [0., 0.]
         for j in range(d.ncon):
@@ -532,8 +549,8 @@ if __name__ == '__main__':
     parser.add_argument('--roll-model', choices=('with-feet', 'roll-only'), default='with-feet')
     parser.add_argument('--motor', choices=('corrected','history','pulse'), default=Machine.motor_model,
                         help='Walking current calibration, historical high-current fit, or isolated-pulse fit')
-    parser.add_argument('--plant', choices=('camera-fit', 'original'),
-                        help='Use the foot-camera fit or the original passive legs; the latter reproduces historical runs')
+    parser.add_argument('--plant', choices=('load-fit', 'camera-fit', 'original'),
+                        help='Effective loaded heel, historical foot-release fit, or original passive legs')
     parser.add_argument('--geometry-offset-deg', type=float,
                         help='Offset from estimated body roll to CAD roll, in degrees')
     parser.add_argument('--support-ms', type=float, default=20.,
@@ -552,11 +569,13 @@ if __name__ == '__main__':
         parser.error('use positive rpm and support time, a current limit up to 1200 mA, and at least one second')
     slots = PULSE_DUTY_TRIALS if args.motor == 'pulse' else DUTY_TRIALS
     period, phase = slots[args.duty]
-    camera_fit = args.plant == 'camera-fit' if args.plant else short_step
+    load_fit = args.plant == 'load-fit' if args.plant else short_step
+    camera_fit = load_fit or args.plant == 'camera-fit'
     offset = args.geometry_offset_deg if args.geometry_offset_deg is not None else (-2. if camera_fit else -1.)
     case = Machine(max_rpm=args.rpm_limit, max_command_ma=current_limit,
                    sign=-1 if args.reverse else 1, geometry_offset_deg=offset,
                    right_neutral_resistance=args.right_neutral_resistance or camera_fit,
+                   right_heel_relief_mm=.4 if load_fit else 0., right_resistance_width_deg=1.8 if load_fit else 1.5,
                    roll_model=args.roll_model, motor_model=args.motor, pulse_period_s=period,
                    max_duty=args.duty, pulse_phase=phase)
     diagnostics = {}
@@ -566,4 +585,5 @@ if __name__ == '__main__':
     result = evaluate(trace, args.seconds, args.support_ms/1000.)
     print(json.dumps(dict(motor=case.motor_model, max_command_ma=current_limit,
                           geometry_offset_deg=case.geometry_offset_deg,
-                          right_neutral_resistance=case.right_neutral_resistance, **diagnostics, **result), indent=2))
+                          right_neutral_resistance=case.right_neutral_resistance,
+                          right_heel_relief_mm=case.right_heel_relief_mm, **diagnostics, **result), indent=2))

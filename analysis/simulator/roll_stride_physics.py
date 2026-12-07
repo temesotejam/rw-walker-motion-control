@@ -66,6 +66,38 @@ def vec(values):
     return ' '.join(f'{x:.12g}' for x in values)
 
 
+def support_share(roll, rate, earlier_rate, feet, pitch, rate_interval_s=.040):
+    """Estimate the right fraction of total normal force from timestamped onboard angles (rad).
+
+    Small-roll operating range of the measured walker. The CAD contact points
+    are in mm. Coefficients were calibrated to simulated loads under recorded
+    IMU motion; the physical walker has no load cells.
+    """
+    if not all(math.isfinite(v) for v in (roll, rate, earlier_rate, *feet, pitch, rate_interval_s)) or rate_interval_s <= 0.:
+        raise ValueError('support estimation requires finite angles and a positive gyro interval')
+    phi = roll-math.radians(1.)
+    sp, cp = math.sin(phi), math.cos(phi)
+
+    def sole(leg, centre, inner, outer):
+        sa, ca = math.sin(pitch-leg), math.cos(pitch-leg)
+        x = max(inner, min(outer, centre+150.*sp/math.hypot(sp, cp*ca)))
+        z = 67.09089-math.sqrt(150.**2-(x-centre)**2)
+        rotated_z = ca*z+sa*(-28. if sa >= 0. else 27.)
+        return cp*x+sp*rotated_z, -sp*x+cp*rotated_z
+
+    xl, hl = sole(feet[0], -1., -46., -6.)
+    xr, hr = sole(feet[1], 1., 6., 46.)
+    width = xr-xl
+    centre = ((120.-82.82576)*sp-.5*(xl+xr))/width
+    closing_mm_s = width*rate
+    angular_acceleration = (rate-earlier_rate)/rate_interval_s
+    # Effective roll inertia about the mass centre, fitted on the older runs.
+    effective_inertia = .4285714285714286*(.004-MASS*.120**2)
+    share = (.28107526881720435+1.1923502304147466*centre+.13548387096774195*(hl-hr)
+             +.05335176651305684*closing_mm_s-effective_inertia*angular_acceleration/(MASS*GRAVITY*width*.001))
+    return max(0., min(1., share))
+
+
 def inertial(body, mass, center, unit_inertia):
     tensor = mass * unit_inertia
     SubElement(body, 'inertial', mass=str(mass), pos=vec(center),
@@ -112,7 +144,7 @@ def clearance_geometry(arcs, amplitude, side):
 
 
 def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_height_mm, free_yaw, left_loss_nm,
-          right_loss_nm=0.):
+          right_loss_nm=0., right_heel_relief_mm=0.):
     root = Element('mujoco', model='CAD passive legs on a flat floor')
     SubElement(root, 'compiler', angle='degree', inertiafromgeom='false')
     SubElement(root, 'option', timestep=str(dt), gravity=f'0 0 {-GRAVITY}',
@@ -148,10 +180,15 @@ def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_heigh
         # Small spherical contacts along both longitudinal edges approximate
         # the continuous cylindrical sole. Keep the reference skin on the CAD arc.
         pad = .25  # mm
+        front, rear = arc['y_extrema_mm']
+        relieved = side == 'right' and right_heel_relief_mm > 0.
+        rows = np.linspace(front, rear, 7) if relieved else (front, rear)
         for x in np.linspace(xmin, xmax, stations):
             depth = math.sqrt(r*r-(x-cx)**2)
-            for y in arc['y_extrema_mm']:
+            for y in rows:
                 center = np.array([x+pad*(cx-x)/r, y, cz-depth+pad*depth/r]) * .001
+                if relieved:
+                    center[2] += .001*right_heel_relief_mm*max(0., y/rear)**2
                 SubElement(leg, 'geom', type='sphere', size=str(pad*.001), pos=vec(center),
                            contype='2', conaffinity='1')
         # A fixed material point above the sole centre provides a consistent
