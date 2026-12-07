@@ -16,6 +16,24 @@ static constexpr uint8_t REG_CURRENT_READBACK = 0xC0;
 static constexpr uint8_t REG_SPEED_READBACK = 0x60;
 static constexpr uint8_t REG_POSITION_READBACK = 0x90;
 
+// A concurrent renewal may be a few microseconds newer than the sampled now.
+static bool stepLeaseExpired(uint32_t now, uint32_t started) {
+  return static_cast<int32_t>(now-started)>=50000;
+}
+
+void Roller485Manager::observeWrite(uint32_t requested, uint32_t finished, uint32_t sequence,
+                                    int16_t ma, bool ok, uint8_t kind) {
+  if (write_observer_) write_observer_(observer_context_,requested,{sequence,finished,ma,uint8_t(ok),kind});
+}
+
+void Roller485Manager::discardPending(bool audit) {
+  if (!command_queue_) return;
+  if (!audit) { xQueueReset(command_queue_); return; }
+  RollerCommand cancelled;
+  while (xQueueReceive(command_queue_, &cancelled, 0)==pdTRUE)
+    observeWrite(cancelled.requested_us,micros(),cancelled.sequence,cancelled.current_mA,false,step_energy_log::CancelledBeforeWrite);
+}
+
 bool Roller485Manager::begin() {
   // V46j: do not touch Wire from the Arduino/control core. Core 0 will own the
   // Roller bus from initialization through all commands and telemetry reads.
@@ -78,12 +96,14 @@ bool Roller485Manager::initializeIoOwner() {
     return false;
   }
 
+  const uint32_t zero_started=micros();
   bool ok = true;
   ok &= writeU8(REG_MODE, Config::ROLLER_MODE_CURRENT);
   ok &= writeI32(REG_CURRENT, 0);
   ok &= writeU8(REG_OUTPUT, 0);
   recordIo(ok);
   if (!ok) {
+    observeWrite(zero_started,micros(),0,0,false,step_energy_log::InitializeZero);
     last_error_ = "roller_zero_failed";
     return false;
   }
@@ -96,6 +116,9 @@ bool Roller485Manager::initializeIoOwner() {
   telemetry_.applied_current_mA = 0;
   telemetry_.applied_command_sequence = ++command_sequence_;
   telemetry_.applied_command_time_us = micros();
+  applied_leased_=false; step_mode_output_verified_=false; lease_zero_latched_=false;
+  observeWrite(zero_started,telemetry_.applied_command_time_us,telemetry_.applied_command_sequence,
+               0,true,step_energy_log::InitializeZero);
   // Break any integration interval spanning a reinitialization/recovery.
   ++telemetry_.speed_sequence;
   telemetry_.speed_valid = false;
@@ -130,7 +153,7 @@ void Roller485Manager::ioTaskLoop() {
     if (!io_task_ready_) {
       requested_current_mA_ = 0;
       command_mA_ = 0;
-      if (command_queue_) xQueueReset(command_queue_);
+      discardPending(lease_enabled_.exchange(false));
       ++io_init_attempt_count_;
       telemetry_.io_init_attempt_count = io_init_attempt_count_;
       telemetry_.io_recovery_count = io_recovery_count_;
@@ -161,9 +184,17 @@ void Roller485Manager::ioTaskLoop() {
     RuntimeDiag::phase(RuntimeDiag::Lane::Roller, RuntimeDiag::Phase::RollerIo);
     RollerCommand cmd;
     while (command_queue_ && xQueueReceive(command_queue_, &cmd, 0) == pdTRUE) {
+      const uint32_t now_us=micros();
+      const bool cancelled=cmd.leased && !lease_enabled_.load();
+      if (cmd.leased && (cancelled || stepLeaseExpired(now_us,cmd.requested_us) || stepLeaseExpired(now_us,lease_renewed_us_.load()))) {
+        lease_resend_=true;
+        observeWrite(cmd.requested_us,now_us,cmd.sequence,cmd.current_mA,false,
+                     cancelled ? step_energy_log::CancelledBeforeWrite : step_energy_log::ExpiredBeforeWrite);
+        continue;
+      }
       if (!applyCurrentMa(cmd)) {
         requested_current_mA_ = 0;
-        if (command_queue_) xQueueReset(command_queue_);
+        discardPending(lease_enabled_.exchange(false));
         io_task_ready_ = false;
         io_task_init_failed_ = true;
         ++io_recovery_count_;
@@ -177,11 +208,23 @@ void Roller485Manager::ioTaskLoop() {
     }
     if (!io_task_ready_) continue;
 
+    // Check before telemetry can start another I2C operation. Never apply a
+    // stale nonzero from the FIFO after a paused control task resumes.
+    if (applied_leased_ && stepLeaseExpired(micros(),lease_renewed_us_.load())) {
+      RollerCommand zero;
+      zero.requested_us=micros(); zero.sequence=++command_sequence_;
+      lease_resend_=true;
+      if (!applyCurrentMa(zero,step_energy_log::LeaseZero)) {
+        requested_current_mA_=0; io_task_ready_=false; io_task_init_failed_=true;
+        ++io_recovery_count_; telemetry_.io_task_ready=false; telemetry_.io_task_init_failed=true;
+        telemetry_.roller_ok=false; publishTelemetry(); continue;
+      }
+    }
     update();
 
     if (telemetry_.consecutive_errors >= Config::ROLLER_IO_RECOVERY_ERROR_LIMIT) {
       requested_current_mA_ = 0;
-      if (command_queue_) xQueueReset(command_queue_);
+      discardPending(lease_enabled_.exchange(false));
       io_task_ready_ = false;
       io_task_init_failed_ = true;
       ++io_recovery_count_;
@@ -240,19 +283,21 @@ void Roller485Manager::update() {
   }
 
   // An already queued output transition has priority over optional telemetry.
-  if (requested_current_mA_ != command_mA_) return;
+  // After a lease timeout the control writer may be silent indefinitely. Keep
+  // recording the stationary wheel even if its last requested value is nonzero.
+  if (!lease_zero_latched_ && requested_current_mA_ != command_mA_) return;
   if (last_position_due_us_ == 0 ||
       static_cast<uint32_t>(now_us - last_position_due_us_) >= Config::WHEEL_POSITION_READ_PERIOD_US) {
     last_position_due_us_ = now_us;
     readPositionFresh();
   }
-  if (requested_current_mA_ != command_mA_) return;
+  if (!lease_zero_latched_ && requested_current_mA_ != command_mA_) return;
   if (last_speed_due_us_ == 0 ||
       static_cast<uint32_t>(now_us - last_speed_due_us_) >= Config::WHEEL_SPEED_READ_PERIOD_US) {
     last_speed_due_us_ = now_us;
     readSpeedFresh();
   }
-  if (requested_current_mA_ != command_mA_) return;
+  if (!lease_zero_latched_ && requested_current_mA_ != command_mA_) return;
 
   const uint32_t period_us = Config::ROLLER_READ_PERIOD_MS * 1000UL;
   if (last_read_due_us_ != 0 && static_cast<uint32_t>(now_us - last_read_due_us_) < period_us) return;
@@ -279,34 +324,56 @@ void Roller485Manager::update() {
   telemetry_.battery_mV = static_cast<uint16_t>(max<int32_t>(0, vin_raw * 10));
   telemetry_.mode_raw = mode;
   telemetry_.output_raw = output;
+  step_mode_output_verified_=applied_leased_ && mode==Config::ROLLER_MODE_CURRENT && output==1 && error==0;
   telemetry_.status_raw = status;
   telemetry_.error_raw = error;
   telemetry_.roller_ok = error == 0;
   last_error_ = error == 0 ? "" : "roller_error_raw";
 }
 
-bool Roller485Manager::setCurrentMa(int16_t current_mA) {
-  if (current_mA == 0) return stop();
+bool Roller485Manager::setCurrentMa(int16_t current_mA, uint32_t* sequence) {
+  return queueCurrent(current_mA,sequence,false,false);
+}
+
+bool Roller485Manager::setStepEnergyCurrentMa(int16_t current_mA, uint32_t* sequence) {
+  if (!current_mA) return stop(sequence);
+  const uint32_t now=micros();
+  const uint32_t previous=lease_renewed_us_.exchange(now);
+  const bool newly_leased=!lease_enabled_.exchange(true);
+  const bool force=lease_resend_.exchange(false) || newly_leased || stepLeaseExpired(now,previous);
+  const bool accepted=queueCurrent(current_mA,sequence,true,force);
+  if (!accepted) lease_renewed_us_=previous;
+  return accepted;
+}
+
+bool Roller485Manager::queueCurrent(int16_t current_mA, uint32_t* sequence, bool leased, bool force) {
+  if (sequence) *sequence=0;
+  if (current_mA == 0) return stop(sequence);
   if (!io_task_ready_ || !io_task_running_ || command_queue_ == nullptr || io_task_handle_ == nullptr) {
     last_error_ = "roller_io_task_not_ready";
     return false;
   }
-  if (requested_current_mA_ == current_mA) return true;
+  if (requested_current_mA_ == current_mA && !force) return true;
 
   RollerCommand cmd;
   cmd.current_mA = current_mA;
   cmd.requested_us = micros();
   cmd.sequence = ++command_sequence_;
+  cmd.leased=leased;
   if (xQueueSend(command_queue_, &cmd, 0) != pdTRUE) {
+    if (leased) lease_resend_=true;
     last_error_ = "roller_command_queue_full";
     return false;
   }
   requested_current_mA_ = current_mA;
+  if (sequence) *sequence=cmd.sequence;
   xTaskNotifyGive(io_task_handle_);
   return true;
 }
 
-bool Roller485Manager::stop() {
+bool Roller485Manager::stop(uint32_t* sequence) {
+  if (sequence) *sequence=0;
+  const bool was_leased=lease_enabled_.exchange(false);
   // No synchronous Wire fallback is allowed on the control core in V46j.
   // Before READY, zero is already the only permitted requested state.
   if (!io_task_ready_ || !io_task_running_ || command_queue_ == nullptr || io_task_handle_ == nullptr) {
@@ -315,7 +382,7 @@ bool Roller485Manager::stop() {
   }
   if (requested_current_mA_ == 0) return true;
 
-  xQueueReset(command_queue_);
+  discardPending(was_leased);
   RollerCommand zero;
   zero.current_mA = 0;
   zero.requested_us = micros();
@@ -325,17 +392,22 @@ bool Roller485Manager::stop() {
     return false;
   }
   requested_current_mA_ = 0;
+  if (sequence) *sequence=zero.sequence;
   xTaskNotifyGive(io_task_handle_);
   return true;
 }
 
-bool Roller485Manager::applyCurrentMa(const RollerCommand& cmd) {
+bool Roller485Manager::applyCurrentMa(const RollerCommand& cmd, uint8_t kind) {
   const bool was_commanded = command_mA_ != 0;
   const int32_t raw = static_cast<int32_t>(cmd.current_mA) * Config::ROLLER_CURRENT_RAW_PER_MA;
   bool ok = true;
-  ok &= writeU8(REG_MODE, Config::ROLLER_MODE_CURRENT);
+  // The periodic status read has independently verified both latched registers.
+  // Only consecutive leased nonzero setpoints can use the single-register path.
+  const bool setpoint_only=cmd.leased && cmd.current_mA!=0 && applied_leased_ && was_commanded &&
+      step_mode_output_verified_ && telemetry_.roller_ok && telemetry_.consecutive_errors==0;
+  if (!setpoint_only) { step_mode_output_verified_=false; ok &= writeU8(REG_MODE, Config::ROLLER_MODE_CURRENT); }
   ok &= writeI32(REG_CURRENT, raw);
-  ok &= writeU8(REG_OUTPUT, cmd.current_mA == 0 ? 0 : 1);
+  if (!setpoint_only) ok &= writeU8(REG_OUTPUT, cmd.current_mA == 0 ? 0 : 1);
   recordIo(ok);
 
   const uint32_t applied_us = micros();
@@ -343,8 +415,10 @@ bool Roller485Manager::applyCurrentMa(const RollerCommand& cmd) {
   telemetry_.last_command_latency_us = latency_us;
   if (latency_us > telemetry_.max_command_latency_us) telemetry_.max_command_latency_us = latency_us;
   telemetry_.command_sequence = cmd.sequence;
+  observeWrite(cmd.requested_us,applied_us,cmd.sequence,cmd.current_mA,ok,setpoint_only ? step_energy_log::SetpointOnly : kind);
 
   if (!ok) {
+    step_mode_output_verified_=false;
     last_error_ = "roller_current_write_failed";
     telemetry_.roller_ok = false;
     publishTelemetry();
@@ -352,6 +426,8 @@ bool Roller485Manager::applyCurrentMa(const RollerCommand& cmd) {
   }
 
   command_mA_ = cmd.current_mA;
+  lease_zero_latched_ = kind==step_energy_log::LeaseZero;
+  applied_leased_ = cmd.leased && cmd.current_mA != 0;
   telemetry_.applied_command_sequence = cmd.sequence;
   telemetry_.applied_command_time_us = applied_us;
   telemetry_.mode_raw = Config::ROLLER_MODE_CURRENT;

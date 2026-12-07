@@ -149,6 +149,11 @@ bool PsramLogger::begin() {
     if (audit_storage) solver_audit_ = new (audit_storage) solver_audit::Buffer<128>();
   }
   clear();
+#if WALKING_STEP_ENERGY && defined(ARDUINO_ARCH_ESP32)
+  roller.setStepWriteObserver(this, [](void* p, uint32_t requested, const step_energy_log::Write& result) {
+    static_cast<PsramLogger*>(p)->recordStepEnergyWrite(requested, result);
+  });
+#endif
   ready_ = true;
   last_error_ = "";
   return true;
@@ -156,6 +161,7 @@ bool PsramLogger::begin() {
 
 void PsramLogger::clear() {
   if (downloading_) return;
+  resetStepArchive();
   sealed_ = true;
   sample_count_ = 0;
   current_run_id_ = 0;
@@ -215,6 +221,7 @@ void PsramLogger::startRun(uint16_t run_id, uint64_t run_start_us, int16_t curre
                              uint32_t negative_probe_batch_seed, walking_trial::Profile walking_profile,
                              bool reverse_start) {
   if (!ready_ || downloading_) return;
+  resetStepArchive();
   sealed_ = false;
   sample_count_ = 0;
   current_run_id_ = run_id;
@@ -409,6 +416,52 @@ void PsramLogger::markMeasurementDone() {
   last_measurement_done_ = true;
 }
 
+void PsramLogger::resetStepArchive() {
+#if defined(ARDUINO_ARCH_ESP32) && WALKING_STEP_ENERGY
+  portENTER_CRITICAL(&step_write_mux_);
+#endif
+  step_archive_ = step_energy_log::Archive{};
+#if defined(ARDUINO_ARCH_ESP32) && WALKING_STEP_ENERGY
+  portEXIT_CRITICAL(&step_write_mux_);
+#endif
+  if (samples_) sample_capacity_=Config::LOG_BUFFER_BYTES/sizeof(LogSample);
+}
+
+bool PsramLogger::beginStepEnergyAudit(uint32_t epoch, int sign, double left, double right) {
+  if (!ready_ || sealed_ || downloading_) return false;
+#if defined(ARDUINO_ARCH_ESP32) && WALKING_STEP_ENERGY
+  portENTER_CRITICAL(&step_write_mux_);
+#endif
+  const bool ok=step_archive_.begin(reinterpret_cast<uint8_t*>(samples_), sample_capacity_*sizeof(LogSample),
+                                    sample_count_*sizeof(LogSample), epoch, sign, left, right);
+#if defined(ARDUINO_ARCH_ESP32) && WALKING_STEP_ENERGY
+  portEXIT_CRITICAL(&step_write_mux_);
+#endif
+  if (ok) sample_capacity_=step_archive_.sample_bytes/sizeof(LogSample);
+  return ok;
+}
+
+void PsramLogger::recordStepEnergyWrite(uint32_t requested, const step_energy_log::Write& result) {
+#if defined(ARDUINO_ARCH_ESP32) && WALKING_STEP_ENERGY
+  portENTER_CRITICAL(&step_write_mux_);
+#endif
+  step_archive_.addWrite(requested,result);
+#if defined(ARDUINO_ARCH_ESP32) && WALKING_STEP_ENERGY
+  portEXIT_CRITICAL(&step_write_mux_);
+#endif
+}
+
+void PsramLogger::seal() {
+#if defined(ARDUINO_ARCH_ESP32) && WALKING_STEP_ENERGY
+  portENTER_CRITICAL(&step_write_mux_);
+#endif
+  step_archive_.seal(micros());
+#if defined(ARDUINO_ARCH_ESP32) && WALKING_STEP_ENERGY
+  portEXIT_CRITICAL(&step_write_mux_);
+#endif
+  sealed_=true; last_measurement_done_=true;
+}
+
 bool PsramLogger::addSample(const LogSample& row) {
   if (!ready_ || sealed_ || downloading_ || sample_count_ >= sample_capacity_) return false;
   samples_[sample_count_++] = row;
@@ -457,6 +510,11 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
 #endif
   json.clear();
   if (!json.ok()) return false;
+#if WALKING_STEP_ENERGY
+  const bool continuous_step = walking_profile_ == walking_trial::Profile::StepEnergyFrozen;
+#else
+  const bool continuous_step = false;
+#endif
   json += "{";
   json += "\"format\":\"" + String(energy_control_autonomous_mode_ ? "rwlog_energy_control_autonomous" :
       (energy_control_v0_mode_ ? "rwlog_energy_control_v0" :
@@ -465,6 +523,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   json += "\"firmware_revision\":\"" RUNTIME_VERSION "\",";
 #if defined(FOOT_EARLY_TRIAL) && FOOT_EARLY_TRIAL
   json += "\"diagnostic_build_id\":\"" RUNTIME_DIAGNOSTIC_BUILD_ID "\",";
+  if (!continuous_step) {
 #if defined(SWAY_BALANCE_TRIAL) && SWAY_BALANCE_TRIAL
   json += "\"sway_balance_trial\":{\"policy\":\"target8;fresh_paired_positive_peak_ge6p5_negative_le4p5_gap_ge2;positive_ordinary_proposal_cap_reduced_up_to5ms;floor20ms;existing_guards;no_rescue_or_early_change\",\"physical_response_identified\":false},";
 #endif
@@ -482,13 +541,17 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
 #else
   json += "\"angle_early_trial\":{\"policy\":\"inward_abs_angle_gt_0p3_le_1p5_deg;rate_gt_5_dps;constant_rate_eta_gt_20_le_30_ms;max_pulse_15ms;one_per_peak;no_send_zero_reevaluation;ambiguous_write_estop\",\"camera_role\":\"diagnostic_and_existing_balance_only\",\"geometry_worker_enabled\":false,\"applies_during_startup_ramp\":true,\"configured_target_deg\":8,\"pulse_width_changes_alongside_timing\":true,\"physical_timing_validated\":false},";
 #endif
+  }
 #endif
-  json += "\"wheel_cycle_trial\":{\"policy\":\"branch15_midpoint_guard;four_fresh_matched_alternating_peaks_at_least_4p5deg_with_pair_gap_at_most_2deg;no_extra_shortening_on_weaker_or_declining_side;above_100rpm_at_most_5ms_extra;no_reverse_or_added_torque;15ms_startup_recovery\",\"hardware_validated\":false},";
+  if (!continuous_step) json += "\"wheel_cycle_trial\":{\"policy\":\"branch15_midpoint_guard;four_fresh_matched_alternating_peaks_at_least_4p5deg_with_pair_gap_at_most_2deg;no_extra_shortening_on_weaker_or_declining_side;above_100rpm_at_most_5ms_extra;no_reverse_or_added_torque;15ms_startup_recovery\",\"hardware_validated\":false},";
 #if defined(FOOT_SUPPORT_TRANSFER) && FOOT_SUPPORT_TRANSFER
   json += "\"foot_camera_required_for_autonomous_start\":true,\"foot_camera_required_target_deg\":8,";
 #else
   json += "\"foot_camera_required_for_autonomous_start\":false,";
 #endif
+  if (continuous_step) {
+    json+="\"steering\":{\"enabled\":true,\"heading_enabled\":true,\"feedback_enabled\":true,\"profile\":\"step_energy_work_and_phase\",\"input\":\"right_positive_relative_gyro_yaw_rad\"},";
+  } else {
   json += "\"steering\":{\"revision\":\"amplitude_only_04730\",\"enabled\":false,\"profile\":\"disabled\",\"feedback_enabled\":false,\"heading_enabled\":false,\"response_check_enabled\":false,\"targets\":\"selected_target_for_both_sides;command_target_latched_until_response_peak\",\"previous_peak_target_gate\":\"disabled_in_04731;retired_8deg_residual\",";
 #if WALKING_TURN_OBSERVER
   json += "\"scope\":\"legacy_steering_only;cycle_asymmetry_in_gait_turn;actual_pulses_in_walking_energy\","
@@ -498,6 +561,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   json += "\"v53_fields\":\"gyro_heading_diagnostic_only;difference_unavailable;delta_and_cycles_zero\",\"gyro_heading_diagnostic\":\"relative_from_start_sync;startup_bias;3_axis;no_magnetometer;drifts;rows_lag_one_sample;invalid_on_gap_over_10ms;never_control\",";
 #endif
   json += "\"reason_codes\":{\"8\":\"disabled\"}},";
+  }
   const auto placement = RuntimeDiag::executionSnapshot();
   json += "\"execution_placement\":{\"revision\":\"core_isolation_04724\",\"camera_init_call_core\":" + String(placement.camera_init_core);
   json += ",\"camera_deinit_call_core\":" + String(placement.camera_deinit_core);
@@ -510,6 +574,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
       (energy_control_v0_mode_ ? Config::ENERGY_CONTROL_V0_MEASUREMENT_MODE :
       (q_ident_mode_ ? Config::Q_IDENT_MEASUREMENT_MODE :
        (passive_capture_ ? "manual_passive_free_decay" : "legacy")))) + "\",";
+  if (!continuous_step) {
   json += "\"energy_control_v0_policy\":\"sole_actual_output_path;frozen_q1_passive_plus_side_gain_and_p1_step_energy;Q_IDENT_and_all_legacy_paths_fail_closed\",";
   json += "\"energy_control_v0_output_gate\":\"independent_from_Q1_detector;WAIT_INITIAL_EXCURSION->ARMED_FOR_ZERO_CROSS->WAIT_OPPOSITE_EXCURSION\",";
   json += "\"energy_control_v0_rearm_angle_coordinate\":\"q1_detector_relative_angle_deg;continuous_detector_coordinate_only;physical_side_is_sign_of_plus_gy\",";
@@ -517,6 +582,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   json += "\"energy_control_v0_potential_role\":\"geometry_potential_only;not_a_J_eff_or_dissipation_fit\",";
   json += "\"passive_motor_command_policy\":\"passive_capture_only:all_recorded_samples_command_0mA_and_output_off\",";
   json += "\"energy_control_v0_output_policy\":\"sole_actual_output_path;accepted_zero_cross_only;no_braking;all_other_paths_fail_closed\",";
+  }
   const bool inverse_mode = energy_bridge_enabled_ && !negative_probe_mode_ &&
       autonomous_brake_max_ms_ == 25;
   const bool small_step = walking_profile_ == walking_trial::Profile::SmallStep;
@@ -557,6 +623,26 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
 #else
   const char* walking_energy_revision=return_energy_mode ? "walking_return_energy_v17" : early_energy_mode ? walking_energy_policy_v15::kRevision : walking_energy_policy::kRevision;
 #endif
+  if (continuous_step) {
+    json+="\"energy_model\":\"step_energy_frozen_v1\",\"energy_control_autonomous_policy\":\"continuous_phase_locked_work_5ms\","
+          "\"lateral_energy_units\":\"radians;mJ;mA;rpm\",\"autonomous_duration_ms\":30000,"
+          "\"gradual_start\":{\"active\":false},\"pulse_lifecycle\":{\"active\":false},";
+    char left[40]="null", right[40]="null";
+    if (step_archive_.rows && isfinite(step_archive_.initial_left) && isfinite(step_archive_.initial_right)) {
+      snprintf(left,sizeof(left),"%.17g",step_archive_.initial_left);
+      snprintf(right,sizeof(right),"%.17g",step_archive_.initial_right);
+    }
+    char audit[512];
+    snprintf(audit,sizeof(audit),"\"step_energy_audit\":{\"revision\":1,\"policy\":\"%s\",\"available\":%s,"
+        "\"epoch_boot_us\":%lu,\"seal_boot_us\":%lu,\"start_sign\":%d,\"period_us\":5000,\"lease_us\":50000,"
+        "\"initial_left_rad\":%s,\"initial_right_rad\":%s,\"count\":%lu,\"capacity\":%u,\"dropped\":%lu,"
+        "\"write_count\":%lu,\"write_capacity\":%u,\"write_dropped\":%lu},",
+        step_energy::kPolicyId,step_archive_.rows?"true":"false",(unsigned long)step_archive_.epoch,
+        (unsigned long)step_archive_.sealed_us,step_archive_.start_sign,left,right,(unsigned long)step_archive_.count,
+        unsigned(step_energy_log::kRows),(unsigned long)step_archive_.dropped,(unsigned long)step_archive_.write_count,
+        unsigned(step_energy_log::kWrites),(unsigned long)step_archive_.write_dropped);
+    json+=audit;
+  } else {
   json += "\"energy_model\":\"" + String(walking_energy_mode ? walking_energy_revision : work_mode ? "wheel_work_one_peak_control" : inverse_mode ? "one_peak_energy_inverse_negative" :
       energy_bridge_enabled_ ? "angle_energy_bridge" : "quadratic_energy_inverse") + "\",";
   if (work_mode) {
@@ -926,8 +1012,13 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   else json += "null";
   json += ",";
   json += "\"e2_shadow_role\":\"offline_diagnostic_only;not_called_by_Q1_or_its_validity_logic\",";
+  }
   json += "\"control_angle_origin_abs_deg\":" + jsonFloatOrNull(work_mode ? 0.f : run_upright_reference_.pitch_deg,6) + ",";
   json += "\"work_absolute_reference_enabled\":" + String(work_mode ? "true" : "false") + ",";
+  if (continuous_step) {
+    json+="\"angle_reference_policy\":\"absolute_MEKF_right_roll;relative_right_yaw;aligned_feet\","
+          "\"adaptive_lateral_cg\":{\"enabled\":false},\"lateral_cg\":{\"in_control\":false},";
+  } else {
   json += "\"work_reference_validation\":\"historical_relative_energy_regressions_reused_as_initial_models;absolute_zero_cross_state_shift_requires_hardware_validation;neutral_adaptive_seed\",";
   json += "\"angle_reference_policy\":\"work_mode_MEKF_absolute_zero;other_autonomous_saved_upright;legacy_measurement_start;no_work_rezero\",";
   json += "\"comparison_zero_source\":\"work=MEKF_absolute_0;other_autonomous=NVS_pose;legacy=posterior_snapshot;reference_subtraction_does_not_reset_MEKF_state\",";
@@ -953,6 +1044,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
       ",\"upright_revision\":" + String(run_lateral_cg_.upright_revision) +
       ",\"equilibrium_abs_deg\":" + jsonFloatOrNull(run_lateral_cg_.equilibrium_abs_deg,6) +
       ",\"potential\":\"U0(theta)+m*g*dx*sin(theta);geometric_upright_zero\"},";
+  }
   json += "\"upright_reference_revision\":" + String(run_upright_reference_.revision) + ",";
   json += "\"upright_reference_valid\":" + String(upright_reference::valid(run_upright_reference_) ? "true" : "false") + ",";
   json += "\"upright_reference_abs_pitch_deg\":" + jsonFloatOrNull(upright_reference::valid(run_upright_reference_) ? run_upright_reference_.pitch_deg : NAN, 6) + ",";
@@ -2097,11 +2189,11 @@ RwLogFileHeader PsramLogger::buildHeader(uint32_t metadata_size) const {
   header.run_start_us = run_start_us_;
   header.metadata_json_size = metadata_size;
   header.sample_count = sample_count_;
-  header.summary_count = 0;
-  header.event_count = 0;
+  header.summary_count = step_archive_.write_count;
+  header.event_count = step_archive_.count;
   header.log_sample_size = sizeof(LogSample);
-  header.summary_row_size = 0;
-  header.event_row_size = 0;
+  header.summary_row_size = step_archive_.rows ? sizeof(step_energy_log::Write) : 0;
+  header.event_row_size = step_archive_.rows ? sizeof(step_energy_log::Row) : 0;
   header.log_period_ms = Config::LOG_PERIOD_MS;
   header.imu_period_ms = Config::IMU_PERIOD_MS;
   header.reserved[0] = Config::IMU_POLL_PERIOD_US;
@@ -2115,7 +2207,7 @@ RwLogFileHeader PsramLogger::buildHeader(uint32_t metadata_size) const {
   header.flags = RWLOG_FLAG_CRC32;
   header.samples_offset = sizeof(RwLogFileHeader) + metadata_size;
   header.summaries_offset = header.samples_offset + sample_count_ * sizeof(LogSample);
-  header.events_offset = header.summaries_offset;
-  header.crc_offset = header.events_offset;
+  header.events_offset = header.summaries_offset + header.summary_count*header.summary_row_size;
+  header.crc_offset = header.events_offset + header.event_count*header.event_row_size;
   return header;
 }

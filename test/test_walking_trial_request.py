@@ -61,7 +61,7 @@ struct Server {
 static void post(Queue& queue,Server* server_,const Model& model,float target_deg=8,int current=300,bool reverse_start=false) {
   const float input_peak_percent=0;
 ''' + section('web_ui.cpp','  if (model.startsWith("work_control_"))', '  if (cmd == RunControlWorker::Command::Start && !work_start_policy') + '''
-''' + section('web_ui.cpp','    if (reverse_start && walking_trial::forRun(', '    if (work_control && brake_max_ms!=40)') + '''
+''' + section('web_ui.cpp','    if (reverse_start && !walking_trial::supportsStartDirection(', '    if (work_control && brake_max_ms!=40)') + '''
   assert(work_control);
   server_->status=queue.request(Queue::Command::Start,target_deg,0,current,40,false,true,false,reverse_start)?202:409;
 }
@@ -92,7 +92,11 @@ int main(){
     const auto measured=r.logger.walkingTrialProfile();
     if(target==8 && WALKING_SMALL_STEP_AB) {
 #if WALKING_RETURN_HISTORY
-#if WALKING_EVENT_ENERGY
+#if WALKING_STEP_ENERGY
+      assert(measured == Profile::StepEnergyFrozen);
+      assert(!std::strcmp(walking_trial::name(measured),"step_energy_frozen_v1"));
+      assert(!r.isEventEnergyProfile() && !r.isRecoveryWalkingProfile());
+#elif WALKING_EVENT_ENERGY
       assert(!std::strcmp(walking_trial::name(measured),"event_energy_v1") && r.isEventEnergyProfile());
       assert(r.isRecoveryWalkingProfile());
       assert(!r.isTransferRecheckProfile() && !r.isContinuationPriorityProfile() && !r.isTransferPriorityProfile());
@@ -131,10 +135,11 @@ with tempfile.TemporaryDirectory(prefix='walking_trial_request_') as directory:
     temp = Path(directory)
     source = temp / 'queue.cpp'
     source.write_text(fixture, encoding='utf8')
-    for walking, arrival, history, event in ((0,0,0,0), (1,0,0,0), (1,1,0,0), (1,1,1,0), (1,1,1,1)):
+    for walking, arrival, history, event, step in ((0,0,0,0,0), (1,0,0,0,0), (1,1,0,0,0),
+                                                  (1,1,1,0,0), (1,1,1,1,0), (1,1,1,1,1)):
         exe = temp / 'queue.exe'
         subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                        f'-DWALKING_EVENT_ENERGY={event}', f'-DWALKING_SMALL_STEP_AB={walking}', f'-DWALKING_RIGHT_ARRIVAL={arrival}',
+                        f'-DWALKING_STEP_ENERGY={step}', f'-DWALKING_EVENT_ENERGY={event}', f'-DWALKING_SMALL_STEP_AB={walking}', f'-DWALKING_RIGHT_ARRIVAL={arrival}',
                         f'-DWALKING_RETURN_HISTORY={history}', f'-DWALKING_RECOVERY_V6={history}', '-I' + str(root / 'test/fixtures/arduino'),
                         '-I' + str(root / 'src'), str(source), '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)

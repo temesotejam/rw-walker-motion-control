@@ -61,6 +61,13 @@ class StepEnergy:
         self.last_capture = -1
         self.lead_mm = self.lead_rate = 0.
         self.previous_yaw = self.yaw_rate = 0.
+        self.last_tick = -1
+        self.last_phase_rate = math.pi/settings.half_s
+
+    def set_aligned_feet(self, left, right):
+        """Use the measured pre-start aligned pose until the first accepted IMU sample."""
+        if self.last_tick < 0 and math.isfinite(left) and math.isfinite(right):
+            self.initial_feet = np.array((left, right), dtype=float)
 
     def foot_lead(self, tick, capture, feet):
         if self.initial_feet is None:
@@ -98,6 +105,12 @@ class StepEnergy:
         self.previous_roll = angle
 
     def command(self, tick, capture, angle, rate, yaw, rpm, feet):
+        if tick <= self.last_tick or not all(map(math.isfinite,(angle,rate,yaw,rpm,*feet))):
+            return 0.
+        skipped = tick-self.last_tick-1
+        if skipped:
+            self.phase = (self.phase+self.last_phase_rate*(skipped*DT)) % math.tau
+        elapsed = (skipped+1)*DT
         cfg = self.cfg
         amplitude = cfg.peak_deg*RAD
         omega = math.pi/cfg.half_s
@@ -107,7 +120,7 @@ class StepEnergy:
         # The signed phase error is linear in the observed angle and angular rate.
         phase_error = (angle*cosine - rate*sine/omega)/amplitude
         speed = omega + cfg.sync*sim.gait.clip(phase_error, 1.)
-        self.yaw_rate += (yaw-self.previous_yaw-DT*self.yaw_rate)/(.25+DT)
+        self.yaw_rate += (yaw-self.previous_yaw-elapsed*self.yaw_rate)/(.25+elapsed)
         self.previous_yaw = yaw
         projected_yaw = (yaw+.4*self.yaw_rate)/RAD
         # Lengthen one unloading phase and shorten the other as measured heading drifts.
@@ -129,6 +142,7 @@ class StepEnergy:
                                 self.length_mm[side], target, energy, cfg.loss_mj, self.correction_mj[side],
                                 foot_work, yaw_work, work, CURRENT_LIMIT*(torque/DRIVE_TORQUE), requested, room, output))
         self.phase = (self.phase+speed*DT) % math.tau
+        self.last_tick, self.last_phase_rate = tick, speed
         return output
 
 

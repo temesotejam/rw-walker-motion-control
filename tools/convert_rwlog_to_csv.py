@@ -44,6 +44,56 @@ FIELDS_V56 = FIELDS_V55 + [
 SAMPLE_FORMAT_V56 = '<' + ''.join(field[0] for field in FIELDS_V56)
 CSV_COLUMNS_V56 = ['time_s'] + [field[1] for field in FIELDS_V56] + ['roller_position_deg']
 
+# These fixed-size extensions occupy the existing v56 summary and event sections.
+# The base v56 sensor layout is identical for recordings with and without them.
+STEP_ENERGY_POLICY = 'step_energy_frozen_v1'
+STEP_ENERGY_DECISION = struct.Struct('<6d14fIIiIIIIIhhHbb')
+STEP_ENERGY_FIELDS = (
+    'angle_rad', 'rate_rad_s', 'yaw_right_rad', 'encoder_rpm', 'left_rad', 'right_rad',
+    'phase_rad', 'phase_rate_rad_s', 'step_mm', 'target_mj', 'energy_mj', 'loss_mj',
+    'correction_mj', 'foot_mj', 'yaw_mj', 'work_mj', 'raw_ma', 'requested_ma', 'rpm_room', 'output_ma',
+    'tick', 'decision_us', 'capture_us', 'left_sequence', 'right_sequence', 'request_sequence',
+    'applied_sequence', 'applied_boot_us', 'submitted_ma', 'applied_ma', 'bits', 'swing_side', 'input_side')
+STEP_ENERGY_FLAG_NAMES = ('foot_missing', 'imu_guard', 'yaw_guard', 'wheel_guard', 'fore_aft_guard',
+                          'roller_guard', 'policy_guard', 'submission_failed', 'camera_age_warning',
+                          'camera_age_stop', 'evaluated', 'valid', 'torque_limited', 'rpm_limited',
+                          'submit_called', 'submit_ok')
+STEP_ENERGY_WRITE = struct.Struct('<IIhBB')
+STEP_ENERGY_WRITE_FIELDS = ('sequence', 'boot_us', 'current_ma', 'ok', 'kind')
+
+
+def write_step_energy(data, header, metadata, out_dir):
+    """Read the in-file little-endian control/driver tables only for their declared schema."""
+    block = metadata.get('step_energy_audit')
+    if block is None:
+        return
+    if (header['format_version'] != 56 or not isinstance(block,dict) or
+            block.get('revision') != 1 or block.get('policy') != STEP_ENERGY_POLICY):
+        # Future policies may define different records. Their base sensor data remains readable.
+        return
+    count, writes = header['event_count'], header['summary_count']
+    if (any(type(block.get(k)) is not int or block[k]<0 for k in
+            ('count','capacity','dropped','write_count','write_capacity','write_dropped','epoch_boot_us','seal_boot_us')) or
+            not count == block['count'] <= block['capacity'] or not writes == block['write_count'] <= block['write_capacity'] or
+            header['event_row_size'] not in ((STEP_ENERGY_DECISION.size,) if count else (0,STEP_ENERGY_DECISION.size)) or
+            header['summary_row_size'] not in ((STEP_ENERGY_WRITE.size,) if writes else (0,STEP_ENERGY_WRITE.size)) or
+            header['summaries_offset'] != header['samples_offset']+header['sample_count']*header['log_sample_size'] or
+            header['events_offset'] != header['summaries_offset']+writes*header['summary_row_size'] or
+            header['crc_offset'] != header['events_offset']+count*header['event_row_size']):
+        raise ValueError('StepEnergy archive count, capacity, offsets or record size mismatch')
+    with (out_dir/'step_energy_decisions.csv').open('w', encoding='utf8',newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(STEP_ENERGY_FIELDS+STEP_ENERGY_FLAG_NAMES)
+        for item in STEP_ENERGY_DECISION.iter_unpack(memoryview(data)[header['events_offset']:header['crc_offset']]):
+            bits = item[-3]
+            # Unavailable/inactive sensor values can be NaN; keep them visibly missing in CSV.
+            row = [value if math.isfinite(value) else '' for value in item]
+            writer.writerow(row + [(bits>>n)&1 for n in range(len(STEP_ENERGY_FLAG_NAMES))])
+    with (out_dir/'step_energy_writes.csv').open('w', encoding='utf8',newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(STEP_ENERGY_WRITE_FIELDS)
+        writer.writerows(STEP_ENERGY_WRITE.iter_unpack(memoryview(data)[header['summaries_offset']:header['events_offset']]))
+
 
 def expand_tables(value, version=None):
     """Expand v53 lossless column tables for existing analysis/CSV consumers."""
@@ -1506,6 +1556,7 @@ def convert(path: Path, out_dir: Path) -> None:
     metadata_start = header["header_size"]
     metadata_end = metadata_start + header["metadata_json_size"]
     metadata = expand_tables(json.loads(data[metadata_start:metadata_end].decode("utf-8")))
+    write_step_energy(data, header, metadata, out_dir)
     (out_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     foot_count = write_foot_frames(metadata, out_dir)
     if metadata.get("foot_periodic") is not None:

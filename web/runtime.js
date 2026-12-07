@@ -107,7 +107,10 @@ function supportTransferTrial(s) {
   return /^walking-support-transfer-v39(?:-|$)/.test(s?.diagnostic_build_id || '');
 }
 function footTargetWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
+  return stepEnergyWalking(s) || /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
+}
+function stepEnergyWalking(s = latest) {
+  return /^walking-support-transfer-v39-walk8-step[12]-start1$/.test(s?.diagnostic_build_id || '');
 }
 function pitchWalking(s = latest) {
   return s?.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase6-start1';
@@ -185,7 +188,7 @@ function controls() {
   $('walking-start-direction').hidden = !selectableStartDirection();
   $('start-direction').disabled = $('walking-start-direction').hidden || $('work-start').disabled;
   if ($('walking-start-direction').hidden) $('start-direction').value = 'normal';
-  const blocked = (pitchWalking() ? '歩行' : '±8°') + 'を開始できません：';
+  const blocked = ((pitchWalking() || stepEnergyWalking()) ? '歩行' : '±8°') + 'を開始できません：';
   $('work-start-status').textContent = offlineMode ? '本体の測定状態を確認しています。' : !fresh ? blocked + '本体との通信を確認してください。' :
     latest.running ? blocked + '測定中です。' :
     busy || transferRunning ? blocked + '処理の完了を待っています。' :
@@ -248,6 +251,7 @@ function renderOffline() {
   $('state').textContent = 'Web休止中';
   $('run-target').textContent = requestedTargetDeg === null
     ? '目標角度はWeb復帰後に確認します。'
+    : walking && stepEnergyWalking() ? 'ピッチ歩行 · 足の前後差の目標8 mm'
     : walking && pitchWalking() ? 'ピッチ歩行 · 胴体の目標振幅は最大5.5°'
     : walking ? `目標角度：±${requestedTargetDeg}°` : `目標角度：${requestedTargetDeg}°（ZEROクロスで入力時間を計算）`;
   $('run-percent').textContent = requestedInputPercent === null
@@ -286,6 +290,7 @@ function renderOffline() {
   $('run-adaptation').textContent = requestedAdaptation === null
     ? '学習補正の設定はWeb復帰後に確認します。'
     : `開始要求：予測誤差の学習補正 ${requestedAdaptation ? '使用する' : '使用しない'}`;
+  if (walking && stepEnergyWalking()) renderWalkingProfile('step_energy_frozen_v1');
   for (const id of ['pitch', 'current', 'right', 'left', 'fps']) $(id).textContent = '—';
   $('guide').textContent = `本体で制御・観測・記録を行います。開始5秒＋測定${['work_control','bridge_probe_batch','bridge_probe_extended','bridge_probe_positive_current'].includes(requestedEnergyModel) ? 30 : 15}秒＋終了5秒が予定時間です。前後90°以上の傾斜でSTOPします。横倒しは姿勢STOPの対象にしません。表示時間はPC側の目安で、実際の進行・終了を確認した値ではありません。` +
     (walkingAdmissionTrial() ? ' 前後の持続逸脱でも入力を停止します。' : '');
@@ -379,7 +384,9 @@ function render(s) {
   renderGaitTurn(s.gait_turn);
   if (singleWalkingBuild(s)) {
     $('work-title').textContent = '歩行のエネルギー制御';
-    $('work-description').textContent = pitchWalking(s)
+    $('work-description').textContent = stepEnergyWalking(s)
+      ? '左右の足を前後にそろえてから開始してください。足角から求める前後差の目標は各側8 mm、胴体のエネルギー基準は7.3°です。30秒間、揺れと足の出方、旋回に応じてホイールの電流を更新します。'
+      : pitchWalking(s)
       ? '小歩幅のピッチ歩行を30秒測定します。開始前に左右の足を前後にそろえてください。胴体の目標振幅は5.5°を上限とし、機体の揺れに合わせて通電します。'
       : s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase5-start1'
       ? '始動前に足を前後にそろえてください。左右の足の振れ幅を目標にし、両足の動きを観測できた周期から胴体の傾きと必要なホイール仕事を決めます。測定は30秒です。'
@@ -511,7 +518,7 @@ function render(s) {
   $('right').textContent = f.right_valid && (!stale || terminal) ? format(f.right_deg) + '°' : '—';
   $('left').textContent = f.left_valid && (!stale || terminal) ? format(f.left_deg) + '°' : '—';
   $('fps').textContent = terminal ? '停止中' : `${format(stale ? 0 : f.fps, 1)} / ${format(f.target_fps ?? 15,0)} fps`;
-  const footUse = pitchWalking(s) ? 'ピッチ歩行の制御に使用' : '8°試験の制御に使用';
+  const footUse = pitchWalking(s) || stepEnergyWalking(s) ? 'ピッチ歩行の制御に使用' : '8°試験の制御に使用';
   $('foot-status').textContent = `足角度（${s.foot_control_required ? footUse : '任意'}） · ${f.zero_ready ? 'ゼロ点確定' : 'ゼロ点未確定（' + (f.zero_samples ?? 0) + '枚）'} · 記録${f.frames ?? 0}枚 · 画像取得失敗${f.failures ?? 0}回` +
     footIssues(f, stale, terminal) + (walkingFootFastTrial(s) ? footFastTiming(f, stale, terminal) : '');
   if (s.foot_periodic) $('foot-status').textContent += ' · ' + periodicFootText(s.foot_periodic);
@@ -657,7 +664,13 @@ async function poll() {
   finally { setTimeout(poll, statusPollDelayMs()); }
 }
 function renderWalkingProfile(profile) {
-  if (profile === 'v14_small_step') {
+  if (profile === 'step_energy_frozen_v1') {
+    $('run-target').textContent = '足の前後差の目標8 mm · 胴体のエネルギー基準7.3°';
+    $('run-model').textContent = '胴体の位置・運動エネルギー、足の前後差、旋回からホイールに必要な仕事を求めます。';
+    $('run-percent').textContent = '5 msごとに位相と必要な仕事から電流指令を更新します。';
+    $('run-adaptation').textContent = '右傾と左傾で、目標と実測ピークのエネルギー差を補償します。';
+    $('run-brake').textContent = '電流指令の上限は±800 mA。輪速が同方向に455～550 rpmに達すると加速指令を絞ります。';
+  } else if (profile === 'v14_small_step') {
     $('run-percent').textContent = 'v14式 小歩幅。胴体角と角速度から前倒し時点を決めます。';
     $('run-model').textContent = '次のピークに必要な仕事から通電幅を選びます。';
     $('run-brake').textContent = '前倒し入力は最長15 msです。';
@@ -744,10 +757,11 @@ async function startOfflineRun(isBatchPackage = false, forcedModel = null, workT
   const reverseStart = workPackage && target === 8 && selectableStartDirection() && $('start-direction').value === 'reverse';
   const startPath = reverseStart ? '/start-energy-control-autonomous/reverse' : '/start-energy-control-autonomous';
   const startDirectionText = workPackage && target === 8 && selectableStartDirection() ? (reverseStart ? '逆始動' : '通常始動') : '';
-  commandInFlight = true; setOffline(latest?.foot_periodic ? 0 : (batchPackage || workPackage ? 50000 : 30000)); $('message').textContent = `${runLabel}（目標${target}°・${inputCurrentMa} mA）の開始要求を送信中…`;
+  const runSettings = workPackage && target === 8 && stepEnergyWalking() ? '足の前後差の目標8 mm' : `目標${target}°・${inputCurrentMa} mA`;
+  commandInFlight = true; setOffline(latest?.foot_periodic ? 0 : (batchPackage || workPackage ? 50000 : 30000)); $('message').textContent = `${runLabel}（${runSettings}）の開始要求を送信中…`;
   try {
     await request(`${startPath}?target_deg=${target}&input_peak_percent=${inputPercent}&input_current_mA=${inputCurrentMa}&brake_max_ms=${brakeMaxMs}&peak_adaptation=${adaptationValue}&energy_model=${energyModel}`, {method:'POST', kind:'text'});
-    $('message').textContent = `${runLabel}（目標${target}°・${inputCurrentMa} mA）の開始要求を受け付けました。Web休止後に本体が開始条件を確認します。Wi-Fi接続と画面をそのまま保ってお待ちください。`;
+    $('message').textContent = `${runLabel}（${runSettings}）の開始要求を受け付けました。Web休止後に本体が開始条件を確認します。Wi-Fi接続と画面をそのまま保ってお待ちください。`;
     if (latest?.foot_periodic) $('message').textContent = `${startDirectionText ? startDirectionText + 'の' : ''}開始要求を受け付けました。この画面に測定状態を表示します。`;
   } catch (error) {
     if (/^\d{3}:/.test(error.message)) { clearOffline(); await refresh(); }

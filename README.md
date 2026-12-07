@@ -1,12 +1,12 @@
 # RW Walker Motion Control
 
-リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。書き込み用に準備した版は **`walking-support-transfer-v39-walk8-phase6-start1`** です。実機で最後に歩行を測定したのはphase3です。
+リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。現在の歩行ファームは **`walking-support-transfer-v39-walk8-step2-start1`** です。
 
-始動前に左右の足を前後にそろえてください。一往復の足運びと旋回をカメラとジャイロで測ります。小さい歩幅でテンポよく交互に振り出すため、胴体の共通目標は5.5°までとし、揺れの位相と足の出方からホイールの仕事を決めます。画面には一往復から求めた揺動テンポを表示します。[小歩幅のピッチ歩行](docs/SUPPORT_TRANSFER_V39.md#phase6) · [足の振れ幅を基準にした主入力](docs/SUPPORT_TRANSFER_V39.md#phase5) · [直前の2走の実測](docs/SUPPORT_TRANSFER_V39.md#phase3-field) · [5つの計算と入出力](src/README.md#walking-control) · [本体120ファイルの内訳](src/README.md#ファイル別の役割) · [全ファイルの案内](#ファイル別の役割)
+始動前に左右の足を前後にそろえてください。足角から求めた前後間隔を左右それぞれ8 mmに近づけるため、胴体の揺動エネルギー、足の振り出し、旋回からホイールに要求する仕事を計算します。胴体側の基準は7.3°、判断周期は5 msです。床に対する歩幅・前進の検証には床動画を用います。[実機版の入出力と決定ログ](docs/SUPPORT_TRANSFER_V39.md#step-energy-firmware) · [PCでの検証](docs/SUPPORT_TRANSFER_V39.md#robust-step-energy)
 
 ## 歩行実験で使うもの
 
-1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk8-phase6-start1)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
+1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk8-step2-start1)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
 2. **測定とログ保存**　USBを外してバッテリー給電に切り替え、機体のWi-Fiに接続します。[測定画面](http://192.168.4.1/)で通常始動か逆始動を選んで「歩行を開始（30秒）」を押します。終了後は「RWLOGを取得・再開」で各走を保存します。[足目標と実験手順](docs/SUPPORT_TRANSFER_V39.md#foot-placement)
 
 保存したログをCSVに展開するときは `python tools/convert_rwlog_to_csv.py run.rwlog --out analysis/local/my-run` を実行します。直近で実機確認した版・結果・未確認点は[研究の引き継ぎ](CURRENT_STATUS_20261109.md)にあります。
@@ -15,7 +15,7 @@
 
 | 変えたい動作 | 最初に読むファイル |
 | --- | --- |
-| 足と胴体の状態からホイールへの入力を決める | [歩行の5つの計算](src/README.md#walking-control) |
+| 足と胴体の状態からホイールへの入力を決める | [新制御の数式と実機への接続](src/README.md#walking-control) |
 | カメラ画像から左右の足角を求める | [足角観測](src/foot_observer.cpp) |
 | ブラウザーの表示・RWLOGの取得を変える | [測定画面の処理](web/runtime.js) |
 
@@ -44,17 +44,17 @@ python tools/prepare_foot_periodic40_flasher.py
 
 ## ファイル別の役割
 
-一覧は通常歩行版 `walk8-phase6-start1` の現行ソースに対応します。実機の自作コードは120件です。ビルド生成物と各自の測定データは集計の対象外です。
+本体の自作コードは123件です。ビルド生成物と各自の測定データは集計の対象外です。
 
 | 場所 | 件数 | どこで使うか |
 | --- | ---: | --- |
-| [src/](src/README.md#ファイル別の役割) | 121 | 本体ビルドが参照する自作コード120件と案内1件。歩行制御・足角認識・通信などに分けた内訳があります。 |
+| [src/](src/README.md#ファイル別の役割) | 124 | 本体コード123件と案内1件。現行歩行の数式と、計測・実行・通信の入口をまとめています。 |
 | web/ | 4 | 機体が配信し、PCやスマートフォンのブラウザーで動く測定画面。 |
 | flasher/ | 7 | PCで開く書き込みページと配布設定。 |
 | third_party/ | 6 | カメラ用の外部ドライバー、出典、ライセンス。 |
 | [tools/](tools/README.md#ファイル別の役割) | 12 | PCでのログ取得・変換、書き込み準備、ビルド時の処理。 |
-| [test/](test/README.md#ファイル別の役割) | 75 | 回帰試験、模擬機器、無駆動の実機通信試験。 |
-| [analysis/](analysis/README.md#ファイル別の役割) | 70 | 測定後の研究、シミュレータ、CAD・動画による姿勢の再構成。 |
+| [test/](test/README.md#ファイル別の役割) | 81 | 回帰試験、模擬機器、無駆動の実機通信試験。 |
+| [analysis/](analysis/README.md#ファイル別の役割) | 79 | 測定後の研究、シミュレータ、CAD・動画による姿勢の再構成。 |
 | [.github/workflows/mast3r.yml](.github/workflows/mast3r.yml) | 1 | GitHubで合成映像から3D復元環境を検証する。 |
 | docs/ | 3 | 支持移行とエネルギー制御の仕様・仮定。 |
 | ルート直下 | 8 | 設定、起動コマンド、引き継ぎ、ライセンス等。 |

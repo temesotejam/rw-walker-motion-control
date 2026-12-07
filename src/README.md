@@ -1,10 +1,10 @@
 ﻿# 現行歩行ファームウェア
 
-通常の±8°測定は [platformio.ini](../platformio.ini) の `atoms3cam-foot-periodic40` でビルドします。[main.cpp](main.cpp) の `controlStep()` が機体の状態を読み、歩行制御を更新します。
+通常の30秒測定は [platformio.ini](../platformio.ini) の `atoms3cam-foot-periodic40` でビルドします。[main.cpp](main.cpp) の `controlStep()` が機体の状態を読み、歩行制御を更新します。
 
 | 変更したいこと | 最初に開くファイル | 現行版の処理 |
 |---|---|---|
-| 歩行入力のタイミングと強さ | [通常歩行の5つの計算](#walking-control) | 足裏形状と胴体の運動から不足仕事を求め、ホイールの通電を決めます。 |
+| 歩行入力のタイミングと強さ | [step_energy_policy.h](walking/step_energy_policy.h) | 姿勢・角速度・両足・方位・輪速から1回の判断で符号付き電流を返します。 |
 | 足角の認識と発行 | [foot_observer.cpp](foot_observer.cpp) | 画像から左右の実測角・有効性・時刻を取得します。[periodic_foot_stream.cpp](periodic_foot_stream.cpp) が観測に基づく足角を25 ms周期で発行します。 |
 | 測定データの記録と確定 | [psram_logger.cpp](psram_logger.cpp) | 測定中にPSRAMへ記録します。[immutable_export.cpp](immutable_export.cpp) が確定後のログを転送用に保持します。 |
 | 測定ページとダウンロード | [web_ui.cpp](web_ui.cpp) | 本体で状態照会とログ取得のHTTP要求を受け付けます。取得・再開を行うブラウザ側の処理は [runtime.js](../web/runtime.js) にあります。 |
@@ -13,12 +13,18 @@
 
 ## ファイル別の役割
 
-通常ビルドが参照する本体コード120件を主な役割で1回ずつ数えています。ヘッダー91件とC/C++の実装29件です。
+本体はヘッダー93件、C/C++の実装30件です。
 
 <a id="walking-control"></a>
 
-<details open>
-<summary>通常歩行の5つの計算と実装箇所</summary>
+| 現在の30秒歩行 | 実装 |
+| --- | --- |
+| 足の振り出し、胴体のエネルギー、左右の補償、位相、電流への変換 | [step_energy_policy.h](walking/step_energy_policy.h) |
+| センサーの符号・撮影時刻、5 ms周期、出力許可と停止 | [step_energy_run.cpp](walking/step_energy_run.cpp) |
+| 各判断、受付電流、ドライバ書き込み結果のバイナリ記録 | [step_energy_log.h](step_energy_log.h) |
+
+<details>
+<summary>過去のパルス制御の5つの計算と実装箇所</summary>
 
 | ファイル | 入力から求めるもの |
 | --- | --- |
@@ -27,8 +33,6 @@
 | [walking/coast_motion.h](walking/coast_motion.h) | ③ 到達時の残速。左右とも、進入速度・減速・残り角度から受け足円弧まで惰性で進んだ場合の速度二乗を評価する。 |
 | [walking/required_work.h](walking/required_work.h) | ④ 不足仕事。`computePeakWork()` は目標ピークと惰行到達分のエネルギー差を求める。通常の中心通過では `nominalPulseRequest()` が直近の同側ピーク誤差を公称仕事に換算し、`footWork()` が次の中央通過で残る足角の目標誤差を補正仕事に換算する。戻り補助の `energyShortfall()` は受け側までの角度・減速・残したい速度を必要仕事に換算する。`yawWork()` が、連続した2周期のヨーと利用可能なエネルギー余裕から、旋回側で減らす仕事を求める。[左右の足目標](../docs/SUPPORT_TRANSFER_V39.md#foot-placement) · [そろえた足を基準にする旋回制御](../docs/SUPPORT_TRANSFER_V39.md#yaw-energy) |
 | [walking/wheel_input.h](walking/wheel_input.h) | ⑤ 通電。`eventAidAllocation()` が先行補助と中心通過で必要な幅を同じ半周期に配分する。`widthForWork()` が電流の立ち上がりを考慮して仕事から通電幅を決める。 |
-
-</details>
 
 左足を振るときは、同じ足の前回の戻り角・進入速度・仕事から、次の中央通過に残る左足角を予測します。直前の同方向の通電と胴体ピークを対応づけられれば、仕事の増分をそこからの到達エネルギーの増分に換算します。左足を振れる傾きに届きにくい場合は、次の右側から前借りする通電時間を直前の右側のエネルギー余裕で制限します。失速して2回目の復帰を使う場合は、再接近時と静止時について同じ残り時間で必要仕事をどこまで賄えるかを比較します。[実装中の式と指令比較](../docs/SUPPORT_TRANSFER_V39.md#phase2)
 
@@ -43,6 +47,8 @@
 **③の適用範囲**　通常版 `event_energy_v1` は同じ接近判定を左右に適用します。足裏の高さと胴体の減速から求める残速は推定値です。実際に荷重が移る時刻や歩幅は直接計測していません。[transfer_speed.h](walking/transfer_speed.h) にある左右別の到達履歴・経験式は旧版の比較に使えます。PCでの動画上の足縁交代後の速度推定も別に検証しています。[通常版の制御式](../docs/SUPPORT_TRANSFER_V39.md#walk8-event-energy) · [PCの3項式](../analysis/README.md#左右の移行候補の速度式を評価する)
 
 通常版が実際に出した電流と、[予測器](support_transfer_plan.h)が比較した開始時点・幅の候補は、[歩行ログ](support_transfer_audit.cpp)で照合できます。固定脚試験などの計算は [control_trials/](control_trials/)、CADを用いる検証は [analysis/cad-shadow/](../analysis/cad-shadow/) にあります。
+
+</details>
 
 <details>
 <summary>エネルギー・予測の計算（10件）</summary>

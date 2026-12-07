@@ -103,7 +103,9 @@ void ImmutableExport::build() {
   export_protocol::Span spans[] = {
     {reinterpret_cast<const uint8_t*>(&header_), sizeof(header_)},
     {reinterpret_cast<const uint8_t*>(metadata_.c_str()), metadata_.length()},
-    {logger_->sampleBytes(), header_.sample_count * sizeof(LogSample)}
+    {logger_->sampleBytes(), header_.sample_count * sizeof(LogSample)},
+    {logger_->stepEnergyWriteBytes(), header_.summary_count * header_.summary_row_size},
+    {logger_->stepEnergyDecisionBytes(), header_.event_count * header_.event_row_size}
   };
   crc_ = 0;
   uint32_t hashed = 0;
@@ -143,7 +145,9 @@ bool ImmutableExport::chunk(const char* token, uint32_t offset, uint32_t length,
     {reinterpret_cast<const uint8_t*>(&header_), sizeof(header_)},
     {reinterpret_cast<const uint8_t*>(metadata_.c_str()), metadata_.length()},
     {logger_->sampleBytes(), header_.sample_count * sizeof(LogSample)},
+    {logger_->stepEnergyWriteBytes(), header_.summary_count * header_.summary_row_size},
+    {logger_->stepEnergyDecisionBytes(), header_.event_count * header_.event_row_size},
     {reinterpret_cast<const uint8_t*>(&crc_), sizeof(crc_)}
   };
-  return export_protocol::copy(spans, 4, s.bytes, offset, out, length);
+  return export_protocol::copy(spans, sizeof(spans)/sizeof(spans[0]), s.bytes, offset, out, length);
 }

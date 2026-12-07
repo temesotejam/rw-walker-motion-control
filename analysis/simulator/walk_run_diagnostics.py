@@ -21,10 +21,12 @@ import numpy as np
 import pitch_machine_run as plant
 from foot_release_phase import CAMERA_FLAGS, relative_ms
 from load_transfer_replay import PassiveFeet
+import robust_step_energy as step_model
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
-from convert_rwlog_to_csv import convert, periodic_foot_rows
+from convert_rwlog_to_csv import (convert, periodic_foot_rows, STEP_ENERGY_POLICY, STEP_ENERGY_FIELDS,
+                                  STEP_ENERGY_FLAG_NAMES, STEP_ENERGY_WRITE_FIELDS)
 
 DT = plant.SAMPLE
 RAD = plant.gait.RAD
@@ -79,15 +81,22 @@ def interpolate(t, values, grid, gap_s):
     return out
 
 
-def clock_and_rows(folder):
+def clock_and_rows(folder, driver_readbacks=None):
     header = json.loads((folder/'header.json').read_bytes())
     meta = json.loads((folder/'metadata.json').read_bytes())
+    rows = []
     with (folder/'timeseries.csv').open(encoding='utf-8-sig', newline='') as stream:
-        rows = [r for r in csv.DictReader(stream) if r['state_id'] == '3']
+        for r in csv.DictReader(stream):
+            if r['state_id'] == '3':
+                rows.append(r)
+            if (driver_readbacks is not None and 'step_energy_audit' in meta and
+                    r.get('roller_current_valid')=='1' and r.get('roller_actual_current_mA') and
+                    int(r.get('roller_current_sample_time_us') or 0)):
+                driver_readbacks.setdefault(int(r['roller_current_sample_time_us']),(float(r['roller_actual_current_mA']),))
     if not rows:
-        raise ValueError('No measurement-state samples in this recording')
+        return header, meta, rows, header['run_start_us'], 'no measurement-state samples'
     epochs = {(f['frame_us']-f['measurement_time_us']) % 2**32 for f in meta.get('foot_frames', [])
-              if f['state_id'] == 3 and f.get('timestamp_valid') and f.get('measurement_time_us', -1) >= 0}
+              if f.get('state_id') == 3 and f.get('timestamp_valid') and f.get('measurement_time_us', -1) >= 0}
     if len(epochs) > 1:
         raise ValueError('Inconsistent camera-to-measurement clock origins')
     if epochs:
@@ -119,6 +128,11 @@ def streams(rows, meta, epoch):
     gyro_scale = meta.get('mekf_gyro_y_scale')
     if len(imu):
         imu[:, 1] = (imu[:, 1]-imu[:, 2])*gyro_scale if gyro_scale is not None else np.nan
+    audit = meta.get('step_energy_audit')
+    if isinstance(audit,dict) and audit.get('policy')==STEP_ENERGY_POLICY:
+        # This policy uses the absolute MEKF roll and the signed physical rate seen by the runner.
+        raw['imu'] = channel('body_rate_sample_time_us',['pitch_mekf_abs_deg','physical_roll_rate_dps',
+                                                         'mekf_bias_y_dps','roll_mekf_abs_deg'])
     headings, voltage, applied = {}, {}, {}
     for r in rows:
         t = int(r['t_test_ms'])/1000.
@@ -265,8 +279,215 @@ def lobes(grid, angle, rate, feet, model_foot, raw, yaw, cmd, rpm):
     return result
 
 
+def step_observation(folder, meta, raw, log_epoch, run_id=None):
+    """Compare stored controller outputs with replay, then match commands by queue sequence."""
+    block = meta.get('step_energy_audit')
+    result = dict(recorded_firmware=meta.get('diagnostic_build_id'),
+                  recorded_decisions='walking_energy archive from this exact firmware' if 'records' in meta.get('walking_energy',{}) else 'unavailable',
+                  pc_step_energy_internal_state='unavailable: the StepEnergy decision archive is absent; model internals are not imputed')
+    if block is None:
+        return result
+    if not isinstance(block,dict) or block.get('revision') != 1 or block.get('policy') != STEP_ENERGY_POLICY:
+        result['pc_step_energy_internal_state'] = 'unsupported decision archive revision or policy'
+        return result
+    result.update(policy=block['policy'], configuration=block)
+    if block.get('available') is False:
+        result['pc_step_energy_internal_state'] = 'declared policy; firmware reports no audit was available for this recording'
+        return result
+    names = ('step_energy_decisions.csv','step_energy_writes.csv')
+    if not all((folder/name).is_file() for name in names):
+        result['pc_step_energy_internal_state'] = 'declared in firmware; binary decision/write sections were not exported by this decoder'
+        return result
+    def read(name):
+        with (folder/name).open(encoding='utf8', newline='') as stream:
+            return list(csv.DictReader(stream))
+    decisions, writes = (read(name) for name in names)
+    if len(decisions) != block['count'] or len(writes) != block['write_count']:
+        raise ValueError('Decoded StepEnergy rows disagree with recorded archive counts')
+    epoch = block['epoch_boot_us']
+    offset = relative_ms(epoch,log_epoch)/1000.
+    seal = relative_ms(block['seal_boot_us'],epoch)/1000.
+    by_sequence, success = {}, []
+    kinds = {1:'command_write',2:'initialization_zero',3:'expired_before_write',4:'lease_zero',
+             5:'cancelled_before_write',6:'current_target_write'}
+    write_counts = {}
+    for w in writes:
+        seq,kind,ok = int(w['sequence']),int(w['kind']),int(w['ok'])
+        stamp = relative_ms(int(w['boot_us']),epoch)/1000.
+        kind_name = kinds.get(kind,'unrecognized')
+        key = kind_name + ('_ok' if ok else '_not_written' if kind in (3,5) else '_failed')
+        write_counts[key] = write_counts.get(key,0)+1
+        if kind in (1,3,5,6) and seq:
+            by_sequence.setdefault(seq,[]).append((stamp,kind,ok,int(w['current_ma'])))
+        if ok and kind in (1,2,4,6):
+            success.append(stamp)
+    success = np.sort(np.array(success,dtype=float))
+    measured_t, measured = raw['readback']
+    start = block.get('start_sign')
+    sink = []
+    replay = step_model.StepEnergy(step_model.FROZEN,start,sink.append) if start in (-1,1) and block.get('period_us')==5000 else None
+    if replay and all(block.get(s) is not None for s in ('initial_left_rad','initial_right_rad')):
+        replay.set_aligned_feet(block['initial_left_rad'],block['initial_right_rad'])
+    inspected = []
+    sensors_errors, algebra_errors = [], []
+    term_errors = {field:[] for field in STEP_ENERGY_FIELDS[6:20]}
+    discrete_errors = dict(swing_side=0,input_side=0,torque_limited=0,rpm_limited=0)
+    validity_disagreements = 0
+    accept_counts = {}
+    submitted_checks = dict(compared=0,mismatched=0,guarded_zero=0,replay_unavailable=0)
+    flags = {name:0 for name in STEP_ENERGY_FLAG_NAMES}
+    camera = {}
+    for f in meta.get('foot_frames',[]):
+        if (run_id is None or f.get('run_id')==run_id) and f.get('frame_valid') and f.get('timestamp_valid'):
+            camera.setdefault(f['sequence'],[]).append(f)
+    image_checks = {side:dict(source_frames=0, matched=0, unmatched=0, ambiguous=0,
+                              capture_disagreement_us=[],angle_disagreement_deg=[]) for side in SIDES}
+    checked_frames = {side:set() for side in SIDES}
+    for r in decisions:
+        for name in flags:
+            flags[name] += int(r[name])
+        def value(name):
+            return float(r[name]) if r.get(name) not in ('',None) else np.nan
+        tick, capture = int(r['tick']),int(r['capture_us'])
+        bits = int(r['bits'])
+        decision = int(r['decision_us'])*1.e-6
+        for side in SIDES:
+            seq = int(r[f'{side}_sequence'])
+            source = seq,capture
+            if not seq or capture<0 or source in checked_frames[side]:
+                continue
+            checked_frames[side].add(source)
+            check = image_checks[side]
+            check['source_frames'] += 1
+            matches = camera.get(seq,[])
+            if len(matches) != 1:
+                check['ambiguous' if matches else 'unmatched'] += 1
+                continue
+            check['matched'] += 1
+            f = matches[0]
+            check['capture_disagreement_us'].append(abs(round(1000.*relative_ms(f['frame_us'],epoch))-capture))
+            if f.get(f'{side}_valid') and f.get(f'{side}_deg') is not None and np.isfinite(value(f'{side}_rad')):
+                check['angle_disagreement_deg'].append(abs(value(f'{side}_rad')/RAD-f[f'{side}_deg']))
+        evaluated, valid = int(r['evaluated']),int(r['valid'])
+        predicted = algebra = None
+        if evaluated and replay is not None:
+            feet = np.array([value('left_rad'),value('right_rad')])
+            predicted = replay.command(tick,capture/5000. if capture>=0 else -1.,value('angle_rad'),value('rate_rad_s'),
+                                       value('yaw_right_rad'),value('encoder_rpm'),feet)
+            regenerated_valid = bool(sink)
+            validity_disagreements += int(regenerated_valid != bool(valid))
+            if valid and regenerated_valid and np.isfinite(value('output_ma')):
+                sensors_errors.append(predicted-value('output_ma'))
+                replay_row = sink[-1]
+                for name, expected in zip(discrete_errors,replay_row[2:6]):
+                    discrete_errors[name] += int(int(expected)!=int(r[name]))
+                for name, expected in zip(term_errors,replay_row[12:26]):
+                    if np.isfinite(value(name)):
+                        term_errors[name].append(float(expected)-value(name))
+            else:
+                predicted = None
+            sink.clear()
+        if valid and evaluated:
+            work = value('target_mj')-value('energy_mj')+sum(value(k) for k in ('loss_mj','correction_mj','foot_mj','yaw_mj'))
+            phase = value('phase_rad')+step_model.FROZEN.lead_s*value('phase_rate_rad_s')
+            unconstrained = .001*work*np.cos(phase)*step_model.CURRENT_LIMIT/(step_model.WORK_ANGLE*step_model.DRIVE_TORQUE)
+            limited = np.clip(unconstrained,-step_model.CURRENT_LIMIT,step_model.CURRENT_LIMIT)
+            room = step_model.RPM_LIMIT-(1. if limited>=0. else -1.)*value('encoder_rpm')
+            algebra = limited*np.clip(room/step_model.TAPER_RPM,0.,1.)
+            err = algebra-value('output_ma')
+            if np.isfinite(err):
+                algebra_errors.append(err)
+        predicted_submitted = None
+        if int(r['submit_called']):
+            # FootAging is advisory and SendFailed is raised only AFTER submission.
+            # All other guard bits veto the command. lround uses ties away from zero.
+            if bits & (1023 & ~((1<<7)|(1<<8))):
+                submitted_checks['guarded_zero'] += 1
+                predicted_submitted = 0
+            elif predicted is not None:
+                predicted_submitted = int(np.copysign(np.floor(abs(predicted)+.5),predicted))
+            if predicted_submitted is None:
+                submitted_checks['replay_unavailable'] += 1
+            else:
+                submitted_checks['compared'] += 1
+                submitted_checks['mismatched'] += int(predicted_submitted != int(r['submitted_ma']))
+        request = int(r['request_sequence'])
+        wrote = measured_ma = read_lag = actual = None
+        if request:
+            matches = [w for w in by_sequence.get(request,[]) if decision-1.e-6 <= w[0] <= seal+1.e-6]
+            if len(matches)==1:
+                wrote, kind, ok, intended = matches[0]
+                status = (kinds[kind] if kind in (3,5) else 'driver_accepted' if ok else 'driver_write_failed')
+                if status=='driver_accepted':
+                    actual = intended
+                    if actual != int(r['submitted_ma']):
+                        status = 'accepted_current_differs'
+                    first_index = np.searchsorted(success,wrote,side='left')
+                    next_index = np.searchsorted(success,wrote,side='right')
+                    until = success[next_index] if next_index<len(success) else seal
+                    # A missing write could have replaced the accepted current before readback.
+                    j = np.searchsorted(measured_t,wrote+offset,side='left')
+                    if (not block['write_dropped'] and next_index-first_index==1 and
+                            j<len(measured_t) and measured_t[j]<until+offset):
+                        measured_ma = float(measured[j,0])
+                        read_lag = 1000.*(measured_t[j]-wrote-offset)
+            else:
+                status = 'ambiguous_sequence' if len(matches)>1 else 'no_result_in_retained_writes'
+        elif int(r['submit_called']):
+            status = 'no_new_sequence' if int(r['submit_ok']) else 'submission_declined'
+        else:
+            status = 'not_submitted'
+        accept_counts[status] = accept_counts.get(status,0)+1
+        # Preserve exact double sensor inputs even when clipping masks their errors in the output.
+        stored = [float(r[name]) if r.get(name) not in ('',None) else None for name in STEP_ENERGY_FIELDS[:20]]
+        stored += [int(r[name]) for name in STEP_ENERGY_FIELDS[20:]]
+        lag = 1000.*(wrote-decision) if wrote is not None else None
+        derived = [predicted,algebra,lag,measured_ma,read_lag]
+        derived = [round(float(v),6) if v is not None and np.isfinite(v) else None for v in derived]
+        inspected.append(stored + [status,actual,predicted_submitted] + derived)
+    def errors(a):
+        return dict(count=len(a),max_abs_ma=q(abs(np.asarray(a)),100),p95_abs_ma=q(abs(np.asarray(a)),95),
+                    above_0_03_ma=int(np.count_nonzero(abs(np.asarray(a))>.03)))
+    ticks = np.array([int(r['tick']) for r in decisions],dtype=np.int64)
+    diff = np.diff(ticks)
+    scheduling = np.array([int(r['decision_us']) for r in decisions])-ticks*block.get('period_us',5000)
+    for check in image_checks.values():
+        for name in ('capture_disagreement_us','angle_disagreement_deg'):
+            values=check[name]
+            check[name]=dict(count=len(values),median=q(values),max=q(values,100))
+    result.update(pc_step_energy_internal_state='recorded policy decisions' if flags['valid'] else 'declared; no valid control decision was recorded',
+                  recorded_decisions='binary StepEnergy audit from this recording',
+                  decision_rows=len(decisions),write_rows=len(writes), flag_bits=list(STEP_ENERGY_FLAG_NAMES),
+                  flags=flags,write_outcomes=write_counts,
+                  independent_camera_frame_check=image_checks,
+                  tick_timing=dict(first_tick=int(ticks[0]) if len(ticks) else None,last_tick=int(ticks[-1]) if len(ticks) else None,
+                                   internal_missing_ticks=int(np.maximum(0,diff-1).sum()),duplicate_or_out_of_order=int((diff<=0).sum()),
+                                   decision_after_slot_us_median=q(scheduling),decision_after_slot_us_p95=q(scheduling,95)),
+                  command_outcomes=accept_counts,validity_disagreements=validity_disagreements,
+                  integer_submission_replay=submitted_checks,
+                  sensor_replay=errors(sensors_errors),work_reconstruction=errors(algebra_errors),
+                  replay_discrete_disagreements=discrete_errors,
+                  replay_term_errors={k:dict(count=len(v),max_abs=max(map(abs,v)) if v else None) for k,v in term_errors.items()},
+                  decision_columns=list(STEP_ENERGY_FIELDS)+['write_outcome','driver_accepted_ma','sensor_replay_submitted_ma','sensor_replay_ma',
+                                    'reconstructed_from_work_ma','write_latency_ms','first_fresh_readback_ma','readback_after_write_ms'],
+                  decisions=inspected, driver_write_columns=list(STEP_ENERGY_WRITE_FIELDS),
+                  driver_writes=[[int(w[n]) for n in STEP_ENERGY_WRITE_FIELDS] for w in writes],
+                  signals=dict(output_ma='Signed policy output before hardware submission. Only meaningful for evaluated, valid decisions.',
+                               submitted_ma='Integer command offered to the motor interface when submit_called.',
+                               applied_ma='Last driver-accepted current snapshot taken before this decision.',
+                               first_fresh_readback_ma='First independent fresh motor reading after this accepted write and before its next successful replacement or sealing. Missing associations remain null.'))
+    return result
+
+
 def diagnose(folder, cad, integrity, floor_track=None, floor_anchors=None):
-    header, meta, rows, epoch, origin = clock_and_rows(folder)
+    driver_readbacks = {}
+    header, meta, rows, epoch, origin = clock_and_rows(folder,driver_readbacks)
+    # Driver outcomes continue into END_SYNC. The mechanical summaries below use RUN samples.
+    io = dict(readback=series({relative_ms(t,epoch)*.001:v for t,v in driver_readbacks.items()},1))
+    if not rows:
+        return dict(run_start_us=header['run_start_us'], integrity=integrity, observation_status=origin,
+                    floor_observation=dict(status='unobserved',reason='no onboard measurement samples for synchronization'),
+                    controller_observation=step_observation(folder,meta,io,epoch,header['run_id']))
     raw, latency = streams(rows, meta, epoch)
     duration = max(int(r['t_test_ms']) for r in rows)/1000.
     grid = np.arange(int(np.floor(duration/DT))+1)*DT
@@ -353,9 +574,7 @@ def diagnose(folder, cad, integrity, floor_track=None, floor_anchors=None):
                                     gyro_heading=(times,heading[:,0]) if len(times)>=2 else None)
     return dict(run_id=header['run_id'], run_start_us=header['run_start_us'], firmware=meta.get('diagnostic_build_id'),
                 format=header['format_version'], integrity=integrity, clock_origin=origin, terminal=meta.get('terminal_state'),
-                controller_observation=dict(recorded_firmware=meta.get('diagnostic_build_id'),
-                    recorded_decisions='walking_energy archive from this exact firmware' if 'records' in e else 'unavailable',
-                    pc_step_energy_internal_state='unavailable: this RWLOG schema provides no identified per-tick phase, side loss correction, or limiter trace for the experimental PC StepEnergy law; these values are not imputed'),
+                controller_observation=step_observation(folder,meta,io,epoch,header['run_id']),
                 camera=dict(clock_by_foot=periodic_camera_clock(meta,header['run_id']),
                             record_to_control_ms={'median':q(latency),'p95':q(latency,95),'max':q(latency,100),'count':len(latency)},
                             prestart_valid_frames=len(pre), aligned_camera_zero_deg=[q(pre[:,i]) for i in range(2)],

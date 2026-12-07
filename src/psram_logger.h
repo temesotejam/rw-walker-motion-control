@@ -6,6 +6,7 @@
 #include <math.h>
 
 #include "log_types.h"
+#include "step_energy_log.h"
 #include "solver_audit.h"
 #include "upright_reference.h"
 #include "models/lateral_cg_energy.h"
@@ -690,6 +691,12 @@ class PsramLogger {
   bool downloading() const { return downloading_; }
 
   bool addSample(const LogSample& row);
+  bool beginStepEnergyAudit(uint32_t epoch_boot_us, int start_sign, double initial_left_rad, double initial_right_rad);
+  void recordStepEnergy(const step_energy::Sensors& sensors, const step_energy::Decision& decision,
+                        const step_energy_log::Io& io) { step_archive_.add(step_energy_log::encode(sensors,decision,io)); }
+  void recordStepEnergyWrite(uint32_t request_boot_us, const step_energy_log::Write& result);
+  const uint8_t* stepEnergyDecisionBytes() const { return step_archive_.rows; }
+  const uint8_t* stepEnergyWriteBytes() const { return step_archive_.writes; }
 
   size_t sampleCount() const { return sample_count_; }
   size_t sampleCapacity() const { return sample_capacity_; }
@@ -703,7 +710,7 @@ class PsramLogger {
   size_t psramFree() const;
 
   // The control owner seals only after terminal events have been committed.
-  void seal() { sealed_ = true; last_measurement_done_ = true; }
+  void seal();
   bool sealed() const { return sealed_; }
   const uint8_t* sampleBytes() const { return reinterpret_cast<const uint8_t*>(samples_); }
 #if defined(FOOT_LOW_LATENCY_V20) && FOOT_LOW_LATENCY_V20
@@ -738,6 +745,11 @@ private:
   EventStorage* events_ = nullptr;
   bool sealed_ = true;
   LogSample* samples_ = nullptr;
+  step_energy_log::Archive step_archive_;
+#if defined(ARDUINO_ARCH_ESP32) && WALKING_STEP_ENERGY
+  mutable portMUX_TYPE step_write_mux_ = portMUX_INITIALIZER_UNLOCKED;
+#endif
+  void resetStepArchive();
   size_t sample_capacity_ = 0;
   size_t sample_count_ = 0;
   uint16_t current_run_id_ = 0;

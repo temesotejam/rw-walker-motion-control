@@ -4,7 +4,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
+#include <atomic>
 #include "timing_deadline.h"
+#include "step_energy_log.h"
 
 struct RollerTelemetry {
   timing_deadline::Counter pulse_current_read_work, pulse_current_intervals;
@@ -70,8 +72,12 @@ public:
   void update();
 
   // Control-core API: queue a desired current; no Roller I2C is performed here.
-  bool setCurrentMa(int16_t current_mA);
-  bool stop();
+  bool setCurrentMa(int16_t current_mA, uint32_t* queued_sequence=nullptr);
+  bool setStepEnergyCurrentMa(int16_t current_mA, uint32_t* queued_sequence);
+  bool stop(uint32_t* queued_sequence=nullptr);
+  using WriteObserver=void (*)(void*,uint32_t,const step_energy_log::Write&);
+  // Set once at boot, before the I/O task starts.
+  void setStepWriteObserver(void* context, WriteObserver observer) { observer_context_=context; write_observer_=observer; }
 
   RollerTelemetry telemetrySnapshot() const;
   uint32_t currentAgeUs(uint32_t now_us) const;
@@ -83,12 +89,16 @@ private:
     int16_t current_mA = 0;
     uint32_t requested_us = 0;
     uint32_t sequence = 0;
+    bool leased = false;
   };
+  bool queueCurrent(int16_t ma, uint32_t* sequence, bool leased, bool force);
+  void discardPending(bool audit);
+  void observeWrite(uint32_t requested, uint32_t finished, uint32_t sequence, int16_t ma, bool ok, uint8_t kind);
 
   static void ioTaskEntry(void* arg);
   void ioTaskLoop();
   bool initializeIoOwner();
-  bool applyCurrentMa(const RollerCommand& cmd);
+  bool applyCurrentMa(const RollerCommand& cmd, uint8_t kind=step_energy_log::CurrentWrite);
   void publishTelemetry();
 
   bool writeU8(uint8_t reg, uint8_t value);
@@ -118,7 +128,11 @@ private:
   volatile int16_t requested_current_mA_ = 0;
   uint32_t io_init_attempt_count_ = 0;
   uint32_t io_recovery_count_ = 0;
-  uint32_t command_sequence_ = 0;
+  std::atomic<uint32_t> command_sequence_{0}, lease_renewed_us_{0};
+  std::atomic<bool> lease_resend_{false}, lease_enabled_{false};
+  bool applied_leased_=false, step_mode_output_verified_=false, lease_zero_latched_=false;
+  void* observer_context_=nullptr;
+  WriteObserver write_observer_=nullptr;
 
   uint32_t last_read_due_us_ = 0;
   uint32_t last_fast_current_due_us_ = 0;

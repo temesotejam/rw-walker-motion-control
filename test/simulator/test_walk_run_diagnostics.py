@@ -1,10 +1,16 @@
 import importlib.util
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
+import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 
 has_physics = all(importlib.util.find_spec(lib) is not None for lib in ('mujoco', 'numpy'))
@@ -13,10 +19,172 @@ if has_physics:
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'analysis/simulator'))
     import walk_run_diagnostics as diag
+    import convert_rwlog_to_csv as converter
+
+
+def write_decision_log(path, block, decisions, writes):
+    """Construct a v56 transport independently of the decoder's extension struct constants."""
+    metadata = json.dumps({'diagnostic_build_id':'PC fixture','step_energy_audit':block}).encode()
+    sample = bytes(struct.calcsize(converter.SAMPLE_FORMAT_V56))
+    driver_data = b''.join(struct.pack('<IIhBB', *w) for w in writes)
+    decision_data = (decisions if isinstance(decisions, bytes) else
+                     b''.join(struct.pack('<6d14fIIiIIIIIhhHbb', *d) for d in decisions))
+    hsize = struct.calcsize(converter.HEADER_FORMAT)
+    samples = hsize + len(metadata)
+    summaries = samples + len(sample)
+    events = summaries + len(driver_data)
+    end = events + len(decision_data)
+    h = dict(magic=b'RWLOG01\0',format_version=56,header_size=hsize,run_id=2,run_start_us=block['epoch_boot_us'],
+             metadata_json_size=len(metadata),sample_count=1,log_sample_size=len(sample),summary_count=len(writes),
+             event_count=len(decision_data)//144,event_row_size=144,summary_row_size=12,flags=1,samples_offset=samples,
+             summaries_offset=summaries,events_offset=events,crc_offset=end)
+    data = struct.pack(converter.HEADER_FORMAT,*(h.get(k,0) for k in converter.HEADER_FIELDS))+metadata+sample+driver_data+decision_data
+    path.write_bytes(data+struct.pack('<I',zlib.crc32(data)))
+
+
+def build_wire_probe(folder):
+    source = folder/'wire.cpp'
+    source.write_text(r'''
+#include "step_energy_log.h"
+#include <fstream>
+#include <iostream>
+int main(int argc,char** argv) {
+    if(argc!=2) return 2;
+    std::ofstream out(argv[1],std::ios::binary);
+    int sign; double left,right;
+    if(!(std::cin>>sign>>left>>right)) return 3;
+    step_energy::Policy policy;
+    policy.reset(sign);
+    policy.setAlignedFeet(left,right);
+    step_energy::Sensors s{};
+    step_energy_log::Io io{};
+    while(std::cin>>s.tick>>s.capture_us>>s.angle_rad>>s.rate_rad_s>>s.yaw_right_rad
+          >>s.encoder_rpm>>s.left_rad>>s.right_rad>>io.left_sequence>>io.right_sequence) {
+        io.evaluated=true;
+        io.decision_us=s.tick*5000;
+        auto d=policy.step(s);
+        io.submit_called=io.submit_ok=true;  // Simulated queue. No driver result is fabricated.
+        io.submitted_ma=static_cast<int16_t>(std::lround(d.output_ma));
+        io.request_sequence=s.tick+1;
+        auto row=step_energy_log::encode(s,d,io);
+        out.write(reinterpret_cast<const char*>(&row),sizeof(row));
+    }
+    return out && std::cin.eof()?0:4;
+}''',encoding='utf8')
+    binary = folder/'wire.exe'
+    subprocess.run(['g++','-std=c++17','-O2','-I',str(Path(__file__).resolve().parents[2]/'src'),
+                    str(source),'-o',str(binary)],check=True)
+    return binary
 
 
 @unittest.skipUnless(has_physics, 'install optional simulator dependencies')
 class WalkRunDiagnosticsTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
+    def test_actual_firmware_record_layout_and_decisions(self):
+        tests = '1 0.01012345678912345 -.012\n0 -1 .0003 .2 0 0 .01012345678912345 -.012 0 0\n4 5137 .033 .8 .001 521.22 .019 -.017 2 2\n'
+        block = dict(revision=1,policy='step_energy_frozen_v1',available=True,start_sign=1,period_us=5000,
+                     initial_left_rad=.01012345678912345,initial_right_rad=-.012,epoch_boot_us=321000,seal_boot_us=420000,
+                     count=2,dropped=0,capacity=6000,write_count=0,write_dropped=0,write_capacity=6064)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            payload = folder/'rows.bin'
+            subprocess.run([str(build_wire_probe(folder)),str(payload)],input=tests,text=True,check=True)
+            self.assertEqual(payload.stat().st_size,288)
+            source = folder/'fixture.rwlog'
+            write_decision_log(source,block,payload.read_bytes(),[])
+            with redirect_stdout(io.StringIO()):
+                converter.convert(source,folder)
+            archive = diag.step_observation(folder,{'step_energy_audit':block},dict(readback=diag.series({},1)),321000)
+            self.assertEqual(archive['tick_timing']['internal_missing_ticks'],3)
+            self.assertEqual(archive['decisions'][0][archive['decision_columns'].index('left_rad')],.01012345678912345)
+            self.assertEqual(archive['replay_discrete_disagreements']['input_side'],0)
+            self.assertEqual(archive['sensor_replay']['count'],2)
+            self.assertLess(archive['sensor_replay']['max_abs_ma'],.001)
+            self.assertEqual(archive['command_outcomes'],{'no_result_in_retained_writes':2})
+            self.assertEqual(archive['integer_submission_replay']['compared'],2)
+            self.assertEqual(archive['integer_submission_replay']['mismatched'],0)
+
+    def test_new_policy_trace_and_asynchronous_io_are_separate(self):
+        model = diag.step_model
+        sink = []
+        policy = model.StepEnergy(model.FROZEN,-1,sink.append)
+        policy.set_aligned_feet(.015,-.02)
+        epoch = 2**32-12000
+        stamp = lambda us:(epoch+us) % 2**32
+        decisions = []
+        for i,(tick,request) in enumerate(((0,11),(1,0),(5,12),(6,13),(7,14),(8,15),(9,16),(9,0),(10,0),(12,0))):
+            capture = -1 if not i else (tick//3)*15000+237
+            sensors = (.009*i,.42-.08*i,.07*i,400.+16*i,.015+.01*i,-.02-.01*i)
+            if i==8:
+                sensors = (float('nan'),*sensors[1:])
+            current = policy.command(tick, capture/5000. if capture>=0 else -1., *sensors[:4], np.array(sensors[4:]))
+            row = sink.pop() if sink else None
+            guard = (16 if i==1 else 256 if i==6 else 64 if not row else 0)
+            bits = guard|(1<<10)|(bool(row)<<11)|(bool(row and row[4])<<12)|(bool(row and row[5])<<13)|(1<<14)|(bool(row)<<15)
+            decisions.append((*sensors,*(row[12:] if row else (0.,)*14), tick,tick*5000+10,capture,
+                              20+i,30+i,request,5,stamp(0),0 if i==1 else round(current),-20,bits,row[2] if row else 0,row[3] if row else 0))
+        target_current = decisions[0][-5]
+        writes = [(11,stamp(2300),target_current,1,6),(12,stamp(25100),0,0,1),(13,stamp(30100),0,0,3),
+                  (14,stamp(35100),0,0,5),(90,stamp(37000),0,1,4),(91,stamp(43000),0,1,2)]
+        block = dict(revision=1,policy='step_energy_frozen_v1',available=True,start_sign=-1,period_us=5000,
+                     initial_left_rad=.015,initial_right_rad=-.02,epoch_boot_us=epoch,seal_boot_us=stamp(65000),
+                     count=len(decisions),dropped=0,capacity=6000,write_count=len(writes),write_dropped=0,write_capacity=6064)
+        raw = dict(readback=(np.array([.001,.004,.038]),np.array([[2.],[17.],[0.]])))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root/'fixture.rwlog'
+            write_decision_log(path,block,decisions,writes)
+            with redirect_stdout(io.StringIO()):
+                converter.convert(path,root)
+            meta = json.loads((root/'metadata.json').read_text())
+            meta['foot_frames']=[dict(run_id=1,sequence=21,frame_us=stamp(237),frame_valid=True,timestamp_valid=True,
+                                      left_valid=True,right_valid=True,left_deg=.025/diag.RAD,right_deg=-.03/diag.RAD)]
+            (root/'timeseries.csv').write_text('state_id,roller_current_valid,roller_current_sample_time_us,roller_actual_current_mA\n'
+                                              f'4,1,{stamp(4000)},17\n')
+            stopped = diag.diagnose(root,root/'none','verified')
+            self.assertEqual(stopped['observation_status'],'no measurement-state samples')
+            end = stopped['controller_observation']
+            self.assertEqual(end['decisions'][0][end['decision_columns'].index('first_fresh_readback_ma')],17.)
+            archive = diag.step_observation(root,meta,raw,epoch)
+            json.dumps(archive,allow_nan=False)
+            decoded = [dict(zip(archive['decision_columns'],r)) for r in archive['decisions']]
+            self.assertEqual([d['write_outcome'] for d in decoded],['driver_accepted','no_new_sequence','driver_write_failed',
+                       'expired_before_write','cancelled_before_write','no_result_in_retained_writes','no_result_in_retained_writes',
+                       'submission_declined','submission_declined','no_new_sequence'])
+            self.assertEqual(decoded[0]['driver_accepted_ma'],target_current)
+            self.assertEqual(decoded[0]['applied_ma'],-20)
+            self.assertEqual(decoded[0]['first_fresh_readback_ma'],17.)
+            self.assertAlmostEqual(decoded[0]['readback_after_write_ms'],1.7)
+            self.assertEqual(decoded[0]['capture_us'],-1)
+            self.assertEqual(decoded[0]['left_rad'],.015)
+            self.assertEqual(archive['sensor_replay']['count'],8)
+            self.assertEqual(archive['integer_submission_replay'],dict(compared=10,mismatched=0,guarded_zero=3,replay_unavailable=0))
+            self.assertIsNone(decoded[8]['angle_rad'])
+            self.assertIsNone(decoded[8]['sensor_replay_ma'])
+            self.assertEqual(decoded[8]['sensor_replay_submitted_ma'],0)
+            self.assertAlmostEqual(decoded[9]['sensor_replay_ma'],decoded[9]['output_ma'],places=3)
+            self.assertEqual(archive['independent_camera_frame_check']['left']['matched'],1)
+            self.assertEqual(archive['independent_camera_frame_check']['left']['angle_disagreement_deg']['max'],0.)
+            self.assertEqual(archive['independent_camera_frame_check']['right']['matched'],0)
+            self.assertEqual(archive['validity_disagreements'],0)
+            self.assertEqual(sum(archive['replay_discrete_disagreements'].values()),0)
+            self.assertLess(archive['sensor_replay']['max_abs_ma'],.001)
+            self.assertLess(archive['work_reconstruction']['max_abs_ma'],.001)
+            self.assertEqual(archive['driver_writes'][-1],list(writes[-1]))
+            self.assertNotIn('decisions', diag.step_observation(root,{'diagnostic_build_id':'step_energy_frozen_v1'},raw,epoch))
+            block['write_dropped']=1
+            unreliable = diag.step_observation(root,{'step_energy_audit':block},raw,epoch)
+            self.assertIsNone(unreliable['decisions'][0][unreliable['decision_columns'].index('first_fresh_readback_ma')])
+            block['count'] += 1
+            write_decision_log(path,block,decisions,writes)
+            with self.assertRaisesRegex(ValueError,'count'):
+                converter.convert(path,root)
+            damaged = bytearray(path.read_bytes())
+            damaged[-19] ^= 0x10
+            path.write_bytes(damaged)
+            with self.assertRaisesRegex(ValueError,'CRC'):
+                converter.convert(path,root)
+
     def test_sensor_gap_and_exact_frame(self):
         t = np.array([.01,.02,.20])
         result = diag.interpolate(t, np.vstack([1.,2.,3.]), np.array([0.,.015,.11,.20,.21]),.025)

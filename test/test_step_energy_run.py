@@ -1,0 +1,281 @@
+"""Run the production step-energy runner and its enclosing run/stop dispatch on a host clock."""
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+MOCK = r'''#pragma once
+#include "step_energy_log.h"
+#include "gait_turn_observer.h"
+#include <cassert>
+#include <string>
+#include <vector>
+extern uint64_t clock_us;
+inline uint32_t millis() { return uint32_t(clock_us/1000U); }
+namespace Config {
+constexpr uint32_t WHEEL_SPEED_READ_PERIOD_US=10000;
+constexpr uint32_t ENERGY_CONTROL_V0_DURATION_MS=30000,Q_IDENT_DURATION_MS=30000,PASSIVE_CAPTURE_DURATION_MS=30000;
+struct LedSyncStep { bool led_on; };
+constexpr LedSyncStep START_SYNC_PATTERN[]={{false}};
+constexpr LedSyncStep END_SYNC_PATTERN[]={{true}};
+constexpr int START_SYNC_PATTERN_STEP_COUNT=1,END_SYNC_PATTERN_STEP_COUNT=1;
+}
+enum class ExperimentState { START_SYNC, RUNNING_BATCH_SWEEP, TRIAL_REST, END_SYNC, FINISHED, ESTOP };
+enum class EnergyControlAutonomousPhase { WAITING, ENERGY_CONTROL };
+struct RollerTelemetry {
+    bool speed_valid=true, io_task_ready=true, roller_ok=true;
+    uint32_t speed_sample_time_us=0, applied_command_sequence=0, applied_command_time_us=0;
+    int error_raw=0, actual_current_mA=0, applied_current_mA=0;
+    float speed_rpm=0;
+};
+struct FakeRoller {
+    RollerTelemetry fb;
+    bool accept=true;
+    int current=0, stops=0;
+    uint32_t seq=0;
+    bool setStepEnergyCurrentMa(int16_t ma,uint32_t* id) {
+        if (!accept) return false;
+        *id=++seq; current=ma; return true;
+    }
+    void stop() { current=0; ++stops; }
+    RollerTelemetry telemetrySnapshot() const { return fb; }
+};
+struct FakeLogger {
+    bool allocate=true, done=false;
+    int start_ma=300, sign=0, starts=0;
+    double left=NAN, right=NAN;
+    std::vector<step_energy_log::Row> rows;
+    int startKickMotorCommandMa() const { return start_ma; }
+    bool beginStepEnergyAudit(uint32_t,int s,double l,double r) { ++starts; sign=s; left=l;right=r;return allocate; }
+    void recordStepEnergy(const step_energy::Sensors& s,const step_energy::Decision& d,const step_energy_log::Io& io) {
+        rows.push_back(step_energy_log::encode(s,d,io));
+    }
+    void markMeasurementDone() { done=true; }
+};
+struct Frame {
+    unsigned run_id=1, sequence=1;
+    bool timestamp_valid=true, frame_valid=true, zero_ready=true, left_detected=true, right_detected=true,
+         left_range_ok=true, right_range_ok=true;
+    uint64_t image_us=0,received_us=0;
+    float left_deg=.6f,right_deg=-.9f;
+};
+struct RunnerStatus {
+    struct { bool gyro_valid=true; float yaw_deg=17; } steering;
+    struct { bool valid=true; uint32_t sample_us=0; } mekf_attitude;
+    uint32_t run_id=1, trial_duration_ms=30000, trial_elapsed_ms=0, measure_elapsed_ms=0, remaining_ms=30000,
+             body_rate_sample_time_us=0, pulse_id=0, sync_event_id=0;
+    float physical_roll_rate_dps=0;
+    bool pulse_active=false, running=true, emergency_stop=false;
+    int motor_cmd_mA=0, pulse_direction=0, roller_actual_current_mA=0;
+    int trial_index=0,trial_count=0,current_mA_setting=0,pulse_width_ms_setting=0,input_interval_ms=0;
+    ExperimentState state=ExperimentState::START_SYNC;
+    std::string last_error;
+};
+struct ExperimentRunner {
+    FakeRoller real_roller; FakeRoller* roller_=&real_roller;
+    FakeLogger real_logger; FakeLogger* logger_=&real_logger;
+    struct FakeImu { bool ok=true; bool acquisitionHealthy() const { return ok; } } real_imu;
+    FakeImu* imu_=&real_imu;
+    struct {
+        gait_turn::AlignedStart pose;
+        std::vector<int> sides;
+        std::vector<uint32_t> times;
+        const gait_turn::AlignedStart& alignedStart() const { return pose; }
+        void peak(int side,uint32_t time_ms,float) { sides.push_back(side); times.push_back(time_ms); }
+    } gait_turn_run_;
+    struct { void cancel(const char*){} } upright_reference_capture_;
+    struct { void completed(uint32_t){} } walking_restart_;
+    step_energy::Policy step_energy_policy_;
+    uint64_t step_energy_epoch_us_=0;
+    uint32_t step_energy_previous_slot_=UINT32_MAX,step_foot_sequence_=0, last_pulse_end_ms_=0;
+    int32_t step_foot_capture_us_=-1;
+    int8_t step_turn_side_=0;
+    bool step_saw_outward_=false, step_reported_peak_=false;
+    void observeStepEnergyTurn(int8_t,double,double,uint32_t);
+    double step_left_rad_=NAN,step_right_rad_=NAN,step_yaw_zero_deg_=NAN;
+    float raw_mekf_pitch_abs_deg_=0;
+    RunnerStatus status_; Frame walking_return_frame_;
+    EnergyControlAutonomousPhase energy_control_autonomous_phase_=EnergyControlAutonomousPhase::WAITING;
+    bool energy_control_autonomous_pulse_authorized_=false, energy_control_v0_pulse_authorized_=false, q_ident_pulse_authorized_=false;
+    bool passive_capture_mode_=false,q_ident_mode_=false,energy_control_v0_mode_=false,energy_control_autonomous_mode_=true;
+    bool fore_aft=true,led=false,start_ready=false,end_ready=false,single_trial_mode_=true;
+    int selected_trial_index_=0,walking_energy_stop_reason_=0;
+    uint32_t active_pulse_start_ms_=0;
+    uint32_t run_start_ms_=0,trial_start_ms_=0,sync_led_until_ms_=0,sync_step_start_ms_=0,sync_step_=0;
+    uint32_t measurementTotalDurationMs() const { return status_.trial_duration_ms; }
+    bool walkingForeAftAllowsOutput() const { return fore_aft; }
+    bool stepEnergyWalking() const { return true; }
+    void beginStepEnergyWalking(); void updateStepEnergyWalking(const RollerTelemetry&);
+    void updateDispatch(); void finishRun(); void stopMotor(); void requestEmergencyStop(const char*);
+    void beginEndSync(uint32_t); void updateEndSync(uint32_t);
+    void setSyncLed(bool a) { led=a; } void logSampleNow() {} void logSampleIfDue() {} void updateMidSyncLed(uint32_t) {}
+    bool updateSyncPattern(uint32_t,const Config::LedSyncStep*,int) { return status_.state==ExperimentState::START_SYNC ? start_ready : end_ready; }
+    void updateStartSync(uint32_t); void beginMeasurementRun();
+    void beginEnergyControlAutonomousStartKick(uint32_t) { assert(false); } void beginTrial(int) { assert(false); }
+    void finishWalkingEnergyPulse(uint32_t,uint8_t) {}
+    void updateEnergyControlAutonomousPulse(uint32_t) { assert(false); } void updateEnergyControlV0Pulse(uint32_t) { assert(false); }
+    void updateQIdentPulse(uint32_t) { assert(false); } void updateInputPulse(uint32_t) { assert(false); }
+    void finishTrial(uint32_t) { assert(false); } void updateTrialRest(uint32_t) { assert(false); }
+};
+'''
+
+CASES = r'''#include "experiment_runner.h"
+#include <iostream>
+uint64_t clock_us=0;
+int64_t esp_timer_get_time() { return static_cast<int64_t>(clock_us); }
+struct Trial {
+    ExperimentRunner r;
+    uint64_t origin;
+    explicit Trial(int sign=1,uint64_t start=2000000):origin(start) {
+        clock_us=start;
+        for(int i=0;i<5;++i) {
+            auto stamp=start-130000+i*25000; r.gait_turn_run_.pose.observe(start-150000,stamp,stamp+800,true,.6f,-.9f);
+        }
+        assert(r.gait_turn_run_.pose.valid());
+        r.real_logger.start_ma=sign*300;
+    }
+    void arm() {
+        r.start_ready=true; r.updateDispatch();
+    }
+    void sensors(uint32_t t) {
+        clock_us=origin+t;
+        r.status_.mekf_attitude.sample_us=r.status_.body_rate_sample_time_us=static_cast<uint32_t>(clock_us);
+        r.real_roller.fb.speed_sample_time_us=static_cast<uint32_t>(clock_us);
+    }
+    void frame(unsigned seq,uint32_t t) {
+        r.walking_return_frame_=Frame{}; r.walking_return_frame_.sequence=seq;
+        r.walking_return_frame_.image_us=r.walking_return_frame_.received_us=origin+t;
+    }
+    const step_energy_log::Row& run(uint32_t t) { sensors(t); r.updateDispatch(); return r.real_logger.rows.back(); }
+};
+bool has(const step_energy_log::Row& row,unsigned mask) { return (row.bits&mask)==mask; }
+bool near(double x,double y) { return std::abs(x-y)<1e-7; }
+void startup_and_camera() {
+    Trial t; auto& r=t.r; t.frame(1,0); r.updateDispatch(); assert(r.real_logger.rows.empty() && r.real_roller.current==0);
+    t.arm(); assert(r.real_logger.starts==1 && r.real_logger.sign==1 && near(r.real_logger.left,.6*step_energy::kRad));
+    r.walking_return_frame_.image_us=t.origin-1;
+    auto empty=t.run(0); assert(has(empty,1) && !has(empty,1u<<10) && empty.submitted_ma==0);
+    t.run(3000); assert(r.real_logger.rows.size()==1);
+    t.frame(10,5000); auto first=t.run(5000);
+    assert(first.left_sequence==10 && first.right_sequence==10 && first.capture_us==5000 && first.submitted_ma>0);
+    assert((first.bits&1023)==0 && has(first,(1u<<10)|(1u<<11)|(1u<<14)|(1u<<15)));
+    assert(first.submitted_ma==std::lround(first.output_ma) && first.request_sequence==r.real_roller.seq);
+    r.real_roller.fb.applied_command_sequence=first.request_sequence; r.real_roller.fb.applied_current_mA=first.submitted_ma;
+    r.real_roller.fb.applied_command_time_us=uint32_t(t.origin+5000);
+    t.frame(11,10000); r.walking_return_frame_.left_deg=13.; r.walking_return_frame_.right_detected=false;
+    auto held=t.run(10000); assert(held.capture_us==5000 && held.left_sequence==10 && held.left_rad==first.left_rad);
+    assert(held.applied_sequence==first.request_sequence && held.applied_ma==first.submitted_ma);
+    t.frame(12,15000); r.walking_return_frame_.run_id=2; assert(t.run(15000).left_sequence==10);
+    t.frame(13,20000); r.walking_return_frame_.received_us=t.origin+31000; assert(t.run(20000).left_sequence==10);
+    t.frame(14,15000); r.walking_return_frame_.zero_ready=false; assert(t.run(25000).left_sequence==10);
+    assert(!has(t.run(80000),256));  // Last frame is exactly 75 ms old.
+    auto aging=t.run(85000); assert(has(aging,256|(1u<<10)) && !has(aging,512));
+    auto last=t.run(255000); assert(has(last,256|(1u<<10)) && !has(last,512));
+    auto expired=t.run(260000); assert(has(expired,256|512) && !has(expired,1u<<10) && expired.submitted_ma==0);
+    t.frame(19,275000); r.status_.steering.yaw_deg=20; auto back=t.run(280000);
+    assert((back.bits&1023)==0 && back.left_sequence==19 && back.right_sequence==19 && back.submitted_ma!=0);
+    assert(near(back.yaw_right_rad,-3*step_energy::kRad));
+    const double coast=std::fmod(last.phase_rad+(back.tick-last.tick)*.005*last.phase_rate_rad_s,2*step_energy::kPi);
+    assert(std::abs(back.phase_rad-coast)<2e-6);  // No synthetic commands in missed or expired slots.
+    assert(r.real_logger.rows.size()==11);
+}
+void guards_and_stop() {
+    Trial t; auto& r=t.r; t.arm(); t.frame(1,0); assert(t.run(0).submitted_ma>0);
+    r.real_roller.fb.speed_valid=false; auto wheel=t.run(5000); assert(has(wheel,8) && !has(wheel,1u<<10) && wheel.submitted_ma==0);
+    r.real_roller.fb.speed_valid=true; t.sensors(10000); r.real_roller.fb.speed_sample_time_us-=50000; r.updateDispatch(); assert(!has(r.real_logger.rows.back(),8));
+    t.sensors(15000); r.real_roller.fb.speed_sample_time_us-=50001; r.updateDispatch(); assert(has(r.real_logger.rows.back(),8));
+    r.real_imu.ok=false; auto imu=t.run(20000); assert(has(imu,2) && imu.submitted_ma==0); r.real_imu.ok=true;
+    t.sensors(25000); r.status_.body_rate_sample_time_us-=10001; r.updateDispatch(); assert(has(r.real_logger.rows.back(),2));
+    r.status_.steering.gyro_valid=false; auto heading=t.run(30000); assert(has(heading,4) && heading.submitted_ma==0);
+    r.status_.steering.gyro_valid=true; r.fore_aft=false; auto guard=t.run(35000);
+    assert(has(guard,16|(1u<<10)) && guard.submitted_ma==0 && !r.status_.pulse_active);
+    r.fore_aft=true; r.real_roller.fb.error_raw=1; auto device=t.run(40000); assert(has(device,32) && device.submitted_ma==0);
+    r.real_roller.fb.error_raw=0; r.real_roller.fb.speed_rpm=NAN; auto bad=t.run(45000);
+    // Policy was called (bit 10) and rejected the non-finite input (bit 11 clear).
+    assert(has(bad,64|(1u<<10)) && !has(bad,1u<<11) && bad.submitted_ma==0); r.real_roller.fb.speed_rpm=0;
+    assert(t.run(50000).submitted_ma!=0);
+    r.real_roller.accept=false; auto failed=t.run(55000); assert(has(failed,128|(1u<<14)) && !has(failed,1u<<15));
+    assert(r.status_.state==ExperimentState::ESTOP && r.status_.last_error=="step_energy_current_queue_failed");
+    assert(r.real_roller.current==0 && !r.status_.pulse_active && !r.energy_control_autonomous_pulse_authorized_ && r.real_logger.done);
+    auto count=r.real_logger.rows.size(); r.real_roller.accept=true; t.run(65000); assert(r.real_logger.rows.size()==count);
+    Trial broken; broken.r.real_logger.allocate=false; broken.arm();
+    assert(broken.r.status_.state==ExperimentState::ESTOP && broken.r.real_roller.current==0 && broken.r.real_logger.rows.empty());
+}
+void duration_and_reverse() {
+    for(int sign:{1,-1}) {
+        Trial t(sign, uint64_t(UINT32_MAX)-15000); auto& r=t.r; t.arm();
+        for(unsigned tick=0;tick<6000;++tick) {
+            if(tick%5==0)t.frame(1+tick/5,5000*tick);
+            auto row=t.run(5000*tick); assert(row.tick==tick && (row.bits&1023)==0);
+            if(!tick)assert((row.submitted_ma>0?1:-1)==sign);
+        }
+        assert(r.real_logger.rows.size()==6000 && r.real_roller.seq==6000 && r.real_roller.current!=0);
+        t.run(30000000); assert(r.status_.state==ExperimentState::END_SYNC && r.real_roller.current==0);
+        assert(!r.status_.pulse_active && !r.energy_control_autonomous_pulse_authorized_ && r.real_logger.rows.size()==6000);
+        r.end_ready=true; t.run(30100000); assert(r.status_.state==ExperimentState::FINISHED && r.real_logger.done);
+        t.run(30200000); assert(r.real_logger.rows.size()==6000 && r.real_roller.current==0);
+    }
+}
+void observed_turns() {
+    Trial t; auto& r=t.r; t.arm();
+    for(unsigned tick=0;tick<410;++tick) {
+        const double phase=tick*.005*2*step_energy::kPi;
+        r.raw_mekf_pitch_abs_deg_=6*std::sin(phase);
+        r.status_.physical_roll_rate_dps=6*2*step_energy::kPi*std::cos(phase);
+        if(tick%5==0)t.frame(1+tick/5,5000*tick);
+        t.run(5000*tick);
+    }
+    assert(r.gait_turn_run_.sides==std::vector<int>({1,-1,1,-1}));
+    for(unsigned i=0;i<4;++i) assert(r.gait_turn_run_.times[i]>=250+i*500 && r.gait_turn_run_.times[i]<=255+i*500);
+}
+int main() { startup_and_camera(); guards_and_stop(); duration_and_reverse(); observed_turns(); std::cout<<"runner checks passed\n"; }
+'''
+
+
+def method(source, name):
+    match = re.search(rf'^void ExperimentRunner::{name}\([^\n]*\) \{{.*?^\}}',source,re.M|re.S)
+    if not match:
+        raise AssertionError(f'Production method missing: {name}')
+    return match.group(0)
+
+
+@unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
+class StepRunnerTests(unittest.TestCase):
+    def test_run_dispatch_and_measurement_to_motor_path(self):
+        source = (ROOT/'src/experiment_runner.cpp').read_text(encoding='utf8')
+        dispatch = method(source,'update').split('  if (status_.state == ExperimentState::START_SYNC) {',1)[1]
+        dispatch = dispatch.split('  // Update after motion and logging.',1)[0]
+        lifecycle = '\n'.join(method(source,name) for name in ('finishRun','stopMotor','beginEndSync','updateEndSync','requestEmergencyStop'))
+        # Keep sync authorization and selection of the production start branch. The hardware
+        # gyro estimation/diagnostic initialization is outside this test of the motor path.
+        start = method(source,'updateStartSync')
+        start = start[:start.index('stopMotor();')+len('stopMotor();')]+ '\n' + start[start.index('  if (updateSyncPattern('):]
+        begin = method(source,'beginMeasurementRun')
+        assignments = [re.search(rf'^  {name} = [^\n]+;',begin,re.M).group() for name in ('run_start_ms_','status_.state')]
+        active = begin.rindex('  if (passive_capture_mode_ || q_ident_mode_ || energy_control_v0_mode_ || energy_control_autonomous_mode_) {')
+        begin = 'void ExperimentRunner::beginMeasurementRun() {\n'+'\n'.join(assignments)+'\n'+begin[active:]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'walking').mkdir()
+            # The production runner is compiled byte-for-byte, with a host stand-in only for its device dependencies.
+            shutil.copyfile(ROOT/'src/walking/step_energy_run.cpp',root/'walking/step_energy_run.cpp')
+            (root/'experiment_runner.h').write_text(MOCK,encoding='utf8')
+            (root/'esp_timer.h').write_text('#include <cstdint>\nint64_t esp_timer_get_time();\n',encoding='utf8')
+            (root/'cases.cpp').write_text(CASES+'\n'+lifecycle+'\n'+start+'\n'+begin+'\nvoid ExperimentRunner::updateDispatch() {\n'
+                'const uint32_t now_ms=millis(); const auto roller_snapshot=roller_->telemetrySnapshot();\n'
+                '  if (status_.state == ExperimentState::START_SYNC) {'+dispatch+'}\n',encoding='utf8')
+            binary = root/'checks.exe'
+            subprocess.run(['g++','-std=c++17','-O2','-Wall','-Wextra','-Werror','-DWALKING_STEP_ENERGY=1',
+                            '-DPULSE_LIFECYCLE_FIX=1','-DWALKING_RECOVERY_V6=1',
+                            '-I',str(root),'-I',str(ROOT/'src'),str(root/'walking/step_energy_run.cpp'),str(root/'cases.cpp'),
+                            '-o',str(binary)],check=True)
+            subprocess.run([str(binary)],check=True,timeout=20)
+
+
+if __name__=='__main__':
+    unittest.main()

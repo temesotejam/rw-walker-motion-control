@@ -320,6 +320,9 @@ void ExperimentRunner::update() {
     updateDisplayedAngles(r);
     if (status_.state == ExperimentState::STARTUP_GYRO_CALIB) updateStartupCalibration(r);
     updateCurrentRollState(r, now_ms);
+#if WALKING_STEP_ENERGY
+    if (stepEnergyWalking()) updateGyroHeadingDiagnostic(r);
+#endif
     control_latency::mark(control_latency::Ready);
     if (running()) {
       const auto& attitude = status_.mekf_attitude;
@@ -340,9 +343,14 @@ void ExperimentRunner::update() {
 #endif
     }
     if ((passive_capture_mode_ || q_ident_mode_ || energy_control_v0_mode_ || energy_control_autonomous_mode_) && status_.state == ExperimentState::RUNNING_BATCH_SWEEP) {
+#if WALKING_STEP_ENERGY
+      if (!stepEnergyWalking())
+#endif
+      {
       control_work::Scope work(control_work::Stage::Motion, true, status_.pulse_active);
       updateQ1ShadowAtZeroCross(now_ms);
       if (energy_control_autonomous_mode_) updateEnergyControlAutonomousMotion(now_ms);
+      }
     }
     // Same sample and pre-decision beta; completed before state transitions,
     // logging and snapshot publication. Control cannot read this comparator.
@@ -371,6 +379,10 @@ void ExperimentRunner::update() {
       // The passive recording path has no pulse, Q, rebuild, or cooldown action.
       stopMotor();
     } else if (energy_control_autonomous_mode_) {
+#if WALKING_STEP_ENERGY
+      if (stepEnergyWalking()) updateStepEnergyWalking(roller_snapshot);
+      else
+#endif
       updateEnergyControlAutonomousPulse(now_ms);
     } else if (energy_control_v0_mode_) {
       // Sole V0 actual-output route. It cannot enter the legacy scheduler.
@@ -407,7 +419,11 @@ void ExperimentRunner::update() {
 
   // Update after motion and logging. The log rows and confirmed-peak observer
   // see the preceding completed gyro estimate.
-  if (new_gyro_sample) updateGyroHeadingDiagnostic(r);
+  if (new_gyro_sample
+#if WALKING_STEP_ENERGY
+      && !stepEnergyWalking()
+#endif
+  ) updateGyroHeadingDiagnostic(r);
 }
 
 __attribute__((noinline)) void ExperimentRunner::updateGyroHeadingDiagnostic(const ImuReading& r) {
@@ -1200,7 +1216,7 @@ bool ExperimentRunner::startEnergyControlAutonomousCapture(bool reverse_start) {
   // E2 shadow tracker, or legacy scheduler.
   const auto profile=walking_trial::forRun(wheelWorkMode(),energy_control_autonomous_target_peak_deg_,
                                            energy_control_autonomous_input_peak_percent_);
-  if (reverse_start && (profile != walking_trial::Profile::EventEnergyV1 ||
+  if (reverse_start && (!walking_trial::supportsStartDirection(profile) ||
                         energy_control_autonomous_input_current_mA_ != autonomous_input_current::kDefaultMa)) {
     status_.last_error = "reverse_start_requires_walking_8deg_300mA";
     return false;
@@ -1250,17 +1266,24 @@ bool ExperimentRunner::startEnergyControlAutonomousCapture(bool reverse_start) {
     status_.beta_smooth_series[i] = NAN;
   }
   resetEnergyControlAutonomous();
-  lateral_target_energy_j_ = lateral_energy::potential(lateral_energy_geometry_, energy_control_autonomous_target_peak_deg_);
-  if (!std::isfinite(lateral_target_energy_j_) ||
-      !lateral_current_table_.prepare(predictRiseTauS(energy_control_autonomous_input_current_mA_)) ||
-#if defined(FOOT_SUPPORT_ENERGY) && FOOT_SUPPORT_ENERGY
-      !walking_energy_current_.prepare(predictRiseTauS(1200)) ||
+#if WALKING_STEP_ENERGY
+  if (profile == walking_trial::Profile::StepEnergyFrozen) {
+    lateral_target_energy_j_ = 0.001 * step_energy::kTargetMj;
+  } else
 #endif
-      ((positiveCurrentBatchMode() || wheelWorkMode()) &&
-       (!positive_current_probe_tables_[0].prepare(predictRiseTauS(350)) ||
-        !positive_current_probe_tables_[1].prepare(predictRiseTauS(400))))) {
-    g_v46_mekf_run_reinit.active = false;
-    energy_control_autonomous_mode_ = false; status_.last_error = "lateral_energy_model_invalid"; return false;
+  {
+    lateral_target_energy_j_ = lateral_energy::potential(lateral_energy_geometry_, energy_control_autonomous_target_peak_deg_);
+    if (!std::isfinite(lateral_target_energy_j_) ||
+        !lateral_current_table_.prepare(predictRiseTauS(energy_control_autonomous_input_current_mA_)) ||
+#if defined(FOOT_SUPPORT_ENERGY) && FOOT_SUPPORT_ENERGY
+        !walking_energy_current_.prepare(predictRiseTauS(1200)) ||
+#endif
+        ((positiveCurrentBatchMode() || wheelWorkMode()) &&
+         (!positive_current_probe_tables_[0].prepare(predictRiseTauS(350)) ||
+          !positive_current_probe_tables_[1].prepare(predictRiseTauS(400))))) {
+      g_v46_mekf_run_reinit.active = false;
+      energy_control_autonomous_mode_ = false; status_.last_error = "lateral_energy_model_invalid"; return false;
+    }
   }
   q_ident_run_schedule_id_ = 0;
   resetQIdentTracker();
@@ -1631,6 +1654,12 @@ void ExperimentRunner::beginMeasurementRun() {
     status_.motor_cmd_mA = 0;
     trial_start_ms_ = run_start_ms_;
     stopMotor();
+#if WALKING_STEP_ENERGY
+    if (stepEnergyWalking()) {
+      beginStepEnergyWalking();
+      return;
+    }
+#endif
     if (energy_control_autonomous_mode_) beginEnergyControlAutonomousStartKick(millis());
     return;
   }
@@ -3078,6 +3107,9 @@ void ExperimentRunner::appendFootSupportMetadata(PsramString& json) const {
 #endif
 #if WALKING_TURN_OBSERVER
   gait_turn_run_.append(json);
+#endif
+#if WALKING_STEP_ENERGY
+  if (stepEnergyWalking()) return;
 #endif
   auto number=[](float v){return std::isfinite(v)?String(v,5):String("null");};
 #if defined(FOOT_SUPPORT_ENERGY) && FOOT_SUPPORT_ENERGY
@@ -8496,6 +8528,13 @@ uint16_t ExperimentRunner::betaHoldAfterInputMsForStrategy(uint8_t index) const 
 }
 void ExperimentRunner::logSampleIfDue() {
   const uint32_t now_us = micros();
+#if WALKING_STEP_ENERGY
+  // The independent I/O log already records every setpoint write. Allow at
+  // most one 172-byte sensor snapshot per 2 ms so it fits beside all 6000
+  // decisions, even if a speed read, an encoder read and an ACK arrive apart.
+  if (stepEnergyWalking() && last_log_us_ != 0 &&
+      now_us - last_log_us_ < Config::CURRENT_AUDIT_LOG_PERIOD_US) return;
+#endif
   const auto observation = roller_->telemetrySnapshot();
   const bool new_wheel_observation = observation.speed_sequence != last_logged_speed_sequence_ ||
       observation.position_sequence != last_logged_position_sequence_ ||
@@ -9994,6 +10033,14 @@ void ExperimentRunner::tryWalkingEnergyFoot(uint32_t t,uint32_t sample,float ang
 }
 
 void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
+#if WALKING_STEP_ENERGY
+  if (stepEnergyWalking()) {
+    json += ",\"walking_energy\":{\"revision\":\"step_energy_frozen_v1\",\"control_math_revision\":21,"
+            "\"target_step_proxy_mm\":8,\"roll_energy_reference_deg\":7.3,\"decision_period_us\":5000,"
+            "\"current_limit_mA\":800,\"rpm_taper_start\":455,\"rpm_taper_end\":550}";
+    return;
+  }
+#endif
   auto n=[](float x){return std::isfinite(x)?String(x,9):String("null");};
 #if WALKING_EVENT_ENERGY
   const bool event_energy=isEventEnergyProfile();

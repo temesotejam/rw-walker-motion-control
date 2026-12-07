@@ -10,6 +10,10 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <stdarg.h>
+#if WALKING_STEP_ENERGY
+#include "roller485_manager.h"
+extern Roller485Manager roller;
+#endif
 
 namespace RuntimeDiag {
 namespace {
@@ -204,6 +208,14 @@ void tick() {
         current_boot.id, reason(current_boot.reset), current_boot.reset, stageName(get(boot_stage)),
         get(boot_failures), observer_started, heavyAllowed() ? uxTaskGetStackHighWaterMark(nullptr) : 0, dropped);
     append("USBDBG,mode,enabled=1,run_quiet=%u,heavy_scans_allowed=%u\n", runActive(), heavyAllowed());
+#if WALKING_STEP_ENERGY
+    if (heavyAllowed() && get(boot_stage) == static_cast<uint32_t>(Stage::Ready)) {
+      const auto motor = roller.telemetrySnapshot();
+      append("USBDBG,motor,io_ready=%u,requested_ma=%d,applied_ma=%d,measured_ma=%d,current_valid=%u,output=%u\n",
+             motor.io_task_ready, motor.requested_current_mA, motor.applied_current_mA,
+             motor.actual_current_mA, motor.current_valid, motor.output_raw);
+    }
+#endif
     append("USBDBG,wifi,recoveries=%u\n", get(wifi_recoveries));
     append("USBDBG,http_tx,complete_blocks=%u,last_complete_ms=%u,short_blocks=%u,last_short_ms=%u,sent=%u,wanted=%u,errno=%u\n",
            get(http_complete_writes), get(last_http_write_ms), get(http_short_writes), get(http_short_at_ms),

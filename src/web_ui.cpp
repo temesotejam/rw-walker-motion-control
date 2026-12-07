@@ -388,8 +388,8 @@ void WebUi::command(RunControlWorker::Command cmd, bool reverse_start) {
     const bool negative_probe_mode = server_->arg("energy_model") == "bridge_probe" ||
         negative_probe_batch_mode || negative_probe_extended_mode || positive_current_batch_mode;
     const bool energy_bridge_enabled = server_->arg("energy_model") != "quadratic";
-    if (reverse_start && walking_trial::forRun(work_control, target_deg, input_peak_percent) !=
-                         walking_trial::Profile::EventEnergyV1) {
+    if (reverse_start && !walking_trial::supportsStartDirection(
+            walking_trial::forRun(work_control, target_deg, input_peak_percent))) {
       server_->send(400, "text/plain", "reverse_start_requires_8deg_walking"); return;
     }
     if (work_control && brake_max_ms!=40) {
@@ -546,7 +546,14 @@ void WebUi::status() {
   json += ",\"remaining_ms\":" + String(s.remaining_ms) + ",\"elapsed_ms\":" + String(s.measure_elapsed_ms);
   json += ",\"pitch_deg\":" + num(s.pitch_deg) + ",\"rate_dps\":" + num(s.rate_dps);
   json += ",\"mekf\":" + mekfAttitudeJson(s.mekf_attitude, micros(), s.imu_ok);
-  json += ",\"steering\":{\"profile\":\"disabled\",\"enabled\":false,\"feedback_enabled\":false,\"heading_enabled\":false,\"response_check_enabled\":false,\"delta_deg\":0}";
+#if WALKING_STEP_ENERGY
+  if (s.walking_profile == walking_trial::Profile::StepEnergyFrozen) {
+    json += ",\"steering\":{\"profile\":\"step_energy_frozen_v1\",\"enabled\":true,\"feedback_enabled\":true,\"heading_enabled\":true,\"response_check_enabled\":false}";
+  } else
+#endif
+  {
+    json += ",\"steering\":{\"profile\":\"disabled\",\"enabled\":false,\"feedback_enabled\":false,\"heading_enabled\":false,\"response_check_enabled\":false,\"delta_deg\":0}";
+  }
 #if WALKING_SMALL_STEP_AB
   json += ",\"walking_profile\":\"" + String(walking_trial::name(s.walking_profile)) + "\"";
 #endif
