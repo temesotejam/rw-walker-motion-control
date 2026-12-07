@@ -63,6 +63,16 @@ class Machine:
     right_resistance_width_deg: float = 1.5
 
 
+@dataclass(frozen=True)
+class PlantChange:
+    """Unobserved plant parameters applied at a sample boundary, with no state reset."""
+
+    at_s: float
+    friction: float
+    drive_scale: float = 1.
+    restoring_scale: float = 1.
+
+
 SAMPLE = .005
 TRACE_COLUMNS = ('time_s', 'roll_rad', 'roll_rate_rad_s', 'heading_right_rad',
                  'hip_forward_mm', 'hip_left_mm', 'left_load_n', 'right_load_n',
@@ -443,7 +453,7 @@ def evaluate(a, duration, support_s=.020):
                             and side <= max(15., .2*forward) and turn <= 15.))
 
 
-def run(machine, gains, duration, cad, short_step=False, diagnostics=None, controller=None):
+def run(machine, gains, duration, cad, short_step=False, diagnostics=None, controller=None, changes=()):
     m = gait.plant.build(*gait.plant.read_cad(cad)[:2], machine.dt, machine.sole_stations,
                          machine.mu, machine.pitch_deg, .00015, 1., 120., True,
                          machine.left_loss, machine.right_loss, machine.right_heel_relief_mm)
@@ -471,7 +481,10 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
     foot_history = np.tile(feet, (64, 1))
     electric = 0.
     maximum = motor_goal(machine.max_command_ma, machine.voltage)[0]
-    coeffs = WITH_FEET if machine.roll_model == 'with-feet' else ROLL_ONLY
+    nominal_coeffs = WITH_FEET if machine.roll_model == 'with-feet' else ROLL_ONLY
+    coeffs = nominal_coeffs
+    drive_scale = 1.
+    transitions = {round(change.at_s/SAMPLE): change for change in changes}
     force = np.zeros(6)
     window = PulseWindow(machine)
     control = controller
@@ -483,6 +496,11 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
         t = i * SAMPLE
         if abs(angle) >= math.asin(.045/.150):
             break
+        if i in transitions:
+            change = transitions[i]
+            m.geom_friction[:, 0] = change.friction
+            drive_scale = change.drive_scale
+            coeffs = (*nominal_coeffs[:2], nominal_coeffs[2]*change.restoring_scale, *nominal_coeffs[3:])
         yaw = d.qpos[heading] - heading_zero
         wheel = wheel_abs - rate
         if i % 2 == 0:
@@ -508,6 +526,7 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
             net = average + drag
         else:
             net = history.step(command, -wheel/gait.RPM_TO_RAD_S, machine.voltage)
+        net *= drive_scale
         delivered = gait.limit_wheel_torque(net, wheel, machine.max_rpm*gait.RPM_TO_RAD_S, SAMPLE)
         wheel_abs -= delivered * SAMPLE / gait.WHEEL_INERTIA
         acceleration = roll_acceleration(coeffs, angle, rate, d.qpos[hinges], delivered)

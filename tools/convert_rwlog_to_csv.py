@@ -69,7 +69,12 @@ def expand_tables(value, version=None):
                 delivered = frames[index].get('delivered_us')
                 if type(delivered) is not int or delivered < 0:
                     raise ValueError('Invalid foot delivery timestamp')
-                frames[index]['control_observed_us'] = delivered + delta
+                stamp = delivered + delta
+                primary = frames[index].get('control_observed_us')
+                if primary not in (None, 0, stamp):
+                    frames[index]['control_receipt_conflict'] = True
+                else:
+                    frames[index]['control_observed_us'] = stamp
                 seen.add(index)
         if 'foot_span_flags' in result:
             mask = result['foot_span_flags']
@@ -1229,7 +1234,7 @@ def write_foot_frames(metadata: dict, out_dir: Path) -> int:
         return 0
     extra_columns = [key for key in ("right_control_range_ok", "left_control_range_ok", "right_extrapolation_deg", "left_extrapolation_deg",
                                     "ready_us", "released_us", "capture_wait_us", "row_copy_us", "recognition_us", "row_cache_used",
-                                    "upper_prepare_us", "upper_overlap_used")
+                                    "upper_prepare_us", "upper_overlap_used", "control_receipt_conflict")
                      if any(key in row for row in rows)]
     columns = FOOT_COLUMNS + extra_columns
     with (out_dir / "foot_angles.csv").open("w", newline="", encoding="utf-8") as f:
@@ -1240,6 +1245,67 @@ def write_foot_frames(metadata: dict, out_dir: Path) -> int:
     (out_dir / "foot_calibration.json").write_text(
         json.dumps(metadata.get("foot_observation", {}), indent=2), encoding="utf-8")
     return len(rows)
+
+
+PERIODIC_FIELDS = ['slot_us', 'publish_us', 'left_sequence', 'right_sequence', 'left_est_deg', 'right_est_deg']
+PERIODIC_CSV_FIELDS = PERIODIC_FIELDS + ['left_observed_deg', 'right_observed_deg', 'left_age_us', 'right_age_us'] + [
+    f'{side}_{field}' for side in ('left', 'right')
+    for field in ('frame_us', 'delivered_us', 'ready_us', 'control_observed_us', 'receipt_status')]
+
+
+def periodic_foot_rows(metadata: dict, run_id: int):
+    """Join each side of each published slot to its own source image and device-clock stamps."""
+    periodic = metadata.get('foot_periodic')
+    if periodic is None:
+        return
+    if periodic['columns'] != PERIODIC_FIELDS or len(periodic['samples']) != periodic['stored']:
+        raise ValueError('Invalid periodic foot archive')
+    by_sequence = {}
+    ambiguous = set()
+    for frame in metadata.get('foot_frames', []):
+        sequence = frame['sequence']
+        if frame.get('run_id', run_id) != run_id or not sequence:
+            continue
+        if sequence in by_sequence:
+            ambiguous.add(sequence)
+        by_sequence[sequence] = frame
+    for sample in periodic['samples']:
+        if len(sample) != len(PERIODIC_FIELDS):
+            raise ValueError('Invalid periodic foot row')
+        row = dict(zip(PERIODIC_FIELDS, sample))
+        for side in ('left', 'right'):
+            sequence = row[f'{side}_sequence']
+            frame = {} if sequence in ambiguous else by_sequence.get(sequence, {})
+            row[f'{side}_observed_deg'] = frame.get(f'{side}_deg')
+            for field in ('frame_us', 'delivered_us', 'ready_us', 'control_observed_us'):
+                row[f'{side}_{field}'] = frame.get(field) or None
+            image = row[f'{side}_frame_us']
+            delivered = row[f'{side}_delivered_us']
+            ready = row[f'{side}_ready_us']
+            receipt = row[f'{side}_control_observed_us']
+            measurement = frame.get('measurement_time_us')
+            age = row['publish_us']-measurement if measurement is not None and measurement >= 0 else None
+            valid_clock = frame.get('timestamp_valid', True) and age is not None and age >= 0
+            row[f'{side}_age_us'] = age if valid_clock else None
+            if not sequence:
+                status = 'no_source'
+            elif sequence in ambiguous:
+                status = 'ambiguous_source'
+            elif not frame:
+                status = 'unmatched_source'
+            elif not valid_clock or image is None or delivered is None or delivered < image:
+                status = 'invalid_source_clock'
+            elif frame.get('control_receipt_conflict'):
+                row[f'{side}_control_observed_us'] = None
+                status = 'conflicting_receipts'
+            elif receipt is None:
+                status = 'receipt_unavailable'
+            elif (ready is not None and ready < delivered) or receipt < (ready or delivered) or receipt > image+age:
+                status = 'clock_order_conflict'
+            else:
+                status = 'observed'
+            row[f'{side}_receipt_status'] = status
+        yield row
 
 
 def write_cad_support_shadow(metadata: dict, out_dir: Path) -> int:
@@ -1442,22 +1508,11 @@ def convert(path: Path, out_dir: Path) -> None:
     metadata = expand_tables(json.loads(data[metadata_start:metadata_end].decode("utf-8")))
     (out_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     foot_count = write_foot_frames(metadata, out_dir)
-    periodic = metadata.get("foot_periodic")
-    if periodic is not None:
-        columns = ["slot_us", "publish_us", "left_sequence", "right_sequence", "left_est_deg", "right_est_deg"]
-        if periodic["columns"] != columns or len(periodic["samples"]) != periodic["stored"]:
-            raise ValueError("Invalid periodic foot archive")
-        frames = {f["sequence"]: f for f in metadata["foot_frames"]}
+    if metadata.get("foot_periodic") is not None:
         with (out_dir / "foot_periodic.csv").open("w", encoding="utf-8", newline="") as stream:
-            writer = csv.writer(stream)
-            writer.writerow(columns + ["left_observed_deg", "right_observed_deg", "left_age_us", "right_age_us"])
-            for row in periodic["samples"]:
-                if len(row) != len(columns):
-                    raise ValueError("Invalid periodic foot row")
-                sources = [frames.get(row[2]), frames.get(row[3])]
-                measured = [f[side + "_deg"] if f else None for f, side in zip(sources, ("left", "right"))]
-                ages = [row[1] - f["measurement_time_us"] if f else None for f in sources]
-                writer.writerow(row + measured + ages)
+            writer = csv.DictWriter(stream, fieldnames=PERIODIC_CSV_FIELDS)
+            writer.writeheader()
+            writer.writerows(periodic_foot_rows(metadata, header['run_id']))
     cad_count = write_cad_support_shadow(metadata, out_dir)
     support_count = write_foot_support_diagnostics(metadata, out_dir)
     walking_energy_count = write_walking_energy_diagnostics(metadata, out_dir)

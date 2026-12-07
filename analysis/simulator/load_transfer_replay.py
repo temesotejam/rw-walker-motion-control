@@ -7,6 +7,7 @@ All angular predictions and residuals reported here are in degrees.
 """
 import argparse
 from copy import copy
+import csv
 import json
 import math
 from pathlib import Path
@@ -118,6 +119,116 @@ class PassiveFeet:
             if hit is not None:
                 result[str(percentage)] = (t+hit*DT, ankle[hit])
         return ankle[count], result
+
+
+def compare_floor_track(imu_s, roll_deg, rate_dps, geometry, track_csv, heading_anchors=None,
+                        gyro_heading=None):
+    """Drive the nominal passive CAD with measured roll. Compare on the recorded video clock.
+
+    The track contains hip estimates on the calibrated floor, possibly assisted by the IMU.
+    Only two-marker angle anchors are used for the separate optical heading check.
+    """
+    times, angles, rates = (np.asarray(a, dtype=float) for a in (imu_s, roll_deg, rate_dps))
+    if times.ndim != 1 or not (times.shape == angles.shape == rates.shape) or len(times) < 2:
+        raise ValueError('Floor replay requires aligned roll angle and rate samples')
+    if not np.all(np.isfinite([times, angles, rates])) or np.any(np.diff(times) <= 0.):
+        raise ValueError('Floor replay requires finite, increasing IMU timestamps')
+    with Path(track_csv).open(encoding='utf-8-sig', newline='') as stream:
+        frames = list(csv.DictReader(stream))
+    if not frames:
+        raise ValueError('The supplied floor track has no measured frames')
+    observed = np.array([[float(row[key]) for key in ('elapsed_s', 'floor_x_mm', 'floor_y_mm')] for row in frames])
+    if not np.all(np.isfinite(observed)) or np.any(np.diff(observed[:, 0]) <= 0.):
+        raise ValueError('Floor track needs finite coordinates and increasing measurement-relative timestamps')
+    anchors = json.loads(Path(heading_anchors).read_bytes()) if heading_anchors else []
+    clock = dict(status='prealigned_track_without_led_fit')
+    if heading_anchors and Path(heading_anchors).name == 'path.json':
+        clock_file = Path(heading_anchors).with_name('sync.json')
+        if clock_file.is_file():
+            sync = json.loads(clock_file.read_bytes())
+            if all(k in sync for k in ('offset','matched','max_resid','last_measurement')):
+                clock.update(status='archived_led_fit', video_offset_s=sync['offset'],
+                             matched_edges=sync['matched'], max_residual_s=sync['max_resid'],
+                             last_directly_matched_s=sync['last_measurement'])
+    start_heading = frames[0].get('start_yaw_deg') or (anchors[0].get('reference_deg') if anchors else None)
+    axis = None if start_heading is None else np.array([math.sin(float(start_heading)*RAD), math.cos(float(start_heading)*RAD)])
+    # Integrate only across a continuous IMU record. A later camera position may still be observed.
+    gaps = np.flatnonzero(np.diff(times)>.075)
+    stop = times[gaps[0]] if len(gaps) else times[-1]
+    grid = np.arange(max(0., times[0]), min(30., stop)+1e-9, DT)
+    model = PassiveFeet(geometry, np.interp(grid[0], times, angles)) if len(grid) else None
+    predicted = []
+    if model is not None:
+        hip = model.model.body('hip').id
+        yaw = model.model.joint('heading').qposadr[0]
+        origin = model.state.xpos[hip, :2].copy()
+        zero = model.state.qpos[yaw]
+        for t in grid:
+            x, y = 1000.*(model.state.xpos[hip, :2]-origin)
+            forward = -y*math.cos(zero)+x*math.sin(zero)
+            predicted.append([t, forward, -x*math.cos(zero)-y*math.sin(zero), (zero-model.state.qpos[yaw])/RAD])
+            i = np.searchsorted(times, t, side='right')-1
+            model.advance(angles[i]+rates[i]*(t-times[i]), rates[i])
+        if any(w.number for w in model.state.warning):
+            raise RuntimeError('MuJoCo numerical warning in recorded-roll floor replay')
+    predicted = np.array(predicted).reshape(-1, 4)
+    aligned_forward = None
+    if gyro_heading is not None and len(grid) >= 2:
+        ht, hy = (np.asarray(a, dtype=float) for a in gyro_heading)
+        usable = (np.isfinite(ht) & np.isfinite(hy))
+        ht, hy = ht[usable], hy[usable]
+        if len(ht)>1 and np.all(np.diff(ht)>0.) and ht[0] <= grid[0]+.075:
+            breaks = np.flatnonzero(np.diff(ht)>.075)
+            end = ht[breaks[0]] if len(breaks) else ht[-1]
+            q = grid<=end+.5*DT
+            hy = np.unwrap(hy*RAD)
+            measured_left = np.interp(grid[q], ht, hy)-np.interp(grid[0], ht, hy)
+            delta = measured_left-predicted[q, 3]*RAD
+            mid = .5*(delta[1:]+delta[:-1])
+            df, dl = np.diff(predicted[q, 1:3], axis=0).T
+            aligned_forward = (grid[q], np.r_[0., np.cumsum(df*np.cos(mid)-dl*np.sin(mid))]) if len(df) else None
+
+    windows = []
+    for start, end in ((0., 6.), (6., 14.), (14., 22.), (22., 30.)):
+        masks = [abs(observed[:, 0]-t) <= .18 for t in (start, end)]
+        row = dict(start_s=start, end_s=end, endpoint_frames=[int(m.sum()) for m in masks])
+        if 'last_directly_matched_s' in clock:
+            row['end_after_last_matched_led'] = end > clock['last_directly_matched_s']
+        windows.append(row)
+        if min(row['endpoint_frames']) < 2:
+            row['status'] = 'video_endpoint_not_observed'
+            continue
+        # Both displacement estimates use exactly the same accepted frame times, including endpoints.
+        a, b = [np.median(observed[m, 1:], axis=0) for m in masks]
+        row['video_displacement_mm'] = float(np.linalg.norm(b-a))
+        row['video_initial_forward_mm'] = float((b-a)@axis) if axis is not None else None
+        stamps = [observed[m, 0] for m in masks]
+        if len(grid) < 2 or stamps[0][0] < grid[0]-.015 or stamps[1][-1] > grid[-1]+.015:
+            row['status'] = 'imu_coverage_ends_before_video'
+            continue
+        a, b = [np.median([np.interp(t, grid, col) for col in predicted[:, 1:3].T], axis=1) for t in stamps]
+        row.update(status='compared', model_displacement_mm=float(np.linalg.norm(b-a)),
+                   model_initial_forward_mm=float(b[0]-a[0]))
+        row['displacement_residual_mm'] = row['video_displacement_mm']-row['model_displacement_mm']
+        if axis is not None:
+            row['initial_forward_residual_mm'] = row['video_initial_forward_mm']-row['model_initial_forward_mm']
+        if aligned_forward is not None and stamps[1][-1] <= aligned_forward[0][-1]+.015:
+            # Keep the model's body-relative translations and rotate them by the measured heading.
+            # This diagnostic does not impose a yaw torque or resolve the contacts again.
+            p, q = [float(np.median(np.interp(t, *aligned_forward))) for t in stamps]
+            row['forward_with_measured_heading_mm'] = q-p
+    optical_yaw = []
+    for a in anchors:
+        if (a.get('n_markers') == 2 and a.get('marker_yaw') is not None and len(grid)
+                and grid[0] <= a['t'] <= grid[-1]):
+            model_yaw = float(np.interp(a['t'], grid, predicted[:, 3]))
+            optical_yaw.append(dict(time_s=a['t'], video_left_deg=a['marker_yaw'], model_left_deg=model_yaw,
+                                    residual_deg=a['marker_yaw']-model_yaw))
+    return dict(frames=len(frames), video_clock=clock, tracking_counts={k:sum(f.get('tracking')==k for f in frames)
+                for k in sorted({f['tracking'] for f in frames if f.get('tracking')})},
+                max_video_gap_s=float(max(np.diff(observed[:, 0]), default=0.)),
+                model_until_s=float(grid[-1]) if len(grid) else None, first_imu_gap_over_75ms=bool(len(gaps)),
+                observed_initial_axis=axis is not None, windows=windows, optical_yaw=optical_yaw)
 
 
 def replay(folder, geometry, seconds=14., rear_relief_mm=.4, neutral_width_deg=1.8):

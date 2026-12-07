@@ -127,6 +127,36 @@ def check_compact_angles(version: int) -> None:
     assert list(row) == converter.csv_columns_for_version(version)[1:] + ['time_s']
 
 
+def check_periodic_foot_receipts() -> None:
+    def frame(seq, at, receipt, run=1):
+        return dict(sequence=seq, run_id=run, measurement_time_us=at, left_deg=seq, right_deg=-seq,
+                    frame_us=1_000+at, delivered_us=1_010+at, ready_us=1_012+at,
+                    control_observed_us=receipt, timestamp_valid=True)
+
+    frames = [frame(17, 10, 1023), frame(18, 30, 0), frame(17, 8, 9900, run=2), frame(19, 40, 0)]
+    samples = [[50, 60, 18, 17, 18., -17.], [75, 80, 18, 19, 18., None],
+               [100, 110, 0, 99, None, None]]
+    metadata = dict(foot_frames=frames, foot_periodic=dict(columns=converter.PERIODIC_FIELDS,
+                    stored=len(samples), samples=samples), foot_control_observations=dict(
+                    version=1, truncated=True, rows=[[1, 3]]))
+    full = converter.expand_tables(metadata)
+    a, b, c = list(converter.periodic_foot_rows(full, 1))
+    assert a['left_control_observed_us'] == 1043 and a['right_control_observed_us'] == 1023
+    assert a['left_age_us'] == 30 and a['right_age_us'] == 50
+    assert a['left_receipt_status'] == a['right_receipt_status'] == 'observed'
+    assert b['left_control_observed_us'] == a['left_control_observed_us']  # same exposure
+    assert b['right_control_observed_us'] is None and b['right_receipt_status'] == 'receipt_unavailable'
+    assert c['left_receipt_status'] == 'no_source' and c['right_receipt_status'] == 'unmatched_source'
+    full['foot_frames'][0]['control_observed_us'] = 1061
+    assert next(converter.periodic_foot_rows(full, 1))['right_receipt_status'] == 'clock_order_conflict'
+    metadata['foot_control_observations']['rows'] = [[0, 9999]]
+    conflicted = converter.expand_tables(metadata)
+    a = next(converter.periodic_foot_rows(conflicted, 1))
+    assert a['right_control_observed_us'] is None and a['right_receipt_status'] == 'conflicting_receipts'
+    conflicted['foot_frames'].append(frame(18, 45, 1060))
+    assert next(converter.periodic_foot_rows(conflicted, 1))['left_receipt_status'] == 'ambiguous_source'
+
+
 if __name__ == "__main__":
     check(44)
     check(45)
@@ -139,4 +169,5 @@ if __name__ == "__main__":
     check(52)
     check_compact_angles(53)
     check_compact_angles(54)
+    check_periodic_foot_receipts()
     print("RWLOG v44-v54 compatibility including MEKF roll and pitch passed")

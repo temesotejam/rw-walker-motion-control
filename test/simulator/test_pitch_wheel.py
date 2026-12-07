@@ -14,10 +14,85 @@ if has_physics:
     import pitch_gait_trials as study
     import pitch_machine_run as machine
     import load_transfer_replay as load_replay
+    import robust_step_energy as step_energy
 
 
 @unittest.skipUnless(has_physics, 'install the optional MuJoCo simulator dependencies')
 class PitchWheelTests(unittest.TestCase):
+    def test_floor_check_uses_signed_measured_heading_and_leaves_hidden_endpoints_empty(self):
+        grid = np.arange(0., 6.1, machine.SAMPLE)
+        with tempfile.TemporaryDirectory() as folder, patch.object(load_replay, 'PassiveFeet') as passive:
+            file = Path(folder)/'track.csv'
+            file.write_text('elapsed_s,floor_x_mm,floor_y_mm,start_yaw_deg\n'
+                            '0,0,0,0\n0.03,0,0.3,0\n5.97,0,59.7,0\n6,0,60,0\n', encoding='utf-8')
+            foot = passive.return_value
+            foot.model.body.return_value.id = 0
+            foot.model.joint.return_value.qposadr = [0]
+            foot.state.xpos = np.zeros((1, 3))
+            foot.state.qpos = np.zeros(1)
+            foot.state.warning = []
+            def forward_and_left(angle, rate):
+                foot.state.xpos[0,:2] -= .001
+            foot.advance.side_effect = forward_and_left
+            result = load_replay.compare_floor_track(grid, 0.*grid, 0.*grid, None, file,
+                         gyro_heading=(grid, np.minimum(90., 90.*grid)))
+        first, second = result['windows'][:2]
+        self.assertAlmostEqual(first['video_initial_forward_mm'], 59.7)
+        self.assertGreater(first['model_initial_forward_mm'], 1100.)
+        self.assertLess(first['forward_with_measured_heading_mm'], -900.)
+        self.assertEqual(second['status'], 'video_endpoint_not_observed')
+        self.assertNotIn('model_initial_forward_mm', second)
+
+    def test_decisions_replay_current_and_wheel_limits_even_without_a_swing(self):
+        rows = []
+        cfg = step_energy.FROZEN
+        controller = step_energy.StepEnergy(cfg, 1, rows.append)
+        for tick in range(400):
+            rpm = 600. if tick%2 else -600.
+            controller.command(tick, -1 if tick<12 else 5, 0., 0., .1, rpm, np.zeros(2))
+        data = np.array(rows, dtype=step_energy.DECISION_DTYPE)
+        limits = dict(current_ma=800., torque_nm=.016, work_angle_rad=5.*gait.RAD, rpm=550., taper_rpm=95.)
+        self.assertTrue(data['current_clipped'].any() and data['rpm_limited'].any())
+        self.assertEqual(max(step_energy.check_decisions(data, cfg, 1, limits).values()), 0.)
+        spans = step_energy.swing_intervals(data, machine.SAMPLE)
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(spans[0]['end_s'], 2.)
+        self.assertFalse(spans[0]['ended_by_crossing'])
+        self.assertEqual(spans[0]['no_image_ticks'], 12)
+        data['residual_mj'][17] += .1
+        with self.assertRaisesRegex(ValueError, 'tick 17'):
+            step_energy.check_decisions(data, cfg, 1, limits)
+
+    def test_step_energy_cannot_use_hidden_plant_or_missing_camera_frames(self):
+        case = step_energy.cases(123, 2)[0]
+        different = replace(case.machine, mu=.4, left_loss=.05, voltage=6.1, max_rpm=400.)
+        a, b = [step_energy.Sensors(c, step_energy.Settings()) for c in (case, replace(case, machine=different))]
+        for tick in range(240):
+            angle = .1*math.sin(tick*.047)
+            state = (tick, tick-6, angle, .9*math.cos(tick*.047), .02*angle, .0003)
+            feet = np.array([max(0., angle), max(0., -angle)])
+            missed = state[1] >= 0 and state[1]%5 == 0 and (state[1]//5+1)%case.miss_every == 0
+            self.assertEqual(a.command(case.machine, *state, feet),
+                             b.command(different, *state, feet+1. if missed else feet))
+
+    def test_step_scoring_requires_two_feet_and_distinguishes_turning_from_start_direction(self):
+        t = (np.arange(6000)+1)*machine.SAMPLE
+        track = np.zeros((len(t), len(machine.TRACE_COLUMNS)))
+        track[:, 0] = t
+        left = (np.arange(len(t))//50)%2 == 0
+        track[:, 6], track[:, 7] = gait.WEIGHT*left, gait.WEIGHT*(~left)
+        track[:, 4] = 20.*t
+        track[:, 8:10] = (20.*t)[:, None]
+        self.assertTrue(step_energy.score(track, 30.)['continued'])
+        track[:, 8:10] = 0.
+        self.assertFalse(step_energy.score(track, 30.)['continued'])
+        track[:, 3] = math.pi/2.
+        track[:, 4], track[:, 5] = 0., -20.*t
+        track[:, 10:12] = (20.*t)[:, None]
+        scores = step_energy.score(track, 30.)
+        self.assertTrue(scores['continued_while_turning'])
+        self.assertFalse(scores['continued'])
+
     def test_machine_energy_error_adds_or_removes_work(self):
         gains = machine.SELECTED
         case = machine.Machine()
