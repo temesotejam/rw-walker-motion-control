@@ -1417,6 +1417,11 @@ def write_walking_energy_diagnostics(metadata: dict, out_dir: Path) -> int:
     block = metadata.get('walking_energy')
     if block is None:
         return 0
+    if isinstance(block, dict) and block.get('revision') == STEP_ENERGY_POLICY and 'records' not in block:
+        # This profile stores settings here. Its decision rows are in the binary audit.
+        audit = metadata.get('step_energy_audit')
+        if isinstance(audit, dict) and audit.get('revision') == 1 and audit.get('policy') == STEP_ENERGY_POLICY:
+            return 0
     if not isinstance(block, dict) or not isinstance(block.get('records'), list):
         raise ValueError('Invalid walking energy diagnostics')
     rows = block['records']

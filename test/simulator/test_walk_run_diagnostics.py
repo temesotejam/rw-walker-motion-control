@@ -24,7 +24,9 @@ if has_physics:
 
 def write_decision_log(path, block, decisions, writes):
     """Construct a v56 transport independently of the decoder's extension struct constants."""
-    metadata = json.dumps({'diagnostic_build_id':'PC fixture','step_energy_audit':block}).encode()
+    metadata = json.dumps({'diagnostic_build_id':'PC fixture','step_energy_audit':block,
+                           'walking_energy':{'revision':'step_energy_frozen_v1','control_math_revision':21,
+                                             'target_step_proxy_mm':8,'roll_energy_reference_deg':7.3}}).encode()
     sample = bytes(struct.calcsize(converter.SAMPLE_FORMAT_V56))
     driver_data = b''.join(struct.pack('<IIhBB', *w) for w in writes)
     decision_data = (decisions if isinstance(decisions, bytes) else
