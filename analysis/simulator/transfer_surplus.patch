@@ -1,0 +1,35 @@
+diff --git a/src/walking/step_energy_policy.h b/src/walking/step_energy_policy.h
+--- a/src/walking/step_energy_policy.h
++++ b/src/walking/step_energy_policy.h
+@@ -120,7 +120,14 @@
+         const double reference=(kRollGoal-1.+2.*bound(v/16.,0.,1.)*posture)*kRad;
+         d.target_mj=500.*kStiffness*reference*reference;
+         const bool outward=side_*angle>0. && side_*s.rate_rad_s>0.;
+-        d.foot_ahead_mm=kSoleArmMm*(foot_[foot]+(fresh ? .08*rate_[foot] : 0.));
++        // A support request can change before the torso turns or the outgoing foot retracts.
++        const int previousFoot = 1-foot;
++        const bool onPreviousSide = side_*angle < 0.;
++        const bool stillMovingOut = onPreviousSide && side_*s.rate_rad_s < 0.;
++        const bool previousFootAdvancing = fresh && rate_[previousFoot] > 0. &&
++                                         foot_[previousFoot] > foot_[foot];
++        const int watched = onPreviousSide && (stillMovingOut || previousFootAdvancing) ? previousFoot : foot;
++        d.foot_ahead_mm=kSoleArmMm*(foot_[watched]+(fresh ? .08*rate_[watched] : 0.));
+         const double excess=std::fmax(0.,d.foot_ahead_mm-std::fmax(kFootGoal,.27*v));
+         double room=bound(.80+.10*std::fmax(0.,goal-excursion_)+std::fmax(0.,loss_[foot]),.70,1.40);
+         if (outward) room*=bound(1.-.13*excess,.12,1.)*std::fmax(.35,posture);
+@@ -132,6 +139,15 @@
+         // Requested work over a virtual 5-degree stroke toward the selected support.
+         // Mechanical power on the actual moving torso has sign torque * measured roll rate.
+         d.commanded_stroke_work_mj=bound(d.work_mj,-std::fmin(.55,d.energy_mj),room);
++        if (stillMovingOut && d.commanded_stroke_work_mj<0.) {
++            const double outgoingMj=-d.commanded_stroke_work_mj;
++            const double kineticMj=500.*kInertia*s.rate_rad_s*s.rate_rad_s;
++            const double surplusMj=std::fmax(0.,kineticMj-d.target_mj) +
++                                   (previousFootAdvancing ? .13*excess : 0.);
++            const double outwardRoom=bound((kLimitRpm+side_*s.encoder_rpm)/kTaperRpm,0.,1.);
++            const double reversibleMj=outwardRoom*(outgoingMj+std::fmin(outgoingMj,kineticMj));
++            d.commanded_stroke_work_mj+=std::fmin(surplusMj,reversibleMj);
++        }
+         d.raw_ma=side_*d.commanded_stroke_work_mj*.001*kMaxMa/(kWorkAngle*kMaxTorqueNm);
+         d.torque_limited=std::abs(d.raw_ma)>kMaxMa;
+         d.requested_ma=bound(d.raw_ma,-kMaxMa,kMaxMa);

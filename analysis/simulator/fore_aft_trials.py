@@ -15,15 +15,51 @@ import numpy as np
 import pitch_machine_run as sim
 import robust_step_energy as gait
 import whole_body_energy as event
+from foot_release_phase import CAMERA_FLAGS, relative_ms
 
 
 @lru_cache(maxsize=6)
-def recorded_motion(decoded):
+def recorded_motion(decoded, *, sensor_time=False, need_feet=True):
+    """Return roll, forward pitch and aligned feet on the available measurement clock."""
     def read(name):
         with (decoded / name).open(encoding='utf-8-sig', newline='') as source:
             return list(csv.DictReader(source))
 
-    body = [row for row in read('timeseries.csv')
+    samples = read('timeseries.csv')
+    frames = read('foot_angles.csv') if need_feet else ()
+    metadata = decoded / 'metadata.json'
+    audit = json.loads(metadata.read_bytes()).get('step_energy_audit') if sensor_time and metadata.is_file() else None
+    if isinstance(audit, dict) and audit.get('epoch_boot_us') is not None:
+        epoch = int(audit['epoch_boot_us'])
+
+        def sensor_series(rows, clock, fields, flags=()):
+            points = {}
+            for row in rows:
+                if row.get('state_id') not in ('3', '6') or not int(row.get(clock) or 0):
+                    continue
+                t = relative_ms(int(row[clock]), epoch) * .001
+                if row['state_id'] == '6' and not -.35 <= t < 0.:
+                    continue
+                if all(row.get(k) == 'True' for k in flags) and all(row.get(k) for k in fields):
+                    points.setdefault(t, [float(row[k]) for k in fields])
+            if not points:
+                raise ValueError(f'No valid {clock} samples in {decoded}')
+            times = np.array(sorted(points))
+            return times, np.array([points[t] for t in times]) * gait.RAD
+
+        time, imu = sensor_series(samples, 'body_rate_sample_time_us',
+                                  ('pitch_mekf_abs_deg', 'roll_mekf_abs_deg', 'physical_roll_rate_dps'))
+        roll, pitch, rate = imu.T
+        before = pitch[(time >= -.35) & (time < 0.)]
+        pitch_zero = np.median(before) if len(before) else np.interp(0., time, pitch)
+        if not need_feet:
+            return time, roll, pitch_zero-pitch, rate, np.empty(0), np.empty((0,2))
+        ft, feet = sensor_series(frames, 'frame_us', ('left_deg', 'right_deg'), CAMERA_FLAGS)
+        zeros = [audit.get('initial_left_rad'), audit.get('initial_right_rad')]
+        zeros = [v if v is not None else np.interp(0., ft, leg) for v, leg in zip(zeros, feet.T)]
+        return time, roll, pitch_zero-pitch, rate, ft, feet-zeros
+
+    body = [row for row in samples
             if row['state_id'] == '3' and row['t_test_ms'] and row['roll_mekf_abs_deg']
             and row['roller_applied_current_mA'] != '']
     if not body:
@@ -31,16 +67,18 @@ def recorded_motion(decoded):
     fields = ('t_test_ms', 'pitch_mekf_abs_deg', 'roll_mekf_abs_deg', 'physical_roll_rate_dps')
     matrix = np.array([[float(row[name]) for name in fields] for row in body])
     time, idx = np.unique(matrix[:, 0]*.001, return_index=True)
+    # CAD +pitch is forward. The IMU sagittal channel increases backward on the walker.
+    roll, pitch, rate = matrix[idx, 1:].T * gait.RAD
+    if not need_feet:
+        return time, roll, pitch[0]-pitch, rate, np.empty(0), np.empty((0,2))
     flags = ('timestamp_valid', 'zero_ready', 'left_valid', 'right_valid',
              'left_control_range_ok', 'right_control_range_ok')
     feet = np.array([[float(row[k]) for k in ('measurement_time_us', 'left_deg', 'right_deg')]
-                     for row in read('foot_angles.csv')
+                     for row in frames
                      if row['state_id'] == '3' and all(row[k] == 'True' for k in flags)])
     if not len(feet):
         raise ValueError(f'No valid paired foot angles in {decoded}')
     foot_time, fi = np.unique(feet[:, 0]*1.e-6, return_index=True)
-    # CAD +pitch is forward. The IMU sagittal channel increases backward on the walker.
-    roll, pitch, rate = matrix[idx, 1:].T * gait.RAD
     return time, roll, pitch[0]-pitch, rate, foot_time, (feet[fi, 1:]-feet[fi[0], 1:])*gait.RAD
 
 

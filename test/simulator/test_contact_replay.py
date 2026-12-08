@@ -1,10 +1,12 @@
 import csv
 import importlib.util
+import json
 import math
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'analysis/simulator'))
 AVAILABLE = all(importlib.util.find_spec(name) for name in ('numpy', 'mujoco'))
@@ -12,11 +14,53 @@ if AVAILABLE:
     import mujoco as mj
     import numpy as np
     from contact_replay import (configure_contact, drive_and_heading, heading_distance,
-                                november_contact_hypothesis, position_rate)
+                                november_contact_hypothesis, position_rate, replay)
+    from foot_release_phase import CAMERA_FLAGS
+    from fore_aft_trials import recorded_motion
 
 
 @unittest.skipUnless(AVAILABLE, 'simulator dependencies required')
 class ContactReplayTests(unittest.TestCase):
+    def test_body_constraints_leave_current_playback_identical_without_foot_data(self):
+        fields = ('state_id','t_test_ms','pitch_mekf_abs_deg','roll_mekf_abs_deg','physical_roll_rate_dps',
+                  'roller_applied_current_mA','roller_battery_mV','gyro_heading_deg')
+        with TemporaryDirectory() as folder, patch('contact_replay.sim.run') as run:
+            decoded = Path(folder)
+            with (decoded/'timeseries.csv').open('w', newline='') as out:
+                w = csv.writer(out)
+                w.writerow(fields)
+                w.writerows([[3,0,0,0,2,150,7600,0],[3,20,1,0,2,400,7600,0]])
+            for mode, roll, pitch in [('none',False,False),('roll',True,False),('roll-pitch',True,True)]:
+                with self.subTest(mode=mode):
+                    replay(decoded, .020, None, measured_body=mode)
+                    refs = run.call_args.kwargs
+                    self.assertEqual(callable(refs['observed_roll']), roll)
+                    self.assertEqual(callable(refs['observed_pitch']), pitch)
+                    self.assertEqual(refs['controller'].command(None, 2), 150)
+                    self.assertEqual(refs['controller'].command(None, 4), 400)
+
+    def test_sensor_replay_uses_prestart_pose_and_frame_time_across_clock_wrap(self):
+        epoch = 2**32-1000
+        with TemporaryDirectory() as folder:
+            path = Path(folder)
+            (path/'metadata.json').write_text(json.dumps({'step_energy_audit': {
+                'epoch_boot_us':epoch, 'initial_left_rad':.1, 'initial_right_rad':-.2}}))
+            with (path/'timeseries.csv').open('w', newline='') as out:
+                w = csv.writer(out)
+                w.writerow(['state_id','body_rate_sample_time_us','pitch_mekf_abs_deg',
+                            'roll_mekf_abs_deg','physical_roll_rate_dps'])
+                w.writerows([[6,epoch-5000,1,6,12], [3,1000,2,8,14], [3,1000,20,80,140]])
+            with (path/'foot_angles.csv').open('w', newline='') as out:
+                w = csv.writer(out)
+                w.writerow(['state_id','frame_us','left_deg','right_deg',*CAMERA_FLAGS])
+                w.writerow([3,2000,10,-5,*([True]*len(CAMERA_FLAGS))])
+                w.writerow([3,7000,99,99,False,*([True]*(len(CAMERA_FLAGS)-1))])
+            t, roll, pitch, rate, ft, feet = recorded_motion(path, sensor_time=True)
+        np.testing.assert_allclose(t, [-.005,.002])
+        np.testing.assert_allclose(np.rad2deg([roll,pitch,rate]), [[1,2],[0,-2],[12,14]])
+        np.testing.assert_allclose(ft, [.003])
+        np.testing.assert_allclose(feet, np.deg2rad([[10,-5]])-[.1,-.2])
+
     def test_contact_variant_changes_only_requested_bearing_and_spin_resistance(self):
         model = mj.MjModel.from_xml_string('''<mujoco><default>
           <joint solreffriction=".003 1" solimpfriction=".999 .9999 .0001"/>

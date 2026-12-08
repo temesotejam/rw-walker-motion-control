@@ -81,22 +81,25 @@ def november_contact_hypothesis(model, _data, at, *, sliding_friction=.15):
 
 def replay(decoded, duration, cad, *, feet=(), heading=False, arm_mm=3., soft_bearings=(),
            rear_clearance=.8, rear_com=10., foot_stiffness=20., machine=None, contact_model=None,
-           torsion_length_mm=0.):
-    """Apply logged roll, sagittal pitch and current; selectively constrain other joints.
+           torsion_length_mm=0., measured_body='roll-pitch'):
+    """Replay the applied current with the chosen measured torso angles as constraints.
 
     Measured feet/heading are interpolated offline, so this never estimates control
     performance. Altering softness changes joint-friction solver impedance only.
     """
     if not np.isfinite(duration) or duration < sim.SAMPLE:
         raise ValueError('Duration must include at least one simulated control interval')
+    if measured_body not in ('roll-pitch', 'roll', 'none'):
+        raise ValueError('measured_body must be roll-pitch, roll or none')
     if any(side not in sim.gait.FEET for side in feet) or not np.isfinite(foot_stiffness) or foot_stiffness <= 0.:
         raise ValueError('Invalid diagnostic foot or stiffness')
-    t, roll, pitch, rate, ft, angles = recorded_motion(decoded)
+    # Compare the torso and feet on the sample/exposure clock where the RWLOG records it.
+    t, roll, pitch, rate, ft, angles = recorded_motion(decoded, sensor_time=True, need_feet=bool(feet))
     td, current, volts, yaw = drive_and_heading(decoded)
     if duration > min(t[-1], td[-1])+.010 or (feet and duration > ft[-1]+.075):
         raise ValueError(f'Replay extends past the measurement in {decoded}')
     start_machine = NOMINAL if machine is None else machine
-    machine = replace(start_machine, start_roll_deg=np.rad2deg(roll[0]), voltage=volts,
+    machine = replace(start_machine, start_roll_deg=np.rad2deg(np.interp(0., t, roll)), voltage=volts,
                       free_pitch=True, roll_contact=True, wheel_model=sim.FIELD_WHEEL_MODEL,
                       rear_clearance_deg=rear_clearance, sagittal_com_mm=rear_com, bearing_arm_mm=arm_mm)
 
@@ -133,7 +136,9 @@ def replay(decoded, duration, cad, *, feet=(), heading=False, arm_mm=3., soft_be
             data.qfrc_applied[v] = damping*target_rate
 
     return sim.run(machine, sim.SELECTED, duration, cad, controller=LoggedCurrent(),
-                   observed_roll=roll_ref, observed_pitch=pitch_ref, replay_constraints=constrain)
+                   observed_roll=roll_ref if measured_body != 'none' else None,
+                   observed_pitch=pitch_ref if measured_body == 'roll-pitch' else None,
+                   replay_constraints=constrain)
 
 
 if __name__ == '__main__':
@@ -142,6 +147,8 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path, help='output trace (NPZ)')
     parser.add_argument('--cad', type=Path, default=sim.gait.plant.SOURCE)
     parser.add_argument('--duration', type=float, required=True)
+    parser.add_argument('--measured-body', choices=('roll-pitch', 'roll', 'none'), default='roll-pitch',
+                        help='torso angles imposed from the log; other angles evolve under simulated forces')
     parser.add_argument('--feet', nargs='*', choices=sim.gait.FEET, default=())
     parser.add_argument('--heading', action='store_true')
     parser.add_argument('--soft-bearings', nargs='*', choices=sim.gait.FEET, default=())
@@ -153,9 +160,10 @@ if __name__ == '__main__':
     p = parser.parse_args()
     if p.november_contact and (p.soft_bearings or p.torsion_length_mm or p.friction != NOMINAL.mu):
         parser.error('--november-contact sets the bearings, sliding friction and torsional length together')
-    a = replay(p.decoded, p.duration, p.cad, feet=p.feet, heading=p.heading,
+    a = replay(p.decoded, p.duration, p.cad, feet=p.feet, heading=p.heading, measured_body=p.measured_body,
                soft_bearings=p.soft_bearings, arm_mm=p.bearing_arm_mm,
                torsion_length_mm=p.torsion_length_mm, machine=replace(NOMINAL, mu=p.friction),
                contact_model=november_contact_hypothesis if p.november_contact else None)
     np.savez_compressed(p.output, trace=a, columns=sim.FREE_PITCH_COLUMNS,
-                        forward_mm=heading_distance(a))
+                        forward_mm=heading_distance(a), measured_body=p.measured_body,
+                        measured_feet=np.asarray(p.feet, dtype=str), measured_heading=p.heading)
