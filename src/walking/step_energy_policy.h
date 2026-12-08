@@ -5,7 +5,7 @@
 #include <cstdint>
 
 namespace step_energy {
-constexpr char kPolicyId[] = "step_energy_whole_body_v3";
+constexpr char kPolicyId[] = "step_energy_support_work_v4";
 constexpr double kPi=3.14159265358979323846, kRad=kPi/180., kDt=.005;
 constexpr double kInertia=1./(1000.*.24919524904456966), kStiffness=kInertia*113.73155224703181;
 constexpr double kRollGoal=4.9, kFootGoal=3.9, kLossGain=.18, kMissedS=.54;
@@ -34,19 +34,15 @@ class Policy {
     int side_;
     int32_t last_capture_;
     uint32_t first_tick_, last_tick_, launch_tick_;
-    bool have_tick_, aligned_, departed_, moving_;
+    bool have_tick_, aligned_, departed_, moving_, retrying_transfer_;
     double start_roll_, max_travel_, minimum_, excursion_, initial_roll_, start_excursion_, yaw_, yaw_rate_;
-    double zero_[2], foot_[2], rate_[2], loss_[2];
+    double zero_[2], foot_[2], loss_[2];
 
     void feet(const Sensors& s) {
         if (!aligned_) setAlignedFeet(s.left_rad,s.right_rad);
         if (s.capture_us<=last_capture_) return;
-        const double next[2]={s.left_rad-zero_[0],s.right_rad-zero_[1]};
-        const int32_t gap=s.capture_us-last_capture_;
-        for (int i=0; i<2; ++i) {
-            rate_[i]=last_capture_>=0 && gap<=75000 ? .5*rate_[i]+.5e6*(next[i]-foot_[i])/gap : 0.;
-            foot_[i]=next[i];
-        }
+        foot_[0]=s.left_rad-zero_[0];
+        foot_[1]=s.right_rad-zero_[1];
         last_capture_=s.capture_us;
     }
 
@@ -68,10 +64,10 @@ public:
     Policy() { reset(1); }
     void reset(int start_sign) {
         side_=start_sign>0 ? 1 : -1;
-        have_tick_=aligned_=departed_=moving_=false;
+        have_tick_=aligned_=departed_=moving_=retrying_transfer_=false;
         first_tick_=last_tick_=launch_tick_=0; last_capture_=-1;
         start_roll_=max_travel_=minimum_=excursion_=initial_roll_=start_excursion_=yaw_=yaw_rate_=0.;
-        for (int i=0;i<2;++i) zero_[i]=foot_[i]=rate_[i]=loss_[i]=0.;
+        for (int i=0;i<2;++i) zero_[i]=foot_[i]=loss_[i]=0.;
     }
     void setAlignedFeet(double left, double right) {
         if (!have_tick_ && std::isfinite(left) && std::isfinite(right)) { zero_[0]=left; zero_[1]=right; aligned_=true; }
@@ -91,6 +87,7 @@ public:
         yaw_=s.yaw_right_rad;
         const double steer=bound(-.20*(yaw_+.24*yaw_rate_)/kRad,-2.8,2.8);
         const double angle=s.angle_rad-bound(-.16*yaw_,-3.4*kRad,3.4*kRad);
+        if (!have_tick_) start_roll_=angle;
         const double v=std::isfinite(body.hip_mm_s) ? body.hip_mm_s : 0.;
         const double posture=std::isfinite(body.pitch_ahead_rad) ? bound((7.-std::abs(body.pitch_ahead_rad)/kRad)/4.,0.,1.) : 0.;
         auto foot=side_>0 ? 0 : 1;
@@ -102,7 +99,8 @@ public:
         departed_|=side_*s.rate_rad_s>.12;
         double elapsed=(s.tick-first_tick_)*kDt;
         if (elapsed>.10) {
-            if (departed_ && side_*s.rate_rad_s<-.045 && max_travel_>kRad) d.event=BodyTurn;
+            if (departed_ && side_*s.rate_rad_s<-.045 && max_travel_>kRad)
+                d.event=side_*angle<0. ? MissedTransfer : BodyTurn;
             else if (side_*angle>1.8*kRad && fresh && excursion_>=goal+bound(.10*v,0.,3.)) d.event=FootTravel;
             else if (side_*angle>1.8*kRad && side_*angle>=(kRollGoal-.40*side_*steer)*kRad) d.event=RollTarget;
             else if (elapsed>kMissedS && max_travel_<1.2*kRad) d.event=MissedTransfer;
@@ -110,20 +108,25 @@ public:
         if (d.event) {
             if (fresh && int64_t(s.capture_us)>=int64_t(first_tick_)*5000)
                 loss_[foot]=bound(.9*loss_[foot]+kLossGain*(goal-excursion_),-.6,1.6);
-            side_=-side_; foot=1-foot; goal=kFootGoal-side_*steer;
+            // When the wheel can still accelerate in this direction, finish the missed transfer.
+            const bool wheel_can_assist=side_*s.encoder_rpm<kLimitRpm-kTaperRpm;
+            retrying_transfer_=d.event==MissedTransfer && side_*angle<0. && wheel_can_assist;
+            if (!retrying_transfer_) side_=-side_;
+            foot=side_>0 ? 0 : 1; goal=kFootGoal-side_*steer;
             first_tick_=s.tick; start_roll_=angle; minimum_=foot_[foot]; departed_=false;
             max_travel_=excursion_=elapsed=0.;
         }
 
         d.swing_side=side_; d.elapsed_s=elapsed; d.foot_goal_mm=goal; d.excursion_mm=excursion_;
         d.energy_mj=500.*(kInertia*s.rate_rad_s*s.rate_rad_s+kStiffness*angle*angle);
-        const double reference=(kRollGoal-1.+2.*bound(v/16.,0.,1.)*posture)*kRad;
+        // A failed transfer needs lateral work even while the hip has no forward speed.
+        const double transfer_gain=retrying_transfer_ ? 1. : bound(v/16.,0.,1.);
+        const double reference=(kRollGoal-1.+2.*transfer_gain*posture)*kRad;
         d.target_mj=500.*kStiffness*reference*reference;
         const bool outward=side_*angle>0. && side_*s.rate_rad_s>0.;
-        d.foot_ahead_mm=kSoleArmMm*(foot_[foot]+(fresh ? .08*rate_[foot] : 0.));
-        const double excess=std::fmax(0.,d.foot_ahead_mm-std::fmax(kFootGoal,.27*v));
+        d.foot_ahead_mm=kSoleArmMm*foot_[foot]; // Measured reach, reported on the camera clock.
         double room=bound(.80+.10*std::fmax(0.,goal-excursion_)+std::fmax(0.,loss_[foot]),.70,1.40);
-        if (outward) room*=bound(1.-.13*excess,.12,1.)*std::fmax(.35,posture);
+        if (outward) room*=std::fmax(.35,posture);
         else room=std::fmax(room,1.25);
         d.loss_mj=.95+(!outward && elapsed>.3 ? .55 : 0.);
         d.correction_mj=loss_[foot]; d.yaw_mj=-.20*side_*steer;

@@ -67,13 +67,14 @@ class Machine:
     camera_phase_ticks: Optional[int] = None  # First exposure on the 5-tick frame clock; None replays preloaded images.
     roll_contact: bool = False
     contact_height_band_m: float = .0015  # Effective pad-height tolerance, identified on twelve older runs.
-    free_pitch: bool = False  # Experimental whole-body model, without a forward leg stop.
+    free_pitch: bool = False  # Allow the torso to tip about its fore-aft pitch joint.
     sagittal_com_mm: float = 0.  # Whole-assembly COM along CAD +Y (rear) relative to the leg axis.
     bearing_arm_mm: float = 0.   # Effective load-dependent hinge friction torque per N (mm).
     unloaded_hinge_fraction: float = 1.  # Fraction of neutral friction remaining with the foot in the air.
     bearing_viscous_m_s: float = 0.  # Passive viscous loss per N of ground load, N m s / (rad N).
     rear_clearance_deg: Optional[float] = None  # Effective backward leg clearance between arm and housing.
     sole_contact_time_s: float = .003  # Compliant normal-contact time constant for both soles.
+    forward_stop_deg: Optional[float] = None  # Physical forward stop on both passive legs.
 
 
 @dataclass(frozen=True)
@@ -552,7 +553,8 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
                          machine.mu, machine.pitch_deg, .00015, 1., 120., True,
                          machine.left_loss, machine.right_loss, machine.right_heel_relief_mm,
                          free_pitch=machine.free_pitch, sagittal_com_mm=machine.sagittal_com_mm,
-                         rear_clearance_deg=machine.rear_clearance_deg, sole_contact_time_s=machine.sole_contact_time_s)
+                         rear_clearance_deg=machine.rear_clearance_deg, sole_contact_time_s=machine.sole_contact_time_s,
+                         forward_stop_deg=machine.forward_stop_deg)
     d = mj.MjData(m)
     roll = m.joint('roll').dofadr[0]
     heading = m.joint('heading').dofadr[0]

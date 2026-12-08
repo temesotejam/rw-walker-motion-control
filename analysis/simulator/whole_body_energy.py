@@ -1,5 +1,5 @@
 """PC trial: share wheel work between support exchanges using observed hip and leg motion."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import numpy as np
@@ -25,9 +25,11 @@ class Settings:
     roll_goal_deg: float = 4.924563376528153
     heading_to_roll: float = -.16
     heading_to_foot_mm_deg: float = -.20
+    mechanical_stop: bool = False
 
 
-FIRMWARE = Settings(missed_transfer_s=.54, foot_travel_mm=3.9, loss_gain_mj_mm=.18, roll_goal_deg=4.9)
+STEP4 = Settings(missed_transfer_s=.54, foot_travel_mm=3.9, loss_gain_mj_mm=.18, roll_goal_deg=4.9)
+FIRMWARE = replace(STEP4, mechanical_stop=True)
 
 
 class EventEnergy:
@@ -37,6 +39,7 @@ class EventEnergy:
         self.side = start_sign
         self.start_time = self.start_roll = self.max_travel = 0.
         self.departed = False
+        self.retrying_transfer = False
         self.loss_mj = [0., 0.]
         self.foot_min = self.excursion = 0.
         self.aligned_feet = self.last_feet = None
@@ -142,6 +145,8 @@ class EventEnergy:
         self.excursion = max(self.excursion, LEG_ARM_MM*(f[foot]-self.foot_min))
         posture = bound((7.-abs(pitch)/RAD)/4., 0., 1.) if math.isfinite(pitch) else 0.
         angle = roll-self.roll_centre(yaw, f, v)
+        if self.cfg.mechanical_stop and self.last_tick<0:
+            self.start_roll=angle
         self.max_travel = max(self.max_travel, self.side*(angle-self.start_roll))
         self.departed |= self.side*rate > .12
 
@@ -154,11 +159,16 @@ class EventEnergy:
         event = 0
         if elapsed > .10 and (turned or reached or stalled):
             event = 1 if turned else (2 if foot_reached else 3) if reached else 4
+            if self.cfg.mechanical_stop and event==1 and self.side*angle<0.:
+                event=4
             if fresh and capture_us>=self.start_tick*5000:
                 self.loss_mj[foot] = bound(.9*self.loss_mj[foot]+self.cfg.loss_gain_mj_mm*(goal-self.excursion),
                                            -.6, 1.6)
-            self.side = -self.side
-            foot = 1-foot
+            wheel_can_assist = self.side*rpm < 550.-95.
+            self.retrying_transfer = self.cfg.mechanical_stop and event==4 and self.side*angle<0. and wheel_can_assist
+            if not self.retrying_transfer:
+                self.side = -self.side
+            foot = 0 if self.side>0 else 1
             self.start_time, self.start_roll = now, angle
             self.start_tick = tick
             goal = self.cfg.foot_travel_mm-self.side*steering
@@ -167,15 +177,20 @@ class EventEnergy:
             self.foot_min = f[foot]
 
         energy = .5*(baseline.I_ROLL*rate*rate+baseline.STIFFNESS*angle*angle)*1000.
-        reference = (self.cfg.roll_goal_deg-1.+2.*bound(v/16., 0., 1.)*posture)*RAD
+        transfer_gain = 1. if self.retrying_transfer else bound(v/16., 0., 1.)
+        reference = (self.cfg.roll_goal_deg-1.+2.*transfer_gain*posture)*RAD
         target_energy = 500.*baseline.STIFFNESS*reference**2
         outward = self.side*angle > 0. and self.side*rate > 0.
-        foot_ahead = LEG_ARM_MM*(f[foot]+(.08*self.leg_rate[foot] if fresh else 0.))
-        excess = max(0., foot_ahead-max(self.cfg.foot_travel_mm, .27*v))
+        foot_ahead = LEG_ARM_MM*f[foot]
+        if not self.cfg.mechanical_stop and fresh:
+            foot_ahead += LEG_ARM_MM*.08*self.leg_rate[foot]
         missing = self.cfg.foot_travel_mm-self.side*steering-self.excursion
         room = bound(.80+.10*max(0., missing)+max(0., self.loss_mj[foot]), .70, 1.40)
         if outward:
-            room *= bound(1.-.13*excess, .12, 1.)*max(.35, posture)
+            if not self.cfg.mechanical_stop:
+                excess = max(0., foot_ahead-max(self.cfg.foot_travel_mm, .27*v))
+                room *= bound(1.-.13*excess, .12, 1.)
+            room *= max(.35, posture)
         else:
             room = max(room, 1.25)
         loss = .95+(.55 if not outward and elapsed>.3 else 0.)

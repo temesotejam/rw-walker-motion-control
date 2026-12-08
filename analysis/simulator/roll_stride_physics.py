@@ -145,11 +145,13 @@ def clearance_geometry(arcs, amplitude, side):
 
 def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_height_mm, free_yaw, left_loss_nm,
           right_loss_nm=0., right_heel_relief_mm=0., free_pitch=False, sagittal_com_mm=0., rear_clearance_deg=None,
-          sole_contact_time_s=.003):
+          sole_contact_time_s=.003, forward_stop_deg=None):
     if not math.isfinite(sole_contact_time_s) or sole_contact_time_s <= 0.:
         raise ValueError('Sole contact response time must be positive')
     if rear_clearance_deg is not None and (not math.isfinite(rear_clearance_deg) or rear_clearance_deg < 0.):
         raise ValueError('Backward foot clearance must be nonnegative')
+    if forward_stop_deg is not None and (not math.isfinite(forward_stop_deg) or forward_stop_deg <= 0.):
+        raise ValueError('Forward mechanical foot stop must be positive')
     root = Element('mujoco', model='CAD passive legs on a flat floor')
     SubElement(root, 'compiler', angle='degree', inertiafromgeom='false')
     SubElement(root, 'option', timestep=str(dt), gravity=f'0 0 {-GRAVITY}',
@@ -183,10 +185,13 @@ def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_heigh
     inertial(body, torso_mass, torso_center, groups['body'][2])
     for side in PARTS:
         leg = SubElement(body, 'body', name=side)
-        # The CAD leg arm approaches its fixed bearing housing on the return
-        # side. MuJoCo requires two range endpoints; the upper one is unreachable.
-        limits = {} if rear_clearance_deg is None else dict(limited='true', range=f'{-rear_clearance_deg} 1e9',
-                       solreflimit='.003 1', solimplimit='.97 .995 .00015')
+        # Positive hinge motion swings the foot forward. Only the plant receives the stop.
+        limits = {}
+        if rear_clearance_deg is not None or forward_stop_deg is not None:
+            lower = -rear_clearance_deg if rear_clearance_deg is not None else -1e9
+            upper = forward_stop_deg if forward_stop_deg is not None else 1e9
+            limits = dict(limited='true', range=f'{lower} {upper}',
+                          solreflimit='.003 1', solimplimit='.97 .995 .00015')
         SubElement(leg, 'joint', name=side+'_foot', axis='-1 0 0', damping=str(drag),
                    frictionloss=str(left_loss_nm if side=='left' else right_loss_nm), **limits)
         inertial(leg, leg_mass[side], groups[side][1], groups[side][2])

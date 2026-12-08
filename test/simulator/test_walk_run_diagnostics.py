@@ -24,11 +24,12 @@ if has_physics:
 
 def write_decision_log(path, block, decisions, writes):
     """Construct a v56 transport independently of the decoder's extension struct constants."""
-    whole = block['policy']=='step_energy_whole_body_v3'
+    whole = block['policy'] in ('step_energy_whole_body_v3','step_energy_support_work_v4')
     row_bytes = 160 if whole else 144
     metadata = json.dumps({'diagnostic_build_id':'PC fixture','step_energy_audit':block,
                            'walking_energy':{'revision':block['policy'],
-                                             'control_math_revision':23 if whole else (22 if block['policy']=='step_energy_transfer_v2' else 21),
+                                             'control_math_revision':{'step_energy_support_work_v4':24,'step_energy_whole_body_v3':23,
+                                                                      'step_energy_transfer_v2':22}.get(block['policy'],21),
                                              'target_step_proxy_mm':8,'roll_energy_reference_deg':7.3}}).encode()
     sample = bytes(struct.calcsize(converter.SAMPLE_FORMAT_V56))
     driver_data = b''.join(struct.pack('<IIhBB', *w) for w in writes)
@@ -88,6 +89,47 @@ int main(int argc,char** argv) {
 @unittest.skipUnless(has_physics, 'install optional simulator dependencies')
 class WalkRunDiagnosticsTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
+    def test_missed_crossing_retains_support_and_foot_peak_does_not_cut_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest=Path(tmp)
+            probe=build_wire_probe(dest)
+            for sign in (-1,1):
+                def evaluate(poses, hip_speed=0., wheel_rpm=0.):
+                    lines=[f'{sign} 0 0']
+                    for tick,angle,rate,leg in poses:
+                        feet=(leg,0.) if sign>0 else (0.,leg)
+                        lines.append(f'{tick} {tick*5000} {np.radians(sign*angle)} {sign*rate} 0 {wheel_rpm} '
+                                     f'{np.radians(feet[0])} {np.radians(feet[1])} 1 1 {hip_speed} 0 {tick*5000}')
+                    target=dest/'rows.bin'
+                    subprocess.run([str(probe),str(target)],input='\n'.join(lines),text=True,check=True)
+                    return [dict(zip(converter.WHOLE_BODY_FIELDS,r)) for r in
+                            converter.WHOLE_BODY_DECISION.iter_unpack(target.read_bytes())]
+                failed=evaluate([(0,-6.,.3,0.),(15,-2.,.3,0.),(32,-1.,-.1,0.)])
+                self.assertEqual((failed[-1]['event'],failed[-1]['swing_side']),(4,sign))
+                missed=[(0,-6.,.3,0.),(15,-2.,.3,0.),(32,-1.,-.1,0.)]
+                for rpm,expected in ((-550.,sign),(454.,sign),(455.,-sign),(550.,-sign)):
+                    row=evaluate(missed,wheel_rpm=sign*rpm)[-1]
+                    self.assertEqual((row['event'],row['swing_side']),(4,expected))
+                arrived=evaluate([(0,-6.,.3,0.),(15,-2.,.3,0.),(32,1.,-.1,0.)])
+                self.assertEqual((arrived[-1]['event'],arrived[-1]['swing_side']),(1,-sign))
+                poses=[(0,-6.,.3,0.),(15,-2.,.3,0.),(32,-1.,-.1,0.),(40,0.,.3,0.),(61,5.,.3,0.)]
+                fast=evaluate(poses,16.)
+                for speed in (0.,-10.,-9999.):
+                    slow=evaluate(poses,speed)
+                    self.assertLess(slow[0]['target_mj'],fast[0]['target_mj'])
+                    for j in (2,3):
+                        self.assertEqual(slow[j]['target_mj'],fast[j]['target_mj'])
+                        self.assertEqual(slow[j]['submitted_ma'],fast[j]['submitted_ma'])
+                    self.assertEqual((slow[4]['event'],slow[4]['swing_side']),(3,-sign))
+                    self.assertLess(slow[4]['target_mj'],fast[4]['target_mj'])
+                caps=[]
+                for peak in (8.,10.,12.):
+                    row=evaluate([(0,2.,.2,0.),(5,2.1,.2,peak)])[-1]
+                    self.assertAlmostEqual(row['foot_ahead_mm'],80.8*np.radians(peak),places=4)
+                    caps.append((row['work_cap_mj'],row['submitted_ma']))
+                self.assertEqual(len(set(caps)),1)
+
+    @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
     def test_event_work_replay_both_start_directions_with_gaps_and_estimator_warmup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -114,7 +156,7 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
                                 f'{left} {right} {seq} {seq} {hip} {pitch} {now}')
                 path=root/'decisions.bin'
                 subprocess.run([str(probe),str(path)],input='\n'.join(rows),text=True,check=True)
-                block=dict(revision=2,policy='step_energy_whole_body_v3',available=True,start_sign=sign,period_us=5000,
+                block=dict(revision=2,policy='step_energy_support_work_v4',available=True,start_sign=sign,period_us=5000,
                            initial_left_rad=.01,initial_right_rad=-.02,epoch_boot_us=1000000,seal_boot_us=11000000,
                            count=len(rows)-1,capacity=6000,dropped=0,write_count=0,write_dropped=0,write_capacity=6064)
                 full=root/'test.rwlog'
@@ -138,7 +180,7 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
     def test_actual_firmware_record_layout_and_decisions(self):
         tests = '1 0.01012345678912345 -.012\n0 0 .0003 .2 0 0 .01012345678912345 -.012 0 0 0 0 217\n4 5137 .033 .8 .001 521.22 .019 -.017 2 2 13 .02 20410\n'
-        block = dict(revision=2,policy='step_energy_whole_body_v3',available=True,start_sign=1,period_us=5000,
+        block = dict(revision=2,policy='step_energy_support_work_v4',available=True,start_sign=1,period_us=5000,
                      initial_left_rad=.01012345678912345,initial_right_rad=-.012,epoch_boot_us=321000,seal_boot_us=420000,
                      count=2,dropped=0,capacity=6000,write_count=0,write_dropped=0,write_capacity=6064)
         with tempfile.TemporaryDirectory() as tmp:

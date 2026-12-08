@@ -26,7 +26,7 @@ import whole_body_energy as whole_body
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
-from convert_rwlog_to_csv import (convert, periodic_foot_rows, STEP_ENERGY_POLICIES, STEP_ENERGY_TRANSFER, WHOLE_BODY_POLICY, step_energy_layout,
+from convert_rwlog_to_csv import (convert, periodic_foot_rows, STEP_ENERGY_POLICIES, STEP_ENERGY_TRANSFER, WHOLE_BODY_POLICIES, SUPPORT_WORK_POLICY, step_energy_layout,
                                   STEP_ENERGY_FLAG_NAMES, STEP_ENERGY_WRITE_FIELDS)
 
 DT = plant.SAMPLE
@@ -399,7 +399,7 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
         result['pc_step_energy_internal_state'] = 'unsupported decision archive revision or policy'
         return result
     fields = layout[1]
-    is_whole = block['policy']==WHOLE_BODY_POLICY
+    is_whole = block['policy'] in WHOLE_BODY_POLICIES
     result.update(policy=block['policy'], configuration=block)
     if block.get('available') is False:
         result['pc_step_energy_internal_state'] = 'declared policy; firmware reports no audit was available for this recording'
@@ -438,9 +438,12 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
     settings = step_model.TRANSFER_V2 if block['policy'] == STEP_ENERGY_TRANSFER else step_model.FROZEN
     replay = algebra_start = None
     if start in (-1,1) and block.get('period_us')==5000:
-        replay = whole_body.EventEnergy(whole_body.FIRMWARE,start,sink.append) if is_whole else step_model.StepEnergy(settings,start,sink.append)
         if is_whole:
-            algebra_start = whole_body.EventEnergy(whole_body.FIRMWARE,start)
+            policy = whole_body.FIRMWARE if block['policy']==SUPPORT_WORK_POLICY else whole_body.STEP4
+            replay = whole_body.EventEnergy(policy,start,sink.append)
+            algebra_start = whole_body.EventEnergy(policy,start)
+        else:
+            replay = step_model.StepEnergy(settings,start,sink.append)
     if replay and all(block.get(s) is not None for s in ('initial_left_rad','initial_right_rad')):
         replay.set_aligned_feet(block['initial_left_rad'],block['initial_right_rad'])
         if algebra_start is not None:

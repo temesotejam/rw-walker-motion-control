@@ -19,6 +19,20 @@ if has_physics:
 
 @unittest.skipUnless(has_physics, 'install the optional MuJoCo simulator dependencies')
 class PitchWheelTests(unittest.TestCase):
+    def test_forward_mechanical_stop_preserves_each_rear_clearance(self):
+        if not gait.plant.SOURCE.is_file():
+            self.skipTest('requires the supplied walker CAD')
+        args=(*gait.plant.read_cad(gait.plant.SOURCE)[:2], .0005, 3, .20, .4, .00015, 1., 120., True, .006)
+        open_model=gait.plant.build(*args)
+        stopped=gait.plant.build(*args,forward_stop_deg=10.)
+        both=gait.plant.build(*args,rear_clearance_deg=.8,forward_stop_deg=10.)
+        for side in ('left_foot','right_foot'):
+            self.assertFalse(open_model.joint(side).limited[0])
+            self.assertTrue(stopped.joint(side).limited[0])
+            self.assertLess(stopped.joint(side).range[0], -math.pi)
+            self.assertAlmostEqual(stopped.joint(side).range[1], math.radians(10.))
+            np.testing.assert_allclose(both.joint(side).range,np.radians([-.8,10.]))
+
     def test_field_stress_switches_only_the_plant_and_exercises_each_start_direction(self):
         stress = step_energy.field_cases(716043, stress=True)
         self.assertEqual(len(stress), 24)

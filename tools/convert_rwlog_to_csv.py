@@ -49,7 +49,9 @@ CSV_COLUMNS_V56 = ['time_s'] + [field[1] for field in FIELDS_V56] + ['roller_pos
 STEP_ENERGY_POLICY = 'step_energy_frozen_v1'
 STEP_ENERGY_TRANSFER = 'step_energy_transfer_v2'
 WHOLE_BODY_POLICY = 'step_energy_whole_body_v3'
-STEP_ENERGY_POLICIES = (STEP_ENERGY_POLICY, STEP_ENERGY_TRANSFER, WHOLE_BODY_POLICY)
+SUPPORT_WORK_POLICY = 'step_energy_support_work_v4'
+WHOLE_BODY_POLICIES = (WHOLE_BODY_POLICY, SUPPORT_WORK_POLICY)
+STEP_ENERGY_POLICIES = (STEP_ENERGY_POLICY, STEP_ENERGY_TRANSFER, *WHOLE_BODY_POLICIES)
 STEP_ENERGY_DECISION = struct.Struct('<6d14fIIiIIIIIhhHbb')
 WHOLE_BODY_DECISION = struct.Struct(STEP_ENERGY_DECISION.format+'4f')
 STEP_ENERGY_FIELDS = (
@@ -70,7 +72,7 @@ STEP_ENERGY_WRITE_FIELDS = ('sequence', 'boot_us', 'current_ma', 'ok', 'kind')
 
 def step_energy_layout(block):
     if isinstance(block,dict):
-        if block.get('revision')==2 and block.get('policy')==WHOLE_BODY_POLICY:
+        if block.get('revision')==2 and block.get('policy') in WHOLE_BODY_POLICIES:
             return WHOLE_BODY_DECISION, WHOLE_BODY_FIELDS
         if block.get('revision')==1 and block.get('policy') in (STEP_ENERGY_POLICY,STEP_ENERGY_TRANSFER):
             return STEP_ENERGY_DECISION, STEP_ENERGY_FIELDS
