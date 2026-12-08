@@ -1,11 +1,13 @@
 """PC-only fore/aft experiments on the existing CAD, with no forward leg stop."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
 import csv
 from dataclasses import replace
-from functools import lru_cache
+from functools import lru_cache, partial
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import mujoco as mj
 import numpy as np
@@ -125,7 +127,7 @@ def fork(job):
                 final_deg=angles[-1], backward_20=min(angles)<=-20., forward_20=max(angles)>=20.)
 
 
-def walking_cases(seed, count, changing):
+def walking_cases(seed, count, changing, *, november_contact=False, unrestricted_return=False):
     rng = np.random.default_rng(seed+3)
     com = 10.*((rng.permutation(count)+rng.random(count))/count)
     arm = 1.5+7.5*((rng.permutation(count)+rng.random(count))/count)
@@ -140,6 +142,12 @@ def walking_cases(seed, count, changing):
         if changing:
             changes = tuple(replace(c, friction=.2+2.*(c.friction-.2), drive_scale=1.+2.*(c.drive_scale-1.),
                                     restoring_scale=1.+2.*(c.restoring_scale-1.)) for c in changes)
+        if november_contact:
+            # Carry identical relative perturbations into the comparison centred on mu=.15.
+            machine = replace(machine, mu=.75*machine.mu)
+            changes = tuple(replace(c, friction=.75*c.friction) for c in changes)
+        if unrestricted_return:
+            machine = replace(machine, rear_clearance_deg=None)
         yield replace(case, machine=machine, changes=changes)
 
 
@@ -161,19 +169,57 @@ class TimeRamp(gait.Sensors):
         return max(-limit, min(limit, super().command(machine, tick, *data)))
 
 
-def walk(job):
+class Unpowered:
+    def command(self, *_args):
+        return 0.
+
+
+def walk(job, *, november_contact=False, native_library=None):
     case, method, cad, save = job
-    if method == 'event':
-        control = event.OnboardSensors(case, event.Settings())
+    native = None
+    if native_library is not None and method in ('firmware_event','deployed'):
+        from firmware_closed_loop import NativePolicy
+        native = NativePolicy(native_library,method=='firmware_event',case)
+        control = gait.Sensors(case,gait.TRANSFER_V2)
+        control.control = native
+        control.observe_attitude = native.observe_attitude
+    elif method in ('firmware_event', 'event'):
+        control = event.OnboardSensors(case, event.FIRMWARE if method=='firmware_event' else event.Settings())
+    elif method == 'idle':
+        control = Unpowered()
     else:
         adapter = TimeRamp if method == 'time_ramp' else gait.Sensors
         control = adapter(case, gait.TRANSFER_V2)
-    trace = sim.run(case.machine, sim.SELECTED, 30., cad, controller=control, changes=case.changes)
-    trace = before_sagittal_stop(trace)
+    configure = None
+    if november_contact:
+        # Imported here because contact replay also uses recorded_motion from this module.
+        from contact_replay import november_contact_hypothesis
+        configure = partial(november_contact_hypothesis, sliding_friction=case.changes[0].friction)
+    try:
+        raw = sim.run(case.machine, sim.SELECTED, 30., cad, controller=control, changes=case.changes,
+                      replay_constraints=configure)
+    finally:
+        if native is not None:
+            native.close()
+    trace = before_sagittal_stop(raw)
     if save:
         np.savez_compressed(save, trace=trace, columns=np.array(sim.FREE_PITCH_COLUMNS))
     result = gait.score(trace, 30.)
+    pitch_excursion = (trace[:, 18]-trace[0, 18])/gait.RAD
+    if result['complete']:
+        stop = 'complete'
+    elif len(trace) < len(raw) or abs(trace[-1,18]) >= 30.*gait.RAD:
+        stop = 'backward_approach' if pitch_excursion[-1]<0. else 'forward_approach'
+    else:
+        stop = 'lateral_stop'
     return dict(case=case.name, method=method, duration_s=float(trace[-1, 0]),
+                stop=stop, initial_direction=case.machine.sign, rear_clearance_deg=case.machine.rear_clearance_deg,
+                november_contact=november_contact, native_firmware=native is not None,
+                sliding_friction=[change.friction for change in case.changes],
+                final_lateral_left_mm=float(trace[-1,5]), final_heading_right_deg=float(trace[-1,3]/gait.RAD),
+                pitch_extrema_deg=[float(pitch_excursion.min()), float(pitch_excursion.max())],
+                small_and_aligned=bool(result['continued_small_initial'] and result['yaw_deg']<=15.
+                                       and result['lateral_mm']<=max(15., .20*result['forward_mm'])),
                 first_current_ma=next((float(v) for v in trace[:, 13] if abs(v)>1.), 0.), **result)
 
 
@@ -192,8 +238,11 @@ if __name__ == '__main__':
     walking.add_argument('--seed', required=True, type=int)
     walking.add_argument('--count', type=int, default=24)
     walking.add_argument('--changing', action='store_true')
-    walking.add_argument('--methods', nargs='+', choices=['event', 'deployed', 'time_ramp'],
-                         default=['event', 'deployed', 'time_ramp'])
+    walking.add_argument('--november-contact', action='store_true', help='use the contact model checked on November floor tracks')
+    walking.add_argument('--unrestricted-return', action='store_true', help='also free the backward leg return at the bearing housing')
+    walking.add_argument('--native', action='store_true', help='host-compile the C++ policy and feed its integer mA back into the plant')
+    walking.add_argument('--methods', nargs='+', choices=['firmware_event', 'event', 'deployed', 'time_ramp', 'idle'],
+                         default=None)
     walking.add_argument('--save-case', help='save the event trace for this case next to the result')
     args = parser.parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -202,11 +251,23 @@ if __name__ == '__main__':
                 for t in args.at for com, arm in ((5., 3.), (7., 2.), (9., 6.)) for v in args.speeds]
         worker = fork
     else:
-        jobs = [(c, m, args.cad, args.output.with_suffix('.npz') if m=='event' and c.name==args.save_case else None)
-                for c in walking_cases(args.seed, args.count, args.changing) for m in args.methods]
-        worker = walk
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        records = list(pool.map(worker, jobs))
+        if args.methods is None:
+            args.methods = ['firmware_event','deployed','idle'] if args.native else ['event','deployed','time_ramp']
+        if args.native and not set(args.methods)<= {'firmware_event','deployed','idle'}:
+            parser.error('--native accepts the firmware_event, deployed and idle methods')
+        save_method = next((m for m in args.methods if m in ('firmware_event', 'event')), None)
+        cases = walking_cases(args.seed, args.count, args.changing, november_contact=args.november_contact,
+                              unrestricted_return=args.unrestricted_return)
+        jobs = [(c, m, args.cad, args.output.with_suffix('.npz') if m==save_method and c.name==args.save_case else None)
+                for c in cases for m in args.methods]
+        worker = partial(walk, november_contact=args.november_contact)
+    with ExitStack() as resources:
+        if args.experiment=='walk' and args.native:
+            from firmware_closed_loop import build_library
+            temporary = resources.enter_context(TemporaryDirectory())
+            worker = partial(worker, native_library=build_library(temporary,compare_step3='deployed' in args.methods))
+        with ProcessPoolExecutor(max_workers=args.workers) as pool:
+            records = list(pool.map(worker, jobs))
     args.output.write_text(json.dumps(records, indent=2, allow_nan=False), encoding='utf-8')
     if args.experiment == 'forks':
         print('hip mm/s, conditions, backward >20 deg, forward >20 deg')

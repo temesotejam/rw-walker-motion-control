@@ -10037,8 +10037,10 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
   if (stepEnergyWalking()) {
     json += ",\"walking_energy\":{\"revision\":\"";
     json += step_energy::kPolicyId;
-    json += "\",\"control_math_revision\":22,"
-            "\"target_step_proxy_mm\":8,\"roll_energy_reference_deg\":7.3,\"decision_period_us\":5000,"
+    json += "\",\"control_math_revision\":23,"
+            "\"target_foot_excursion_mm\":3.9,\"roll_event_deg\":4.9,\"speed_window_ms\":600,\"decision_period_us\":5000,"
+            "\"work_axis\":\"5deg_stroke_toward_selected_support\",\"pitch_ahead_positive\":\"forward\","
+            "\"event_codes\":[\"hold\",\"roll_reversal\",\"foot_excursion\",\"roll_target\",\"missed_transfer\"],"
             "\"current_limit_mA\":800,\"rpm_taper_start\":455,\"rpm_taper_end\":550}";
     return;
   }

@@ -110,7 +110,12 @@ function footTargetWalking(s = latest) {
   return stepEnergyWalking(s) || /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-step[123]-start1$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-step[1-4]-start1$/.test(s?.diagnostic_build_id || '');
+}
+function stepEnergyProfile(s) {
+  if (s?.walking_profile) return s.walking_profile;
+  if (s?.diagnostic_build_id?.endsWith('step4-start1')) return 'step_energy_whole_body_v3';
+  return s?.diagnostic_build_id?.endsWith('step3-start1') ? 'step_energy_transfer_v2' : 'step_energy_frozen_v1';
 }
 function pitchWalking(s = latest) {
   return s?.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase6-start1';
@@ -290,8 +295,7 @@ function renderOffline() {
   $('run-adaptation').textContent = requestedAdaptation === null
     ? '学習補正の設定はWeb復帰後に確認します。'
     : `開始要求：予測誤差の学習補正 ${requestedAdaptation ? '使用する' : '使用しない'}`;
-  if (walking && stepEnergyWalking()) renderWalkingProfile(latest?.walking_profile ||
-    (latest?.diagnostic_build_id?.endsWith('step3-start1') ? 'step_energy_transfer_v2' : 'step_energy_frozen_v1'));
+  if (walking && stepEnergyWalking()) renderWalkingProfile(stepEnergyProfile(latest));
   for (const id of ['pitch', 'current', 'right', 'left', 'fps']) $(id).textContent = '—';
   $('guide').textContent = `本体で制御・観測・記録を行います。開始5秒＋測定${['work_control','bridge_probe_batch','bridge_probe_extended','bridge_probe_positive_current'].includes(requestedEnergyModel) ? 30 : 15}秒＋終了5秒が予定時間です。前後90°以上の傾斜でSTOPします。横倒しは姿勢STOPの対象にしません。表示時間はPC側の目安で、実際の進行・終了を確認した値ではありません。` +
     (walkingAdmissionTrial() ? ' 前後の持続逸脱でも入力を停止します。' : '');
@@ -385,7 +389,9 @@ function render(s) {
   renderGaitTurn(s.gait_turn);
   if (singleWalkingBuild(s)) {
     $('work-title').textContent = '歩行のエネルギー制御';
-    $('work-description').textContent = s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-step3-start1'
+    $('work-description').textContent = stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_whole_body_v3'
+      ? '左右の足を前後にそろえて開始してください。30秒間、腰の推定前進速度、胴体の傾き、左右の足の前振れを使って、次の足へ体重を移す仕事を調節します。'
+      : s.diagnostic_build_id === 'walking-support-transfer-v39-walk8-step3-start1'
       ? '左右の足を前後にそろえてから開始してください。30秒間、左右の足の前振れと胴体の戻りを観測して歩調を上げます。各側の前後差の目標は8 mmです。'
       : stepEnergyWalking(s)
       ? '左右の足を前後にそろえてから開始してください。足角から求める前後差の目標は各側8 mm、胴体のエネルギー基準は7.3°です。30秒間、揺れと足の出方、旋回に応じてホイールの電流を更新します。'
@@ -517,7 +523,7 @@ function render(s) {
       : s.energy_model === 'bridge_inverse' ? '今回の予測式：次ピークの位置エネルギーから負側入力時間を選択'
       : s.energy_model === 'bridge' ? '今回の予測式：旧到達角予測をエネルギーに換算' : '今回の予測式：二次エネルギー式'
     : '予測式は測定開始時に確定します。';
-  renderWalkingProfile(s.walking_profile);
+  renderWalkingProfile(stepEnergyWalking(s) ? stepEnergyProfile(s) : s.walking_profile);
   $('right').textContent = f.right_valid && (!stale || terminal) ? format(f.right_deg) + '°' : '—';
   $('left').textContent = f.left_valid && (!stale || terminal) ? format(f.left_deg) + '°' : '—';
   $('fps').textContent = terminal ? '停止中' : `${format(stale ? 0 : f.fps, 1)} / ${format(f.target_fps ?? 15,0)} fps`;
@@ -594,7 +600,7 @@ async function refreshStatus(force) {
       $('connection').textContent = '接続中 · 測定状態を自動更新';
       $('state').textContent = s.state;
       $('work-start-status').textContent = ['left_transfer_carry_v1', 'left_transfer_carry_v2', 'left_transfer_carry_v3', 'left_transfer_carry_v4', 'left_transfer_carry_v5', 'left_transfer_carry_v6', 'left_transfer_carry_v7', 'event_energy_v1'].includes(s.walking_profile) ? '歩行測定中です。' : '測定中です。';
-      renderWalkingProfile(s.walking_profile);
+      renderWalkingProfile(stepEnergyWalking(s) ? stepEnergyProfile(s) : s.walking_profile);
       $('remaining').textContent = format(s.remaining_ms / 1000, 1) + ' s';
       $('pitch').textContent = format(s.pitch_deg) + '°';
       $('current').textContent = `${s.motor_mA} / ${s.actual_mA} mA`;
@@ -667,7 +673,13 @@ async function poll() {
   finally { setTimeout(poll, statusPollDelayMs()); }
 }
 function renderWalkingProfile(profile) {
-  if (profile === 'step_energy_frozen_v1' || profile === 'step_energy_transfer_v2') {
+  if (profile === 'step_energy_whole_body_v3') {
+    $('run-target').textContent = '遊脚の前振れの基準3.9 mm（機上の足角から換算）';
+    $('run-model').textContent = '胴体の揺れに必要なエネルギーと現在のエネルギーから、ホイールの仕事を求めます。';
+    $('run-percent').textContent = '足の前振れと胴体の折り返しに合わせて、荷重を移す側を切り替えます。';
+    $('run-adaptation').textContent = '機上の足角とIMUから腰の前進速度を推定し、外向きに加える仕事を調節します。';
+    $('run-brake').textContent = '始動時の加勢は最大580 mA。実際の揺れと足の前振れに応じて上限を広げます。';
+  } else if (profile === 'step_energy_frozen_v1' || profile === 'step_energy_transfer_v2') {
     $('run-target').textContent = '足の前後差の目標8 mm · 胴体のエネルギー基準7.3°';
     $('run-model').textContent = '胴体の位置・運動エネルギー、足の前後差、旋回からホイールに必要な仕事を求めます。';
     $('run-percent').textContent = profile === 'step_energy_transfer_v2'

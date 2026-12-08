@@ -1,12 +1,12 @@
 # RW Walker Motion Control
 
-リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。現在の歩行ファームは **`walking-support-transfer-v39-walk8-step3-start1`** です。
+リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。現在の歩行ファームは **`walking-support-transfer-v39-walk8-step4-start1`** です。
 
-始動前に左右の足を前後にそろえてください。左右の足が実際に振り出され、胴体が中央へ戻ったことに合わせて、基準半周期を0.470秒から最短0.417秒まで縮めます。戻りが遅れた場合は、揺れを取り戻すための仕事を優先します。足角から求める前後間隔の目標は左右それぞれ8 mm、胴体側の基準は7.3°、判断周期は5 msです。床上の実歩幅・前進は動画で確認します。[制御則と未使用条件での試験](docs/SUPPORT_TRANSFER_V39.md#step3-transfer) · [入出力と決定ログの形式](docs/SUPPORT_TRANSFER_V39.md#step-energy-firmware)
+始動前に左右の足を前後にそろえてください。step4は、機上カメラの足角とIMUから腰の前進速度を推定し、次の支持へ体重を移すための仕事を5 msごとに求めます。始動時の加勢は最大580 mAで、胴体と足の動きに応じて増やします。遊脚の前振れの基準は足角換算3.9 mmです。床上の一歩、前進と旋回は動画で検証します。[制御則と実測による検証](docs/SUPPORT_TRANSFER_V39.md#whole-body-step4) · [機体の版と試験状況](CURRENT_STATUS_20261109.md)
 
 ## 歩行実験で使うもの
 
-1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk8-step3-start1)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
+1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk8-step4-start1)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
 2. **測定とログ保存**　USBを外してバッテリー給電に切り替え、機体のWi-Fiに接続します。[測定画面](http://192.168.4.1/)で通常始動か逆始動を選んで「歩行を開始（30秒）」を押します。終了後は「RWLOGを取得・再開」で各走を保存します。[足目標と実験手順](docs/SUPPORT_TRANSFER_V39.md#foot-placement)
 
 保存したログをCSVに展開するときは `python tools/convert_rwlog_to_csv.py run.rwlog --out analysis/local/my-run` を実行します。直近で実機確認した版・結果・未確認点は[研究の引き継ぎ](CURRENT_STATUS_20261109.md)にあります。
@@ -44,17 +44,17 @@ python tools/prepare_foot_periodic40_flasher.py
 
 ## ファイル別の役割
 
-本体の自作コードは123件です。ビルド生成物と各自の測定データは集計の対象外です。
+本体の自作コードは124件です。ビルド生成物と各自の測定データは集計の対象外です。
 
 | 場所 | 件数 | どこで使うか |
 | --- | ---: | --- |
-| [src/](src/README.md#ファイル別の役割) | 124 | 本体コード123件と案内1件。現行歩行の数式と、計測・実行・通信の入口をまとめています。 |
+| [src/](src/README.md#ファイル別の役割) | 125 | 本体コード124件と案内1件。現行歩行の数式と、計測・実行・通信の入口をまとめています。 |
 | web/ | 4 | 機体が配信し、PCやスマートフォンのブラウザーで動く測定画面。 |
 | flasher/ | 7 | PCで開く書き込みページと配布設定。 |
 | third_party/ | 6 | カメラ用の外部ドライバー、出典、ライセンス。 |
 | [tools/](tools/README.md#ファイル別の役割) | 12 | PCでのログ取得・変換、書き込み準備、ビルド時の処理。 |
-| [test/](test/README.md#ファイル別の役割) | 83 | 回帰試験、模擬機器、無駆動の実機通信試験。 |
-| [analysis/](analysis/README.md#ファイル別の役割) | 79 | 測定後の研究、シミュレータ、CAD・動画による姿勢の再構成。 |
+| [test/](test/README.md#ファイル別の役割) | 85 | 回帰試験、模擬機器、無駆動の実機通信試験。 |
+| [analysis/](analysis/README.md#ファイル別の役割) | 84 | 測定後の研究、シミュレータ、CAD・動画による姿勢の再構成。 |
 | [.github/workflows/mast3r.yml](.github/workflows/mast3r.yml) | 1 | GitHubで合成映像から3D復元環境を検証する。 |
 | docs/ | 3 | 支持移行とエネルギー制御の仕様・仮定。 |
 | ルート直下 | 8 | 設定、起動コマンド、引き継ぎ、ライセンス等。 |

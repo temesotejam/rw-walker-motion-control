@@ -26,6 +26,10 @@ struct Quaternion {
       : w(w_), x(x_), y(y_), z(z_) {}
 };
 
+inline float unitQuaternionRollRad(const Quaternion& q) {
+  return std::atan2(2.0f*(q.w*q.x + q.y*q.z), 1.0f - 2.0f*(q.x*q.x + q.y*q.y));
+}
+
 struct EulerDeg {
   float roll;
   float pitch;

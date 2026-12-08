@@ -94,7 +94,7 @@ int main(){
 #if WALKING_RETURN_HISTORY
 #if WALKING_STEP_ENERGY
       assert(measured == Profile::StepEnergy);
-      assert(!std::strcmp(walking_trial::name(measured),"step_energy_transfer_v2"));
+      assert(!std::strcmp(walking_trial::name(measured),"step_energy_whole_body_v3"));
       assert(!r.isEventEnergyProfile() && !r.isRecoveryWalkingProfile());
 #elif WALKING_EVENT_ENERGY
       assert(!std::strcmp(walking_trial::name(measured),"event_energy_v1") && r.isEventEnergyProfile());

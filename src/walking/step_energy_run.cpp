@@ -21,6 +21,8 @@ void ExperimentRunner::beginStepEnergyWalking() {
   const double left = aligned.valid() ? aligned.left() * step_energy::kRad : NAN;
   const double right = aligned.valid() ? aligned.right() * step_energy::kRad : NAN;
   if (aligned.valid()) step_energy_policy_.setAlignedFeet(left, right);
+  const auto& attitude = status_.mekf_attitude;
+  step_body_motion_.reset(attitude.valid ? -mekf6::unitQuaternionRollRad(attitude.quaternion) : NAN, left, right);
   step_foot_capture_us_ = -1;
   step_turn_side_ = 0;
   step_saw_outward_ = step_reported_peak_ = false;
@@ -63,7 +65,8 @@ void ExperimentRunner::updateStepEnergyWalking(const RollerTelemetry& feedback) 
   const uint32_t boot_us = static_cast<uint32_t>(now);
   const auto& att = status_.mekf_attitude;
   uint16_t guard = 0;
-  if (!att.valid || !att.sample_us || boot_us - att.sample_us > 10000 ||
+  const float pitch_forward = att.valid ? -mekf6::unitQuaternionRollRad(att.quaternion) : NAN;
+  if (!std::isfinite(pitch_forward) || !att.sample_us || boot_us - att.sample_us > 10000 ||
       !status_.body_rate_sample_time_us || boot_us - status_.body_rate_sample_time_us > 10000 ||
       !imu_->acquisitionHealthy()) guard |= Imu;
   if (!status_.steering.gyro_valid || !std::isfinite(status_.steering.yaw_deg)) guard |= Heading;
@@ -85,15 +88,24 @@ void ExperimentRunner::updateStepEnergyWalking(const RollerTelemetry& feedback) 
       raw_mekf_pitch_abs_deg_ * step_energy::kRad, status_.physical_roll_rate_dps * step_energy::kRad,
       (step_yaw_zero_deg_ - status_.steering.yaw_deg) * step_energy::kRad,
       feedback.speed_rpm, step_left_rad_, step_right_rad_};
+  if (!(guard & (Imu | Heading))) {
+    // A capture uses the latest attitude already published by its exposure.
+    // Its IMU/rate acquisition is within the 10 ms freshness guard above.
+    step_body_motion_.attitude(time_us, sensors.angle_rad, sensors.rate_rad_s,
+                               -sensors.yaw_right_rad, pitch_forward);
+  }
+  if (step_foot_capture_us_>=0) step_body_motion_.feet(step_foot_capture_us_,step_left_rad_,step_right_rad_);
   step_energy_log::Io io{};
   step_energy::Decision decision{};
+  decision.body=step_body_motion_.motion(time_us);
   io.decision_us = time_us;
   io.left_sequence = io.right_sequence = step_foot_sequence_;
   io.applied_sequence = feedback.applied_command_sequence;
   io.applied_boot_us = feedback.applied_command_time_us;
   io.applied_ma = feedback.applied_current_mA;
-  if (!(guard & (NoFoot | Imu | Heading | Wheel | FootExpired))) {
-    decision = step_energy_policy_.step(sensors);
+  // An inhibited motor must not consume the launch allowance or train leg losses.
+  if (!(guard & ~FootAging)) {
+    decision = step_energy_policy_.step(sensors,decision.body,time_us);
     io.evaluated = true;
     if (!decision.valid) guard |= InvalidDecision;
   }
@@ -117,7 +129,7 @@ void ExperimentRunner::updateStepEnergyWalking(const RollerTelemetry& feedback) 
   if (status_.pulse_active && ((previous > 0) != (io.submitted_ma > 0) || previous == 0))
     ++status_.pulse_id;
   if (decision.valid)
-    observeStepEnergyTurn(decision.swing_side, sensors.angle_rad, sensors.rate_rad_s, time_us / 1000U);
+    observeStepEnergyTurn(sensors.angle_rad>=0. ? 1 : -1, sensors.angle_rad, sensors.rate_rad_s, time_us / 1000U);
 }
 
 // The cycle display compares real right/left peaks. Count the first measured

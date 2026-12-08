@@ -20,7 +20,7 @@ int main() {
     step_energy::Sensors s{tick,int32_t(tick*5000)-30000,.04,.28,.01,180.,.11,.12};
     Io io{}; io.evaluated=true; io.decision_us=tick*5000+247;
     io.submit_called=true; io.submit_ok=true; io.guard_mask=256; io.request_sequence=tick+1;
-    auto decision=law.step(s);
+    auto decision=law.step(s,whole_body::Motion{},io.decision_us);
     a.add(encode(s,decision,io));
     a.addWrite(epoch+io.decision_us,{tick+1,epoch+io.decision_us+52,7,1,CurrentWrite});
   }

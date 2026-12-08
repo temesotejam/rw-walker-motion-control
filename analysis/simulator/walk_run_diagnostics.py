@@ -22,10 +22,11 @@ import pitch_machine_run as plant
 from foot_release_phase import CAMERA_FLAGS, relative_ms
 from load_transfer_replay import PassiveFeet
 import robust_step_energy as step_model
+import whole_body_energy as whole_body
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
-from convert_rwlog_to_csv import (convert, periodic_foot_rows, STEP_ENERGY_POLICIES, STEP_ENERGY_TRANSFER, STEP_ENERGY_FIELDS,
+from convert_rwlog_to_csv import (convert, periodic_foot_rows, STEP_ENERGY_POLICIES, STEP_ENERGY_TRANSFER, WHOLE_BODY_POLICY, step_energy_layout,
                                   STEP_ENERGY_FLAG_NAMES, STEP_ENERGY_WRITE_FIELDS)
 
 DT = plant.SAMPLE
@@ -393,9 +394,12 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
                   pc_step_energy_internal_state='unavailable: the StepEnergy decision archive is absent; model internals are not imputed')
     if block is None:
         return result
-    if not isinstance(block,dict) or block.get('revision') != 1 or block.get('policy') not in STEP_ENERGY_POLICIES:
+    layout = step_energy_layout(block)
+    if layout is None:
         result['pc_step_energy_internal_state'] = 'unsupported decision archive revision or policy'
         return result
+    fields = layout[1]
+    is_whole = block['policy']==WHOLE_BODY_POLICY
     result.update(policy=block['policy'], configuration=block)
     if block.get('available') is False:
         result['pc_step_energy_internal_state'] = 'declared policy; firmware reports no audit was available for this recording'
@@ -432,13 +436,19 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
     start = block.get('start_sign')
     sink = []
     settings = step_model.TRANSFER_V2 if block['policy'] == STEP_ENERGY_TRANSFER else step_model.FROZEN
-    replay = step_model.StepEnergy(settings,start,sink.append) if start in (-1,1) and block.get('period_us')==5000 else None
+    replay = algebra_start = None
+    if start in (-1,1) and block.get('period_us')==5000:
+        replay = whole_body.EventEnergy(whole_body.FIRMWARE,start,sink.append) if is_whole else step_model.StepEnergy(settings,start,sink.append)
+        if is_whole:
+            algebra_start = whole_body.EventEnergy(whole_body.FIRMWARE,start)
     if replay and all(block.get(s) is not None for s in ('initial_left_rad','initial_right_rad')):
         replay.set_aligned_feet(block['initial_left_rad'],block['initial_right_rad'])
+        if algebra_start is not None:
+            algebra_start.set_aligned_feet(block['initial_left_rad'],block['initial_right_rad'])
     inspected = []
     sensors_errors, algebra_errors = [], []
-    term_errors = {field:[] for field in STEP_ENERGY_FIELDS[6:20]}
-    discrete_errors = dict(swing_side=0,input_side=0,torque_limited=0,rpm_limited=0)
+    term_errors = {field:[] for field in fields[6:20]+(fields[-2:] if is_whole else ())}
+    discrete_errors = dict.fromkeys(('swing_side','event' if is_whole else 'input_side','torque_limited','rpm_limited'),0)
     validity_disagreements = 0
     accept_counts = {}
     submitted_checks = dict(compared=0,mismatched=0,guarded_zero=0,replay_unavailable=0)
@@ -479,28 +489,42 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
         predicted = algebra = None
         if evaluated and replay is not None:
             feet = np.array([value('left_rad'),value('right_rad')])
+            extra = dict(motion=(value('hip_mm_s'),value('pitch_ahead_rad')),decision_us=int(r['decision_us'])) if is_whole else {}
             predicted = replay.command(tick,capture/5000. if capture>=0 else -1.,value('angle_rad'),value('rate_rad_s'),
-                                       value('yaw_right_rad'),value('encoder_rpm'),feet)
+                                       value('yaw_right_rad'),value('encoder_rpm'),feet,**extra)
             regenerated_valid = bool(sink)
             validity_disagreements += int(regenerated_valid != bool(valid))
             if valid and regenerated_valid and np.isfinite(value('output_ma')):
                 sensors_errors.append(predicted-value('output_ma'))
                 replay_row = sink[-1]
-                for name, expected in zip(discrete_errors,replay_row[2:6]):
+                discrete = ([(key,replay_row[key]) for key in discrete_errors] if is_whole else zip(discrete_errors,replay_row[2:6]))
+                terms = ([(key,replay_row[key]) for key in term_errors] if is_whole else zip(term_errors,replay_row[12:26]))
+                for name, expected in discrete:
                     discrete_errors[name] += int(int(expected)!=int(r[name]))
-                for name, expected in zip(term_errors,replay_row[12:26]):
+                for name, expected in terms:
                     if np.isfinite(value(name)):
                         term_errors[name].append(float(expected)-value(name))
             else:
                 predicted = None
             sink.clear()
         if valid and evaluated:
-            work = value('target_mj')-value('energy_mj')+sum(value(k) for k in ('loss_mj','correction_mj','foot_mj','yaw_mj'))
-            phase = value('phase_rad')+settings.lead_s*value('phase_rate_rad_s')
-            unconstrained = .001*work*np.cos(phase)*step_model.CURRENT_LIMIT/(step_model.WORK_ANGLE*step_model.DRIVE_TORQUE)
+            work = value('target_mj')-value('energy_mj')+sum(value(k) for k in ('loss_mj','correction_mj','yaw_mj'))
+            if is_whole:
+                work = value('swing_side')*np.clip(work,-min(.55,value('energy_mj')),value('work_cap_mj'))
+            else:
+                work = (work+value('foot_mj'))*np.cos(value('phase_rad')+settings.lead_s*value('phase_rate_rad_s'))
+            unconstrained = .001*work*step_model.CURRENT_LIMIT/(step_model.WORK_ANGLE*step_model.DRIVE_TORQUE)
             limited = np.clip(unconstrained,-step_model.CURRENT_LIMIT,step_model.CURRENT_LIMIT)
             room = step_model.RPM_LIMIT-(1. if limited>=0. else -1.)*value('encoder_rpm')
             algebra = limited*np.clip(room/step_model.TAPER_RPM,0.,1.)
+            if is_whole and algebra_start is not None:
+                feet = np.array([value('left_rad'),value('right_rad')])
+                if algebra_start.aligned_feet is None:
+                    algebra_start.set_aligned_feet(*feet)
+                if algebra_start.launch_tick is None:
+                    algebra_start.launch_tick=tick
+                algebra = algebra_start.starting_current(algebra,(tick-algebra_start.launch_tick)*whole_body.DT,value('angle_rad'),value('rate_rad_s'),
+                                                         feet-algebra_start.aligned_feet)
             err = algebra-value('output_ma')
             if np.isfinite(err):
                 algebra_errors.append(err)
@@ -546,10 +570,15 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
             status = 'not_submitted'
         accept_counts[status] = accept_counts.get(status,0)+1
         # Preserve exact double sensor inputs even when clipping masks their errors in the output.
-        stored = [float(r[name]) if r.get(name) not in ('',None) else None for name in STEP_ENERGY_FIELDS[:20]]
-        stored += [int(r[name]) for name in STEP_ENERGY_FIELDS[20:]]
+        stored = [(int(r[name]) if 20<=i<33 else float(r[name])) if r.get(name) not in ('',None) else None
+                  for i,name in enumerate(fields)]
         lag = 1000.*(wrote-decision) if wrote is not None else None
         derived = [predicted,algebra,lag,measured_ma,read_lag]
+        if is_whole:
+            # Power at the measured roll velocity if the requested torque is delivered.
+            # Current readback and real displacement are independent measurements.
+            power=1000.*step_model.DRIVE_TORQUE/step_model.CURRENT_LIMIT*value('submitted_ma')*value('rate_rad_s')
+            derived.append(power if valid and evaluated and int(r['submit_called']) else None)
         if block['policy'] == STEP_ENERGY_TRANSFER:
             mechanical = 500.*(step_model.I_ROLL*value('rate_rad_s')**2 + step_model.STIFFNESS*value('angle_rad')**2)
             derived.extend([mechanical, value('energy_mj')-mechanical] if evaluated and valid else [None,None])
@@ -563,8 +592,9 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
     active = [r for r in decisions if int(r['valid']) and not int(r['fore_aft_guard'])]
     def samples(field):
         return np.array([float(r[field]) for r in active])
-    result['longest_heading_lock_s'] = step_model.heading_lock_seconds(samples('tick'),samples('angle_rad'),
-            samples('input_side'),samples('requested_ma'),samples('yaw_mj'),samples('work_mj'))
+    if not is_whole:
+        result['longest_heading_lock_s'] = step_model.heading_lock_seconds(samples('tick'),samples('angle_rad'),
+                samples('input_side'),samples('requested_ma'),samples('yaw_mj'),samples('work_mj'))
     diff = np.diff(ticks)
     scheduling = np.array([int(r['decision_us']) for r in decisions])-ticks*block.get('period_us',5000)
     for check in image_checks.values():
@@ -584,10 +614,10 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
                   sensor_replay=errors(sensors_errors),work_reconstruction=errors(algebra_errors),
                   replay_discrete_disagreements=discrete_errors,
                   replay_term_errors={k:dict(count=len(v),max_abs=max(map(abs,v)) if v else None) for k,v in term_errors.items()},
-                  decision_columns=list(STEP_ENERGY_FIELDS)+['write_outcome','driver_accepted_ma','sensor_replay_submitted_ma','sensor_replay_ma',
+                  decision_columns=list(fields)+['write_outcome','driver_accepted_ma','sensor_replay_submitted_ma','sensor_replay_ma',
                                     'reconstructed_from_work_ma','write_latency_ms','first_fresh_readback_ma','readback_after_write_ms']+
                                    (['mechanical_roll_energy_mj','outward_work_margin_mj','replayed_nominal_half_s','replayed_return_work_mj']
-                                    if block['policy']==STEP_ENERGY_TRANSFER else []),
+                                    if block['policy']==STEP_ENERGY_TRANSFER else ['commanded_body_power_mW'] if is_whole else []),
                   decisions=inspected, driver_write_columns=list(STEP_ENERGY_WRITE_FIELDS),
                   driver_writes=[[int(w[n]) for n in STEP_ENERGY_WRITE_FIELDS] for w in writes],
                   signals=dict(output_ma='Signed policy output before hardware submission. Only meaningful for evaluated, valid decisions.',

@@ -48,14 +48,19 @@ CSV_COLUMNS_V56 = ['time_s'] + [field[1] for field in FIELDS_V56] + ['roller_pos
 # The base v56 sensor layout is identical for recordings with and without them.
 STEP_ENERGY_POLICY = 'step_energy_frozen_v1'
 STEP_ENERGY_TRANSFER = 'step_energy_transfer_v2'
-STEP_ENERGY_POLICIES = (STEP_ENERGY_POLICY, STEP_ENERGY_TRANSFER)
+WHOLE_BODY_POLICY = 'step_energy_whole_body_v3'
+STEP_ENERGY_POLICIES = (STEP_ENERGY_POLICY, STEP_ENERGY_TRANSFER, WHOLE_BODY_POLICY)
 STEP_ENERGY_DECISION = struct.Struct('<6d14fIIiIIIIIhhHbb')
+WHOLE_BODY_DECISION = struct.Struct(STEP_ENERGY_DECISION.format+'4f')
 STEP_ENERGY_FIELDS = (
     'angle_rad', 'rate_rad_s', 'yaw_right_rad', 'encoder_rpm', 'left_rad', 'right_rad',
     'phase_rad', 'phase_rate_rad_s', 'step_mm', 'target_mj', 'energy_mj', 'loss_mj',
     'correction_mj', 'foot_mj', 'yaw_mj', 'work_mj', 'raw_ma', 'requested_ma', 'rpm_room', 'output_ma',
     'tick', 'decision_us', 'capture_us', 'left_sequence', 'right_sequence', 'request_sequence',
     'applied_sequence', 'applied_boot_us', 'submitted_ma', 'applied_ma', 'bits', 'swing_side', 'input_side')
+WHOLE_BODY_FIELDS = (STEP_ENERGY_FIELDS[:6]+('elapsed_s','foot_goal_mm','excursion_mm','target_mj','energy_mj',
+                     'loss_mj','correction_mj','foot_ahead_mm','yaw_mj','work_mj','raw_ma','requested_ma','rpm_room','output_ma')
+                     +STEP_ENERGY_FIELDS[20:-1]+('event','hip_mm_s','pitch_ahead_rad','work_cap_mj','commanded_stroke_work_mj'))
 STEP_ENERGY_FLAG_NAMES = ('foot_missing', 'imu_guard', 'yaw_guard', 'wheel_guard', 'fore_aft_guard',
                           'roller_guard', 'policy_guard', 'submission_failed', 'camera_age_warning',
                           'camera_age_stop', 'evaluated', 'valid', 'torque_limited', 'rpm_limited',
@@ -63,21 +68,30 @@ STEP_ENERGY_FLAG_NAMES = ('foot_missing', 'imu_guard', 'yaw_guard', 'wheel_guard
 STEP_ENERGY_WRITE = struct.Struct('<IIhBB')
 STEP_ENERGY_WRITE_FIELDS = ('sequence', 'boot_us', 'current_ma', 'ok', 'kind')
 
+def step_energy_layout(block):
+    if isinstance(block,dict):
+        if block.get('revision')==2 and block.get('policy')==WHOLE_BODY_POLICY:
+            return WHOLE_BODY_DECISION, WHOLE_BODY_FIELDS
+        if block.get('revision')==1 and block.get('policy') in (STEP_ENERGY_POLICY,STEP_ENERGY_TRANSFER):
+            return STEP_ENERGY_DECISION, STEP_ENERGY_FIELDS
+    return None
+
 
 def write_step_energy(data, header, metadata, out_dir):
     """Read the in-file little-endian control/driver tables only for their declared schema."""
     block = metadata.get('step_energy_audit')
     if block is None:
         return
-    if (header['format_version'] != 56 or not isinstance(block,dict) or
-            block.get('revision') != 1 or block.get('policy') not in STEP_ENERGY_POLICIES):
+    layout=step_energy_layout(block)
+    if header['format_version'] != 56 or layout is None:
         # Future policies may define different records. Their base sensor data remains readable.
         return
+    record, fields = layout
     count, writes = header['event_count'], header['summary_count']
     if (any(type(block.get(k)) is not int or block[k]<0 for k in
             ('count','capacity','dropped','write_count','write_capacity','write_dropped','epoch_boot_us','seal_boot_us')) or
             not count == block['count'] <= block['capacity'] or not writes == block['write_count'] <= block['write_capacity'] or
-            header['event_row_size'] not in ((STEP_ENERGY_DECISION.size,) if count else (0,STEP_ENERGY_DECISION.size)) or
+            header['event_row_size'] not in ((record.size,) if count else (0,record.size)) or
             header['summary_row_size'] not in ((STEP_ENERGY_WRITE.size,) if writes else (0,STEP_ENERGY_WRITE.size)) or
             header['summaries_offset'] != header['samples_offset']+header['sample_count']*header['log_sample_size'] or
             header['events_offset'] != header['summaries_offset']+writes*header['summary_row_size'] or
@@ -85,9 +99,9 @@ def write_step_energy(data, header, metadata, out_dir):
         raise ValueError('StepEnergy archive count, capacity, offsets or record size mismatch')
     with (out_dir/'step_energy_decisions.csv').open('w', encoding='utf8',newline='') as stream:
         writer = csv.writer(stream)
-        writer.writerow(STEP_ENERGY_FIELDS+STEP_ENERGY_FLAG_NAMES)
-        for item in STEP_ENERGY_DECISION.iter_unpack(memoryview(data)[header['events_offset']:header['crc_offset']]):
-            bits = item[-3]
+        writer.writerow(fields+STEP_ENERGY_FLAG_NAMES)
+        for item in record.iter_unpack(memoryview(data)[header['events_offset']:header['crc_offset']]):
+            bits = item[30]
             # Unavailable/inactive sensor values can be NaN; keep them visibly missing in CSV.
             row = [value if math.isfinite(value) else '' for value in item]
             writer.writerow(row + [(bits>>n)&1 for n in range(len(STEP_ENERGY_FLAG_NAMES))])
@@ -1422,7 +1436,7 @@ def write_walking_energy_diagnostics(metadata: dict, out_dir: Path) -> int:
     if isinstance(block, dict) and block.get('revision') in STEP_ENERGY_POLICIES and 'records' not in block:
         # This profile stores settings here. Its decision rows are in the binary audit.
         audit = metadata.get('step_energy_audit')
-        if isinstance(audit, dict) and audit.get('revision') == 1 and audit.get('policy') == block['revision']:
+        if step_energy_layout(audit) is not None and audit['policy'] == block['revision']:
             return 0
     if not isinstance(block, dict) or not isinstance(block.get('records'), list):
         raise ValueError('Invalid walking energy diagnostics')

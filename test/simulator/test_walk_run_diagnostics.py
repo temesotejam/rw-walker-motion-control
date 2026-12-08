@@ -24,14 +24,16 @@ if has_physics:
 
 def write_decision_log(path, block, decisions, writes):
     """Construct a v56 transport independently of the decoder's extension struct constants."""
+    whole = block['policy']=='step_energy_whole_body_v3'
+    row_bytes = 160 if whole else 144
     metadata = json.dumps({'diagnostic_build_id':'PC fixture','step_energy_audit':block,
                            'walking_energy':{'revision':block['policy'],
-                                             'control_math_revision':22 if block['policy']=='step_energy_transfer_v2' else 21,
+                                             'control_math_revision':23 if whole else (22 if block['policy']=='step_energy_transfer_v2' else 21),
                                              'target_step_proxy_mm':8,'roll_energy_reference_deg':7.3}}).encode()
     sample = bytes(struct.calcsize(converter.SAMPLE_FORMAT_V56))
     driver_data = b''.join(struct.pack('<IIhBB', *w) for w in writes)
     decision_data = (decisions if isinstance(decisions, bytes) else
-                     b''.join(struct.pack('<6d14fIIiIIIIIhhHbb', *d) for d in decisions))
+                     b''.join(struct.pack('<6d14fIIiIIIIIhhHbb'+('4f' if whole else ''), *d) for d in decisions))
     hsize = struct.calcsize(converter.HEADER_FORMAT)
     samples = hsize + len(metadata)
     summaries = samples + len(sample)
@@ -39,7 +41,7 @@ def write_decision_log(path, block, decisions, writes):
     end = events + len(decision_data)
     h = dict(magic=b'RWLOG01\0',format_version=56,header_size=hsize,run_id=2,run_start_us=block['epoch_boot_us'],
              metadata_json_size=len(metadata),sample_count=1,log_sample_size=len(sample),summary_count=len(writes),
-             event_count=len(decision_data)//144,event_row_size=144,summary_row_size=12,flags=1,samples_offset=samples,
+             event_count=len(decision_data)//row_bytes,event_row_size=row_bytes,summary_row_size=12,flags=1,samples_offset=samples,
              summaries_offset=summaries,events_offset=events,crc_offset=end)
     data = struct.pack(converter.HEADER_FORMAT,*(h.get(k,0) for k in converter.HEADER_FIELDS))+metadata+sample+driver_data+decision_data
     path.write_bytes(data+struct.pack('<I',zlib.crc32(data)))
@@ -60,12 +62,15 @@ int main(int argc,char** argv) {
     policy.reset(sign);
     policy.setAlignedFeet(left,right);
     step_energy::Sensors s{};
+    whole_body::Motion motion;
     step_energy_log::Io io{};
     while(std::cin>>s.tick>>s.capture_us>>s.angle_rad>>s.rate_rad_s>>s.yaw_right_rad
-          >>s.encoder_rpm>>s.left_rad>>s.right_rad>>io.left_sequence>>io.right_sequence) {
+          >>s.encoder_rpm>>s.left_rad>>s.right_rad>>io.left_sequence>>io.right_sequence
+          >>motion.hip_mm_s>>motion.pitch_ahead_rad>>io.decision_us) {
+        if(motion.hip_mm_s==-9999.f) motion.hip_mm_s=NAN;
+        if(motion.pitch_ahead_rad==-9999.f) motion.pitch_ahead_rad=NAN;
         io.evaluated=true;
-        io.decision_us=s.tick*5000;
-        auto d=policy.step(s);
+        auto d=policy.step(s,motion,io.decision_us);
         io.submit_called=io.submit_ok=true;  // Simulated queue. No driver result is fabricated.
         io.submitted_ma=static_cast<int16_t>(std::lround(d.output_ma));
         io.request_sequence=s.tick+1;
@@ -83,16 +88,64 @@ int main(int argc,char** argv) {
 @unittest.skipUnless(has_physics, 'install optional simulator dependencies')
 class WalkRunDiagnosticsTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
+    def test_event_work_replay_both_start_directions_with_gaps_and_estimator_warmup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            probe=build_wire_probe(root)
+            for sign in (-1,1):
+                rows=[f'{sign} .01 -.02']
+                capture=seq=-1
+                left,right=.01,-.02
+                for tick in range(2000):
+                    if tick%31 in (2,3):
+                        continue
+                    now=tick*5000+738
+                    ts=tick*.005
+                    if tick%4==0 and not 600<tick<690:
+                        capture=max(0,tick*5000-24943)
+                        seq+=1
+                        left=.01+.10*max(0.,np.sin(ts*7.))
+                        right=-.02+.19*max(0.,-np.sin(ts*7.))
+                    lean=sign*.14*np.sin(ts*7.) if ts<5. else 0.
+                    rate=sign*.98*np.cos(ts*7.) if 0.<ts<5. else 0.
+                    hip=8.+14.*np.sin(ts*3.) if .7<ts<6. else -9999.
+                    pitch=.13*np.sin(ts*3.) if tick>5 else -9999.
+                    rows.append(f'{tick} {capture} {lean} {rate} {.43*np.sin(ts)} {590.*np.sin(ts*6.)} '
+                                f'{left} {right} {seq} {seq} {hip} {pitch} {now}')
+                path=root/'decisions.bin'
+                subprocess.run([str(probe),str(path)],input='\n'.join(rows),text=True,check=True)
+                block=dict(revision=2,policy='step_energy_whole_body_v3',available=True,start_sign=sign,period_us=5000,
+                           initial_left_rad=.01,initial_right_rad=-.02,epoch_boot_us=1000000,seal_boot_us=11000000,
+                           count=len(rows)-1,capacity=6000,dropped=0,write_count=0,write_dropped=0,write_capacity=6064)
+                full=root/'test.rwlog'
+                write_decision_log(full,block,path.read_bytes(),[])
+                with redirect_stdout(io.StringIO()):
+                    converter.convert(full,root)
+                arc=diag.step_observation(root,{'step_energy_audit':block},dict(readback=diag.series({},1)),1000000)
+                self.assertEqual(arc['validity_disagreements'],0)
+                self.assertEqual(sum(arc['replay_discrete_disagreements'].values()),0)
+                self.assertGreater(arc['sensor_replay']['count'],1700)
+                self.assertEqual(arc['integer_submission_replay']['mismatched'],0)
+                self.assertLess(arc['sensor_replay']['max_abs_ma'],.003)
+                self.assertLess(arc['work_reconstruction']['max_abs_ma'],.003)
+                for name,term in arc['replay_term_errors'].items():
+                    self.assertLess(term['max_abs'],.001,name)
+                out=[dict(zip(arc['decision_columns'],v)) for v in arc['decisions']]
+                self.assertEqual(out[0]['submitted_ma'],sign*580)
+                self.assertTrue(any(r['event']==4 for r in out))
+                self.assertTrue(any(r['event'] in (1,2,3) for r in out))
+
+    @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
     def test_actual_firmware_record_layout_and_decisions(self):
-        tests = '1 0.01012345678912345 -.012\n0 -1 .0003 .2 0 0 .01012345678912345 -.012 0 0\n4 5137 .033 .8 .001 521.22 .019 -.017 2 2\n'
-        block = dict(revision=1,policy='step_energy_transfer_v2',available=True,start_sign=1,period_us=5000,
+        tests = '1 0.01012345678912345 -.012\n0 0 .0003 .2 0 0 .01012345678912345 -.012 0 0 0 0 217\n4 5137 .033 .8 .001 521.22 .019 -.017 2 2 13 .02 20410\n'
+        block = dict(revision=2,policy='step_energy_whole_body_v3',available=True,start_sign=1,period_us=5000,
                      initial_left_rad=.01012345678912345,initial_right_rad=-.012,epoch_boot_us=321000,seal_boot_us=420000,
                      count=2,dropped=0,capacity=6000,write_count=0,write_dropped=0,write_capacity=6064)
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             payload = folder/'rows.bin'
             subprocess.run([str(build_wire_probe(folder)),str(payload)],input=tests,text=True,check=True)
-            self.assertEqual(payload.stat().st_size,288)
+            self.assertEqual(payload.stat().st_size,320)
             source = folder/'fixture.rwlog'
             write_decision_log(source,block,payload.read_bytes(),[])
             with redirect_stdout(io.StringIO()):
@@ -100,13 +153,13 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
             archive = diag.step_observation(folder,{'step_energy_audit':block},dict(readback=diag.series({},1)),321000)
             self.assertEqual(archive['tick_timing']['internal_missing_ticks'],3)
             self.assertEqual(archive['decisions'][0][archive['decision_columns'].index('left_rad')],.01012345678912345)
-            self.assertEqual(archive['replay_discrete_disagreements']['input_side'],0)
+            self.assertEqual(archive['replay_discrete_disagreements']['event'],0)
             self.assertEqual(archive['sensor_replay']['count'],2)
             for row in archive['decisions']:
                 measured = dict(zip(archive['decision_columns'],row))
-                self.assertAlmostEqual(measured['mechanical_roll_energy_mj'] + measured['outward_work_margin_mj'],
-                                       measured['energy_mj'], places=5)
-                self.assertGreaterEqual(measured['outward_work_margin_mj'], -1.e-6)
+                self.assertLessEqual(measured['commanded_stroke_work_mj'],measured['work_cap_mj']+1.e-6)
+                self.assertAlmostEqual(measured['target_mj']-measured['energy_mj']+measured['loss_mj']
+                                       +measured['correction_mj']+measured['yaw_mj'],measured['work_mj'],places=5)
             self.assertLess(archive['sensor_replay']['max_abs_ma'],.001)
             self.assertEqual(archive['command_outcomes'],{'no_result_in_retained_writes':2})
             self.assertEqual(archive['integer_submission_replay']['compared'],2)

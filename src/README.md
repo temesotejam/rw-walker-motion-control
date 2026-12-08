@@ -13,13 +13,14 @@
 
 ## ファイル別の役割
 
-本体はヘッダー93件、C/C++の実装30件です。
+本体はヘッダー94件、C/C++の実装30件です。
 
 <a id="walking-control"></a>
 
 | 現在の30秒歩行 | 実装 |
 | --- | --- |
-| 足の振り出しと中央復帰による歩調調整、胴体のエネルギー、左右の補償、位相、電流への変換 | [step_energy_policy.h](walking/step_energy_policy.h) · [式と実測](../docs/SUPPORT_TRANSFER_V39.md#step3-transfer) |
+| 左右の支持切り替え、腰と脚の進みに応じた目標エネルギー、左右別損失、ホイール電流 | [step_energy_policy.h](walking/step_energy_policy.h) · [式と実測](../docs/SUPPORT_TRANSFER_V39.md#whole-body-step4) |
+| 撮影時刻のIMU姿勢と左右足角から、腰の前進速度・予測前後傾を求める | [whole_body_motion.h](walking/whole_body_motion.h) |
 | センサーの符号・撮影時刻、5 ms周期、出力許可と停止 | [step_energy_run.cpp](walking/step_energy_run.cpp) |
 | 各判断、受付電流、ドライバ書き込み結果のバイナリ記録 | [step_energy_log.h](step_energy_log.h) |
 

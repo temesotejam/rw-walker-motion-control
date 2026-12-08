@@ -275,6 +275,7 @@ private:
   void updateStepEnergyWalking(const RollerTelemetry& feedback);
   void observeStepEnergyTurn(int8_t side, double angle, double rate, uint32_t time_ms);
   step_energy::Policy step_energy_policy_;
+  whole_body::Observer step_body_motion_;
   uint64_t step_energy_epoch_us_ = 0;
   uint32_t step_energy_previous_slot_ = UINT32_MAX;
   double step_yaw_zero_deg_ = NAN;

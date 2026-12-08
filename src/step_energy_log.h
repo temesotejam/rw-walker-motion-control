@@ -16,20 +16,22 @@ struct Io {
   bool evaluated=false, submit_called=false, submit_ok=false;
 };
 
-// RWLOG v56 event rows, layout revision 1. Input doubles preserve every bit
+// RWLOG v56 event rows, layout revision 2. Input doubles preserve every bit
 // used by the policy. Term snapshots are float32; the signed queued mA is exact.
 struct Row {
   double angle_rad, rate_rad_s, yaw_right_rad, encoder_rpm, left_rad, right_rad;
-  float phase_rad, phase_rate_rad_s, step_mm, target_mj, energy_mj, loss_mj, correction_mj;
-  float foot_mj, yaw_mj, work_mj, raw_ma, requested_ma, rpm_room, output_ma;
+  float elapsed_s, foot_goal_mm, excursion_mm, target_mj, energy_mj, loss_mj, correction_mj;
+  float foot_ahead_mm, yaw_mj, work_mj, raw_ma, requested_ma, rpm_room, output_ma;
   uint32_t tick, decision_us;
   int32_t capture_us;
   uint32_t left_sequence, right_sequence, request_sequence, applied_sequence, applied_boot_us;
   int16_t submitted_ma, applied_ma;
   uint16_t bits;
-  int8_t swing_side, input_side;
+  int8_t swing_side, event;
+  float hip_mm_s, pitch_ahead_rad, work_cap_mj, commanded_stroke_work_mj;
 };
-static_assert(sizeof(Row)==144 && offsetof(Row, tick)==104 && offsetof(Row, bits)==140, "RWLOG step decision layout");
+static_assert(sizeof(Row)==160 && offsetof(Row, tick)==104 && offsetof(Row, bits)==140 && offsetof(Row, hip_mm_s)==144,
+              "RWLOG whole-body decision layout");
 
 enum WriteKind : uint8_t { CurrentWrite=1, InitializeZero=2, ExpiredBeforeWrite=3, LeaseZero=4,
                            CancelledBeforeWrite=5, SetpointOnly=6 };
@@ -44,11 +46,12 @@ inline Row encode(const step_energy::Sensors& s, const step_energy::Decision& d,
   const uint16_t bits = (io.guard_mask & 1023u) | (io.evaluated << 10) | (d.valid << 11) |
       (d.torque_limited << 12) | (d.rpm_limited << 13) | (io.submit_called << 14) | (io.submit_ok << 15);
   return {s.angle_rad,s.rate_rad_s,s.yaw_right_rad,s.encoder_rpm,s.left_rad,s.right_rad,
-          float(d.phase_rad),float(d.phase_rate_rad_s),float(d.step_mm),float(d.target_mj),float(d.energy_mj),
-          float(d.loss_mj),float(d.correction_mj),float(d.foot_mj),float(d.yaw_mj),float(d.work_mj),
+          float(d.elapsed_s),float(d.foot_goal_mm),float(d.excursion_mm),float(d.target_mj),float(d.energy_mj),
+          float(d.loss_mj),float(d.correction_mj),float(d.foot_ahead_mm),float(d.yaw_mj),float(d.work_mj),
           float(d.raw_ma),float(d.requested_ma),float(d.rpm_room),float(d.output_ma),
           s.tick,io.decision_us,s.capture_us,io.left_sequence,io.right_sequence,io.request_sequence,
-          io.applied_sequence,io.applied_boot_us,io.submitted_ma,io.applied_ma,bits,d.swing_side,d.input_side};
+          io.applied_sequence,io.applied_boot_us,io.submitted_ma,io.applied_ma,bits,d.swing_side,d.event,
+          d.body.hip_mm_s,d.body.pitch_ahead_rad,float(d.work_cap_mj),float(d.commanded_stroke_work_mj)};
 }
 
 // Borrow the unused tail of the existing sample allocation. No heap growth,

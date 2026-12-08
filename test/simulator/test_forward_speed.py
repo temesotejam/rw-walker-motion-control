@@ -3,7 +3,10 @@ from dataclasses import replace
 import importlib.util
 import math
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -20,6 +23,59 @@ if AVAILABLE:
 class SpeedTests(unittest.TestCase):
     def setUp(self):
         self.pose = Pose(0., 0., 0., 0., 0., 0., 0.)
+
+    @unittest.skipUnless(shutil.which('g++'),'C++11 compiler required')
+    def test_exact_onboard_observer_with_camera_delay_and_missing_exposures(self):
+        harness = r'''#include "walking/whole_body_motion.h"
+#include <iostream>
+#include <iomanip>
+int main(){
+    whole_body::Observer observer;
+    observer.reset(.03f,.09f,-.02f);
+    int now,capture; float roll,rate,yaw,pitch,left,right;
+    std::cout<<std::setprecision(12);
+    while(std::cin>>now>>capture>>roll>>rate>>yaw>>pitch>>left>>right){
+        observer.attitude(now,roll,rate,yaw,pitch);
+        observer.feet(capture,left,right);
+        const auto m=observer.motion(now);
+        std::cout<<m.hip_mm_s<<" "<<m.pitch_ahead_rad<<"\n";
+    }
+}'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, program = root/'observer.cpp', root/'observer.exe'
+            source.write_text(harness,encoding='utf8')
+            subprocess.run(['g++','-std=c++11','-O2','-I'+str(Path(__file__).resolve().parents[2]/'src'),
+                            str(source),'-o',str(program)],check=True)
+            reference, inputs, expected, history = ForwardSpeed(), [], [], {}
+            pitch_rate=previous=0.
+            capture=-1
+            left=.09
+            right=-.02
+            for tick in range(1000):
+                us=tick*5000
+                t=us*1e-6
+                roll=.10*math.sin(6*t)
+                rate=.6*math.cos(6*t)
+                pitch=.04*math.sin(2*t)
+                yaw=math.remainder(.75*t+2.98,2*math.pi)
+                history[us]=(roll,rate,pitch,yaw)
+                fresh=tick%5==0 and tick>=10 and (tick<260 or tick>300)
+                if fresh:
+                    capture=us-25127
+                    old=capture*1e-6
+                    left=.09+.08*max(0.,math.sin(6*old))
+                    right=-.02+.07*max(0.,-math.sin(6*old))
+                    a,r,p,y=history[5000*(capture//5000)]
+                    reference.observe(Pose(old,a,p,y,left-.09,right+.02,r))
+                inputs.append(f'{us} {capture} {roll:.12g} {rate:.12g} {yaw:.12g} {pitch+.03:.12g} {left:.12g} {right:.12g}')
+                pitch_rate+=(pitch-previous-.005*pitch_rate)/.065
+                previous=pitch
+                speed=reference.speed(t)
+                expected.append([math.nan if speed is None else speed,pitch+.1*pitch_rate])
+            result=subprocess.run([str(program)],input='\n'.join(inputs),text=True,check=True,capture_output=True)
+        values=np.fromstring(result.stdout,sep=' ').reshape(-1,2)
+        np.testing.assert_allclose(values,expected,rtol=2.e-5,atol=2.e-4,equal_nan=True)
 
     def test_stationary_and_joint_rotation_about_a_stationary_sole(self):
         same = replace(self.pose, time=.020)

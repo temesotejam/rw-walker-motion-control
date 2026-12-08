@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MOCK = r'''#pragma once
 #include "step_energy_log.h"
+#include "mekf6.hpp"
 #include "gait_turn_observer.h"
 #include <cassert>
 #include <string>
@@ -66,7 +67,7 @@ struct Frame {
 };
 struct RunnerStatus {
     struct { bool gyro_valid=true; float yaw_deg=17; } steering;
-    struct { bool valid=true; uint32_t sample_us=0; } mekf_attitude;
+    struct { bool valid=true; uint32_t sample_us=0; mekf6::Quaternion quaternion; } mekf_attitude;
     uint32_t run_id=1, trial_duration_ms=30000, trial_elapsed_ms=0, measure_elapsed_ms=0, remaining_ms=30000,
              body_rate_sample_time_us=0, pulse_id=0, sync_event_id=0;
     float physical_roll_rate_dps=0;
@@ -91,6 +92,7 @@ struct ExperimentRunner {
     struct { void cancel(const char*){} } upright_reference_capture_;
     struct { void completed(uint32_t){} } walking_restart_;
     step_energy::Policy step_energy_policy_;
+    whole_body::Observer step_body_motion_;
     uint64_t step_energy_epoch_us_=0;
     uint32_t step_energy_previous_slot_=UINT32_MAX,step_foot_sequence_=0, last_pulse_end_ms_=0;
     int32_t step_foot_capture_us_=-1;
@@ -180,8 +182,8 @@ void startup_and_camera() {
     t.frame(19,275000); r.status_.steering.yaw_deg=20; auto back=t.run(280000);
     assert((back.bits&1023)==0 && back.left_sequence==19 && back.right_sequence==19 && back.submitted_ma!=0);
     assert(near(back.yaw_right_rad,-3*step_energy::kRad));
-    const double coast=std::fmod(last.phase_rad+(back.tick-last.tick)*.005*last.phase_rate_rad_s,2*step_energy::kPi);
-    assert(std::abs(back.phase_rad-coast)<2e-6);  // No synthetic commands in missed or expired slots.
+    assert(std::abs(back.elapsed_s-last.elapsed_s-(back.tick-last.tick)*.005)<2e-6);
+    assert(std::isnan(back.hip_mm_s));  // Sparse images cannot silently establish floor speed.
     assert(r.real_logger.rows.size()==11);
 }
 void guards_and_stop() {
@@ -193,7 +195,7 @@ void guards_and_stop() {
     t.sensors(25000); r.status_.body_rate_sample_time_us-=10001; r.updateDispatch(); assert(has(r.real_logger.rows.back(),2));
     r.status_.steering.gyro_valid=false; auto heading=t.run(30000); assert(has(heading,4) && heading.submitted_ma==0);
     r.status_.steering.gyro_valid=true; r.fore_aft=false; auto guard=t.run(35000);
-    assert(has(guard,16|(1u<<10)) && guard.submitted_ma==0 && !r.status_.pulse_active);
+    assert(has(guard,16) && !has(guard,1u<<10) && guard.submitted_ma==0 && !r.status_.pulse_active);
     r.fore_aft=true; r.real_roller.fb.error_raw=1; auto device=t.run(40000); assert(has(device,32) && device.submitted_ma==0);
     r.real_roller.fb.error_raw=0; r.real_roller.fb.speed_rpm=NAN; auto bad=t.run(45000);
     // Policy was called (bit 10) and rejected the non-finite input (bit 11 clear).
@@ -205,6 +207,37 @@ void guards_and_stop() {
     auto count=r.real_logger.rows.size(); r.real_roller.accept=true; t.run(65000); assert(r.real_logger.rows.size()==count);
     Trial broken; broken.r.real_logger.allocate=false; broken.arm();
     assert(broken.r.status_.state==ExperimentState::ESTOP && broken.r.real_roller.current==0 && broken.r.real_logger.rows.empty());
+}
+void delayed_first_observation() {
+    for (int sign : {1,-1}) {
+        for (uint32_t first : {0u,1300000u}) {
+            Trial t(sign);t.arm();
+            if(first) {
+                assert(t.run(0).submitted_ma==0);
+                t.frame(1,first-5000); t.r.fore_aft=false;
+                auto held=t.run(first-5000); assert(held.submitted_ma==0 && !has(held,1u<<10));
+                t.r.fore_aft=true;
+            }
+            t.frame(1,first);
+            auto d=t.run(first);
+            assert(d.swing_side==sign && d.event==step_energy::NoEvent && d.elapsed_s==0.f);
+            assert(d.submitted_ma==580*sign);
+        }
+    }
+}
+void measured_sagittal_axis() {
+    Trial t;
+    const auto pitch = [](double measured_roll) {
+        return mekf6::Quaternion(std::cos(measured_roll/2),std::sin(measured_roll/2),0,0);
+    };
+    t.r.status_.mekf_attitude.quaternion=pitch(.09);
+    t.arm();t.frame(1,0);assert(std::abs(t.run(0).pitch_ahead_rad)<1.e-6);
+    t.r.status_.mekf_attitude.quaternion=pitch(.11);
+    auto away=t.run(5000);
+    // Logger-positive rotation is backward in the CAD model. 100 ms projection from the same gyro attitude.
+    assert(std::abs(away.pitch_ahead_rad+(.02+.10*.02/.065))<1.e-5);
+    t.r.status_.mekf_attitude.quaternion=pitch(NAN);
+    assert(has(t.run(10000),2) && t.r.real_roller.current==0);
 }
 void duration_and_reverse() {
     for(int sign:{1,-1}) {
@@ -233,7 +266,7 @@ void observed_turns() {
     assert(r.gait_turn_run_.sides==std::vector<int>({1,-1,1,-1}));
     for(unsigned i=0;i<4;++i) assert(r.gait_turn_run_.times[i]>=250+i*500 && r.gait_turn_run_.times[i]<=255+i*500);
 }
-int main() { startup_and_camera(); guards_and_stop(); duration_and_reverse(); observed_turns(); std::cout<<"runner checks passed\n"; }
+int main() { startup_and_camera(); guards_and_stop(); delayed_first_observation(); measured_sagittal_axis(); duration_and_reverse(); observed_turns(); std::cout<<"runner checks passed\n"; }
 '''
 
 

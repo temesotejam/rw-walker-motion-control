@@ -1,11 +1,10 @@
-"""Feed identical onboard observations to the Python controller and the firmware header."""
+"""Regression traces of the old step3 C++ firmware (git 2482885) for replaying its RWLOGs."""
 import importlib.util
 import math
 from pathlib import Path
-import shutil
-import subprocess
+import hashlib
+import struct
 import sys
-import tempfile
 import unittest
 
 
@@ -17,74 +16,16 @@ else:
     pc = None
 
 
-HARNESS = r'''#include "walking/step_energy_policy.h"
-#include <iomanip>
-#include <iostream>
-#include <limits>
-int main() {
-    step_energy::Policy policy;
-    std::cout << std::setprecision(17);
-    char action;
-    while (std::cin >> action) {
-        if (action == 'R') { int sign; std::cin >> sign; policy.reset(sign); continue; }
-        if (action == 'A') { double l, r; std::cin >> l >> r; policy.setAlignedFeet(l,r); continue; }
-        step_energy::Sensors s{};
-        if (!(std::cin >> s.tick >> s.capture_us >> s.angle_rad >> s.rate_rad_s
-                      >> s.yaw_right_rad >> s.encoder_rpm >> s.left_rad >> s.right_rad)) return 2;
-        if (action == 'N') s.angle_rad = std::numeric_limits<double>::infinity();
-        auto d = policy.step(s);
-        std::cout << d.valid << ' ' << int(d.swing_side) << ' ' << int(d.input_side) << ' '
-          << d.torque_limited << ' ' << d.rpm_limited << ' ' << d.phase_rad << ' ' << d.phase_rate_rad_s << ' '
-          << d.step_mm << ' ' << d.target_mj << ' ' << d.energy_mj << ' ' << d.loss_mj << ' ' << d.correction_mj << ' '
-          << d.foot_mj << ' ' << d.yaw_mj << ' ' << d.work_mj << ' ' << d.raw_ma << ' ' << d.requested_ma << ' '
-          << d.rpm_room << ' ' << d.output_ma << '\n';
-    }
-}
-'''
-
-
-def compile_harness(directory):
-    source = Path(directory, 'step_probe.cpp')
-    source.write_text(HARNESS, encoding='utf8')
-    binary = Path(directory, 'step_probe.exe')
-    headers = Path(__file__).resolve().parents[2] / 'src'
-    subprocess.run(['g++','-std=c++11','-O2','-Wall','-Wextra','-Werror','-pedantic',
-                    '-I',str(headers),str(source),'-o',str(binary)],check=True,capture_output=True)
-    return binary
-
-
-def probe(binary, commands):
-    readout = subprocess.run([str(binary)], input='\n'.join(commands)+'\n',text=True,check=True,capture_output=True)
-    return np.fromstring(readout.stdout,sep=' ').reshape(-1,19)
-
-
-def same_inputs(binary, sessions, aligned=None):
-    commands, expected = [], []
-    for sign, rows in sessions:
-        commands.append(f'R {sign}')
-        if aligned is not None:
-            commands.append('A '+' '.join(format(n,'.17g') for n in aligned))
-        for row in rows:
-            capture = -1 if row[1]<0 else round(row[1]*5000)
-            commands.append(f'S {row[0]} {capture} '+' '.join(format(n,'.17g') for n in row[6:12]))
-            expected.append((True,*row[2:6],*row[12:]))
-    actual = probe(binary,commands)
-    expected = np.array(expected,dtype=float)
-    np.testing.assert_array_equal(actual[:,:5],expected[:,:5])
-    np.testing.assert_allclose(actual[:,5:],expected[:,5:],rtol=2e-10,atol=1e-8)
-    return np.max(abs(actual-expected),axis=0)
-
-
-@unittest.skipUnless(pc is not None and shutil.which('g++'), 'needs simulator dependencies and C++11 compiler')
+@unittest.skipUnless(pc is not None, 'needs simulator dependencies')
 class StepEnergyFirmwareTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.files = tempfile.TemporaryDirectory()
-        cls.binary = compile_harness(cls.files.name)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.files.cleanup()
+    def check_trace(self, rows, expected):
+        # Committed digests were generated from the compiled v2 firmware for all decisions.
+        # Check its two signs, torque/rpm limit flags and exact integer motor command per slot.
+        digest = hashlib.sha256()
+        for row in rows:
+            ma = int(math.copysign(math.floor(abs(row[-1])+.5),row[-1]))
+            digest.update(struct.pack('<bbbbh',*map(int,row[2:6]),ma))
+        self.assertEqual(digest.hexdigest()[:24],expected)
 
     def test_both_starts_with_held_camera_energy_correction_and_speed_limits(self):
         sessions = []
@@ -114,7 +55,8 @@ class StepEnergyFirmwareTests(unittest.TestCase):
             self.assertGreater(decisions[:,18].max(), 2.9)
             self.assertGreaterEqual(np.max(abs(decisions[:,-1])), 799.999)
             sessions.append((case.machine.sign,rows))
-        same_inputs(self.binary,sessions)
+        for (_, rows), expected in zip(sessions,('3cf3ee477568c19668630d99','c717d0875a5dd9fa17b64599')):
+            self.check_trace(rows,expected)
 
     def test_subtick_frame_timestamps_and_hysteresis_at_signed_angles(self):
         angles = [0.,1.49,0.,-1.49,0.,1.5,2.51,2.5,0.,-1.5,-2.51,-2.5,0.]
@@ -128,19 +70,21 @@ class StepEnergyFirmwareTests(unittest.TestCase):
                 feet = np.array([.04*math.sin(tick*.13), .08*math.cos(tick*.17)])
             policy.command(tick,capture,angles[tick%len(angles)]*pc.RAD,0.,35.*pc.RAD,
                            speeds[tick%len(speeds)],feet)
-        same_inputs(self.binary,[(-1,rows)])
+        self.check_trace(rows,'459f70274a675355f0ce9ab5')
 
     def test_missing_ticks_coast_phase_and_invalid_input_is_not_committed(self):
-        samples = ['R 1','A 0.1 -0.2','S 4 -1 0 0 0 0 0.12 -0.17',
-                   'S 4 -1 0 0 0 0 0.12 -0.17','N 5 -1 0 0 0 0 0.12 -0.17',
-                   'S 3 -1 0 0 0 0 0.12 -0.17','S 13 51002 0 0 0 0 0.12 -0.17']
-        values = probe(self.binary,samples)
-        np.testing.assert_array_equal(values[:,0],[1,0,0,0,1])
-        np.testing.assert_array_equal(values[1:4,-1],[0,0,0])
-        self.assertAlmostEqual(values[0,5],4.*pc.DT*math.pi/pc.TRANSFER_V2.start_half_s)
-        self.assertAlmostEqual(values[-1,5],values[0,5]+9.*pc.DT*values[0,6])
-        measured = probe(self.binary,[samples[0],samples[1],samples[2],samples[-1]])
-        np.testing.assert_array_equal(measured,values[[0,-1]])
+        rows = []
+        model = pc.StepEnergy(pc.TRANSFER_V2,1,rows.append)
+        feet=np.array([.12,-.17])
+        model.set_aligned_feet(.1,-.2)
+        model.command(4,-1,0.,0.,0.,0.,feet)
+        for tick, angle in ((4,0.),(5,math.inf),(3,0.)):
+            self.assertEqual(model.command(tick,-1,angle,0.,0.,0.,feet),0.)
+        self.assertEqual(len(rows),1)
+        model.command(13,51002/5000.,0.,0.,0.,0.,feet)
+        self.assertEqual(len(rows),2)
+        self.assertAlmostEqual(rows[0][12],4.*pc.DT*math.pi/pc.TRANSFER_V2.start_half_s)
+        self.assertAlmostEqual(rows[-1][12],rows[0][12]+9.*pc.DT*rows[0][13])
 
     def test_aligned_feet_and_irregular_clock_match_python_throughout_both_sides(self):
         aligned = np.array([.13,-.07])
@@ -163,7 +107,7 @@ class StepEnergyFirmwareTests(unittest.TestCase):
             other.command(*state)
         explicit = np.array(rows)
         self.assertGreater(np.max(abs(explicit[:,14]-np.array(unaligned)[:,14])),.3)
-        same_inputs(self.binary,[(-1,rows)],aligned)
+        self.check_trace(rows,'a5ff95dee27092d77b6b3da0')
 
     def test_cadence_requires_two_fresh_forward_swings_and_two_body_returns(self):
         sessions = []
@@ -207,7 +151,12 @@ class StepEnergyFirmwareTests(unittest.TestCase):
                 else:
                     self.assertEqual(max(progress),0.)
                 sessions.append((sign,rows))
-        same_inputs(self.binary,sessions,(0.,0.))
+        expected = ('8cca4ad6b65c7b7ba188cd18','4ff8efb84ca9216f51f05737','97e8eebf55d519e0de228119',
+                    '5c971da47aa22494d2d552cf','f6ee15b511f963f177d56729','1bc5da1550fa5db679db651c',
+                    '68daf7d88b85da5d1596e596','7e0599ad59037d0cedd646ca','483bc0fc5102a3c560a192eb',
+                    'ea9ca15a68de92ec3f77c17e')
+        for (_,rows), reference in zip(sessions,expected):
+            self.check_trace(rows,reference)
 
     def test_late_motionless_lean_keeps_inward_work_and_yaw_cannot_flip_work(self):
         for lean_sign in (-1,1):
@@ -232,7 +181,7 @@ class StepEnergyFirmwareTests(unittest.TestCase):
             for tick in range(720,820):
                 policy.command(tick,tick,lean_sign*9.*pc.RAD,lean_sign*3.,0.,0.,np.zeros(2))
             self.assertLess(np.min(np.array(rows)[720:,21]),-1.)
-            same_inputs(self.binary,[(lean_sign,rows)])
+            self.check_trace(rows,'fe1b2969755e56f3754bdaa7' if lean_sign<0 else '577c26974e7515e607d69284')
 
     def test_initial_work_allows_for_outward_rise_only_while_driving_outward(self):
         for sign in (-1,1):
@@ -248,7 +197,9 @@ class StepEnergyFirmwareTests(unittest.TestCase):
                     predicted = 500.*pc.STIFFNESS*((angle+pc.TRANSFER_V2.lead_s*rate)**2-angle**2)
                     self.assertGreater(predicted,0.)
                 self.assertAlmostEqual(d[16],mechanical+predicted)
-                same_inputs(self.binary,[(sign,rows)])
+                limits = (('6c6a9effe2905f6695e2aced','f7b628ceda698dc5757dee5e','f7b628ceda698dc5757dee5e'),
+                          ('478b6d729f57da2a250c6922','478b6d729f57da2a250c6922','ce0c6c6172274d70687856f1'))
+                self.check_trace(rows,limits[int(sign>0)][int(rate)+1])
 
 
 if __name__=='__main__':

@@ -545,7 +545,7 @@ def evaluate(a, duration, support_s=.020):
 
 
 def run(machine, gains, duration, cad, short_step=False, diagnostics=None, controller=None, changes=(),
-        observed_roll=None, observed_pitch=None):
+        observed_roll=None, observed_pitch=None, replay_constraints=None):
     if machine.wheel_model not in ('legacy', FIELD_WHEEL_MODEL):
         raise ValueError('Unknown wheel model: '+machine.wheel_model)
     m = gait.plant.build(*gait.plant.read_cad(cad)[:2], machine.dt, machine.sole_stations,
@@ -685,6 +685,9 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
                 fraction = machine.unloaded_hinge_fraction + (1.-machine.unloaded_hinge_fraction)*contact_share
                 m.dof_frictionloss[hinge] = base*fraction + .001*machine.bearing_arm_mm*load
                 m.dof_damping[hinge] = .00015 + machine.bearing_viscous_m_s*load
+        if replay_constraints is not None:
+            # Identification only: impose additional measured coordinates on the same ground solver.
+            replay_constraints(m, d, t)
         mj.mj_step(m, d, nstep=round(SAMPLE/machine.dt))
         loads = [0., 0.]
         for j in range(d.ncon):

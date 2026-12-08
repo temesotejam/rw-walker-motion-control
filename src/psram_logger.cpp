@@ -550,7 +550,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   json += "\"foot_camera_required_for_autonomous_start\":false,";
 #endif
   if (continuous_step) {
-    json+="\"steering\":{\"enabled\":true,\"heading_enabled\":true,\"feedback_enabled\":true,\"profile\":\"step_energy_work_and_phase\",\"input\":\"right_positive_relative_gyro_yaw_rad\"},";
+    json+="\"steering\":{\"enabled\":true,\"heading_enabled\":true,\"feedback_enabled\":true,\"profile\":\"support_work_and_foot_excursion\",\"input\":\"right_positive_relative_gyro_yaw_rad\"},";
   } else {
   json += "\"steering\":{\"revision\":\"amplitude_only_04730\",\"enabled\":false,\"profile\":\"disabled\",\"feedback_enabled\":false,\"heading_enabled\":false,\"response_check_enabled\":false,\"targets\":\"selected_target_for_both_sides;command_target_latched_until_response_peak\",\"previous_peak_target_gate\":\"disabled_in_04731;retired_8deg_residual\",";
 #if WALKING_TURN_OBSERVER
@@ -626,16 +626,16 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   if (continuous_step) {
     json+="\"energy_model\":\"";
     json+=step_energy::kPolicyId;
-    json+="\",\"energy_control_autonomous_policy\":\"continuous_phase_locked_work_5ms\","
+    json+="\",\"energy_control_autonomous_policy\":\"support_event_work_5ms\","
           "\"lateral_energy_units\":\"radians;mJ;mA;rpm\",\"autonomous_duration_ms\":30000,"
-          "\"gradual_start\":{\"active\":true,\"basis\":\"observed_alternating_swings\"},\"pulse_lifecycle\":{\"active\":false},";
+          "\"gradual_start\":{\"active\":true,\"basis\":\"roll_excursion_and_foot_departure\"},\"pulse_lifecycle\":{\"active\":false},";
     char left[40]="null", right[40]="null";
     if (step_archive_.rows && isfinite(step_archive_.initial_left) && isfinite(step_archive_.initial_right)) {
       snprintf(left,sizeof(left),"%.17g",step_archive_.initial_left);
       snprintf(right,sizeof(right),"%.17g",step_archive_.initial_right);
     }
     char audit[512];
-    snprintf(audit,sizeof(audit),"\"step_energy_audit\":{\"revision\":1,\"policy\":\"%s\",\"available\":%s,"
+    snprintf(audit,sizeof(audit),"\"step_energy_audit\":{\"revision\":2,\"policy\":\"%s\",\"available\":%s,"
         "\"epoch_boot_us\":%lu,\"seal_boot_us\":%lu,\"start_sign\":%d,\"period_us\":5000,\"lease_us\":50000,"
         "\"initial_left_rad\":%s,\"initial_right_rad\":%s,\"count\":%lu,\"capacity\":%u,\"dropped\":%lu,"
         "\"write_count\":%lu,\"write_capacity\":%u,\"write_dropped\":%lu},",
