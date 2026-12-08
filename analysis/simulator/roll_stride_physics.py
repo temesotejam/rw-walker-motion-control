@@ -144,13 +144,22 @@ def clearance_geometry(arcs, amplitude, side):
 
 
 def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_height_mm, free_yaw, left_loss_nm,
-          right_loss_nm=0., right_heel_relief_mm=0.):
+          right_loss_nm=0., right_heel_relief_mm=0., free_pitch=False, sagittal_com_mm=0., rear_clearance_deg=None,
+          sole_contact_time_s=.003):
+    if not math.isfinite(sole_contact_time_s) or sole_contact_time_s <= 0.:
+        raise ValueError('Sole contact response time must be positive')
+    if rear_clearance_deg is not None and (not math.isfinite(rear_clearance_deg) or rear_clearance_deg < 0.):
+        raise ValueError('Backward foot clearance must be nonnegative')
     root = Element('mujoco', model='CAD passive legs on a flat floor')
     SubElement(root, 'compiler', angle='degree', inertiafromgeom='false')
     SubElement(root, 'option', timestep=str(dt), gravity=f'0 0 {-GRAVITY}',
                integrator='implicitfast', cone='elliptic', iterations='60', tolerance='1e-11')
     default = SubElement(root, 'default')
-    SubElement(default, 'geom', solref='0.003 1', solimp='0.97 0.995 0.00015',
+    if free_pitch:
+        # Near-zero bearing speed needs a static-friction constraint. The
+        # default soft constraint lets an unpowered inverted torso creep.
+        SubElement(default, 'joint', solreffriction='0.003 1', solimpfriction='0.999 0.9999 0.0001')
+    SubElement(default, 'geom', solref=f'{sole_contact_time_s} 1', solimp='0.97 0.995 0.00015',
                friction=f'{mu} 0 0', condim='3')
     world = SubElement(root, 'worldbody')
     SubElement(world, 'geom', name='floor', type='plane', size='1 1 .1', contype='1', conaffinity='2')
@@ -160,19 +169,26 @@ def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_heigh
     if free_yaw:
         SubElement(base, 'joint', name='heading', axis='0 0 1')
     SubElement(base, 'joint', name='roll', axis='0 1 0')
-    # Unactuated translation; the constant sagittal body pitch is a condition.
+    # The older roll-only experiments prescribe this pitch. A passive hinge
+    # permits ground reaction and leg inertia to rotate the torso in pitch.
+    if free_pitch:
+        SubElement(base, 'joint', name='body_pitch', axis='1 0 0')
     body = SubElement(base, 'body', name='torso', euler=f'{pitch} 0 0')
     volumes = sum(v[0] for v in groups.values())
     leg_mass = {s: MASS * groups[s][0] / volumes * foot_mass_scale for s in PARTS}
     torso_mass = MASS - sum(leg_mass.values())
     cg_height = cg_height_mm*.001 - .08282576
-    torso_center = (np.array([0., 0., MASS * cg_height]) -
+    torso_center = (MASS * np.array([0., sagittal_com_mm*.001, cg_height]) -
                     sum(leg_mass[s] * groups[s][1] for s in PARTS)) / torso_mass
     inertial(body, torso_mass, torso_center, groups['body'][2])
     for side in PARTS:
         leg = SubElement(body, 'body', name=side)
+        # The CAD leg arm approaches its fixed bearing housing on the return
+        # side. MuJoCo requires two range endpoints; the upper one is unreachable.
+        limits = {} if rear_clearance_deg is None else dict(limited='true', range=f'{-rear_clearance_deg} 1e9',
+                       solreflimit='.003 1', solimplimit='.97 .995 .00015')
         SubElement(leg, 'joint', name=side+'_foot', axis='-1 0 0', damping=str(drag),
-                   frictionloss=str(left_loss_nm if side=='left' else right_loss_nm))
+                   frictionloss=str(left_loss_nm if side=='left' else right_loss_nm), **limits)
         inertial(leg, leg_mass[side], groups[side][1], groups[side][2])
         arc = arcs[side]
         (xmin, _), *_, (xmax, _) = arc['profile_points_mm']

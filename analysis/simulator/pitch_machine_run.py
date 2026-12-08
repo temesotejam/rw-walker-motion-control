@@ -1,7 +1,7 @@
 """PC-only short-step trial using the measured motor and a freely evolving roll.
 
 Uses the existing CAD's two passive legs and flat contact surface. Fore-aft
-pitch is fixed. Roll acceleration comes from a model trained on 12 recordings;
+pitch is fixed by default; an optional passive joint allows tipping. Roll acceleration comes from a model trained on 12 recordings;
 the coupling force in MuJoCo makes the CAD follow this predicted coordinate.
 It is not an additional actuator available on the physical walker.
 """
@@ -67,6 +67,13 @@ class Machine:
     camera_phase_ticks: Optional[int] = None  # First exposure on the 5-tick frame clock; None replays preloaded images.
     roll_contact: bool = False
     contact_height_band_m: float = .0015  # Effective pad-height tolerance, identified on twelve older runs.
+    free_pitch: bool = False  # Experimental whole-body model, without a forward leg stop.
+    sagittal_com_mm: float = 0.  # Whole-assembly COM along CAD +Y (rear) relative to the leg axis.
+    bearing_arm_mm: float = 0.   # Effective load-dependent hinge friction torque per N (mm).
+    unloaded_hinge_fraction: float = 1.  # Fraction of neutral friction remaining with the foot in the air.
+    bearing_viscous_m_s: float = 0.  # Passive viscous loss per N of ground load, N m s / (rad N).
+    rear_clearance_deg: Optional[float] = None  # Effective backward leg clearance between arm and housing.
+    sole_contact_time_s: float = .003  # Compliant normal-contact time constant for both soles.
 
 
 @dataclass(frozen=True)
@@ -86,6 +93,7 @@ TRACE_COLUMNS = ('time_s', 'roll_rad', 'roll_rate_rad_s', 'heading_right_rad',
                  'left_sole_right_mm', 'right_sole_right_mm', 'wheel_model_rpm',
                  'command_ma', 'net_torque_before_limit_nm', 'body_torque_nm',
                  'left_foot_rad', 'right_foot_rad')
+FREE_PITCH_COLUMNS = TRACE_COLUMNS + ('body_pitch_rad', 'body_pitch_rate_rad_s')
 # Slot length and phase selected on short runs separately for each budget.
 # A fraction of 1.0 is the continuous-command reference, without pulse windows.
 DUTY_TRIALS = {
@@ -536,20 +544,31 @@ def evaluate(a, duration, support_s=.020):
                             and side <= max(15., .2*forward) and turn <= 15.))
 
 
-def run(machine, gains, duration, cad, short_step=False, diagnostics=None, controller=None, changes=()):
+def run(machine, gains, duration, cad, short_step=False, diagnostics=None, controller=None, changes=(),
+        observed_roll=None, observed_pitch=None):
     if machine.wheel_model not in ('legacy', FIELD_WHEEL_MODEL):
         raise ValueError('Unknown wheel model: '+machine.wheel_model)
     m = gait.plant.build(*gait.plant.read_cad(cad)[:2], machine.dt, machine.sole_stations,
                          machine.mu, machine.pitch_deg, .00015, 1., 120., True,
-                         machine.left_loss, machine.right_loss, machine.right_heel_relief_mm)
+                         machine.left_loss, machine.right_loss, machine.right_heel_relief_mm,
+                         free_pitch=machine.free_pitch, sagittal_com_mm=machine.sagittal_com_mm,
+                         rear_clearance_deg=machine.rear_clearance_deg, sole_contact_time_s=machine.sole_contact_time_s)
     d = mj.MjData(m)
     roll = m.joint('roll').dofadr[0]
     heading = m.joint('heading').dofadr[0]
+    pitch = m.joint('body_pitch').dofadr[0] if machine.free_pitch else None
+    if observed_pitch is not None and pitch is None:
+        raise ValueError('Replaying measured pitch requires a fore/aft joint')
+    if observed_pitch is not None:
+        pitch_joint = m.joint('body_pitch')
+        m.jnt_stiffness[pitch_joint.id] = 30.
+        m.dof_damping[pitch] = .14
     body = m.body('hip').id
     hinges = [m.joint(s+'_foot').qposadr[0] for s in gait.FEET]
     contact = RollContact(m, machine) if machine.roll_contact else None
     hinge_rates = [m.joint(s+'_foot').dofadr[0] for s in gait.FEET] if contact else None
     right_hinge = m.joint('right_foot').dofadr[0]
+    left_hinge = m.joint('left_foot').dofadr[0]
     sites = [m.site(s+'_centre').id for s in gait.FEET]
     geom_side = np.full(m.ngeom, -1)
     for j, name in enumerate(gait.FEET):
@@ -558,7 +577,15 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
     d.qpos[roll] = angle
     if machine.right_neutral_resistance:
         m.dof_frictionloss[right_hinge] = .001
-    mj.mj_step(m, d, nstep=round(.20/machine.dt))
+    if pitch is None:
+        mj.mj_step(m, d, nstep=round(.20/machine.dt))
+    else:
+        # The operator releases the upright machine with both legs aligned.
+        d.qpos[roll] = angle + machine.geometry_offset_deg*gait.RAD
+        mj.mj_forward(m,d)
+        pads = np.isin(m.geom_bodyid,[m.body(s).id for s in gait.FEET])
+        d.qpos[m.joint('vertical').qposadr[0]] -= np.min(d.geom_xpos[pads,2]-m.geom_size[pads,0])
+        mj.mj_forward(m,d)
     origin = d.xpos[body, :2].copy()
     heading_zero = d.qpos[heading]
     wheel_abs, held_speed = d.qvel[roll], 0.
@@ -581,9 +608,17 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
         control = ShortStepControl()
     history = None if register is not None or machine.motor_model == 'pulse' else WheelHistory(machine.motor_model == 'corrected')
     samples = []
+    loads = [.5*gait.WEIGHT, .5*gait.WEIGHT]
+    observe_attitude = getattr(control, 'observe_attitude', None)
     for i in range(round(duration / SAMPLE)):
         t = i * SAMPLE
+        if observed_roll is not None:
+            # Identification only: isolate ground/leg dynamics under measured lateral motion.
+            angle, rate = observed_roll(t)
         if abs(angle) >= math.asin(.045/.150):
+            break
+        # Once tipped this feet-only collision mesh cannot model torso impact.
+        if pitch is not None and abs(d.qpos[pitch]+machine.pitch_deg*gait.RAD) >= 30.*gait.RAD:
             break
         if i in transitions:
             change = transitions[i]
@@ -591,6 +626,9 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
             drive_scale = change.drive_scale
             coeffs = (*nominal_coeffs[:2], nominal_coeffs[2]*change.restoring_scale, *nominal_coeffs[3:])
         yaw = d.qpos[heading] - heading_zero
+        if observe_attitude is not None:
+            body_pitch = machine.pitch_deg*gait.RAD + (d.qpos[pitch] if pitch is not None else 0.)
+            observe_attitude(i, angle, rate, yaw, body_pitch)
         wheel = wheel_abs - rate
         if register is not None:
             sensed = -gait.RPM_TO_RAD_S*register.sample(i, -wheel/gait.RPM_TO_RAD_S)
@@ -628,11 +666,25 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
         foot_pose = d.qpos[hinges]
         acceleration = roll_acceleration(coeffs, angle, rate, foot_pose, delivered)
         if contact and d.ncon:
+            if pitch is not None:
+                contact.pitch = machine.pitch_deg*gait.RAD + d.qpos[pitch]
             acceleration = contact.acceleration(angle, rate, foot_pose, d.qvel[hinge_rates], acceleration, coeffs[0])
         target = angle + machine.geometry_offset_deg*gait.RAD
         d.qfrc_applied[roll] = 60.*(target-d.qpos[roll]) + .17*(rate-d.qvel[roll])
+        if observed_pitch is not None:
+            # Diagnostic replay to isolate leg/ground mismatch under measured torso pose.
+            ref, ref_rate = observed_pitch(t)
+            m.qpos_spring[pitch_joint.qposadr[0]] = ref
+            d.qfrc_applied[pitch] = m.dof_damping[pitch]*ref_rate
         if machine.right_neutral_resistance:
             m.dof_frictionloss[right_hinge] = right_joint_resistance(d.qpos[hinges[1]], machine.right_resistance_width_deg)
+        if machine.bearing_arm_mm or machine.unloaded_hinge_fraction != 1. or machine.bearing_viscous_m_s:
+            right_base = right_joint_resistance(d.qpos[hinges[1]], machine.right_resistance_width_deg) if machine.right_neutral_resistance else machine.right_loss
+            for hinge,load,base in zip((left_hinge,right_hinge),loads,(machine.left_loss,right_base)):
+                contact_share = min(1.,max(0.,2.*load/gait.WEIGHT))
+                fraction = machine.unloaded_hinge_fraction + (1.-machine.unloaded_hinge_fraction)*contact_share
+                m.dof_frictionloss[hinge] = base*fraction + .001*machine.bearing_arm_mm*load
+                m.dof_damping[hinge] = .00015 + machine.bearing_viscous_m_s*load
         mj.mj_step(m, d, nstep=round(SAMPLE/machine.dt))
         loads = [0., 0.]
         for j in range(d.ncon):
@@ -647,6 +699,8 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
         samples.append((t+SAMPLE, angle, rate, yaw, y*cs+x*sn, y*sn-x*cs,
                         *loads, *(sy*cs+sx*sn), *(sx*cs-sy*sn), wheel/gait.RPM_TO_RAD_S,
                         command, net, delivered, *d.qpos[hinges]))
+        if pitch is not None:
+            samples[-1] += (d.qpos[pitch]+machine.pitch_deg*gait.RAD, d.qvel[pitch])
         angle += SAMPLE * (rate + .5*SAMPLE*acceleration)
         rate += SAMPLE * acceleration
     if any(w.number for w in d.warning):
