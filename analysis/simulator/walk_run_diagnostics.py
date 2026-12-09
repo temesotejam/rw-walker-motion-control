@@ -26,7 +26,7 @@ import whole_body_energy as whole_body
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
-from convert_rwlog_to_csv import (convert, periodic_foot_rows, STEP_ENERGY_POLICIES, STEP_ENERGY_TRANSFER, WHOLE_BODY_POLICIES, SUPPORT_WORK_POLICY, step_energy_layout,
+from convert_rwlog_to_csv import (convert, periodic_foot_rows, STEP_ENERGY_POLICIES, STEP_ENERGY_TRANSFER, WHOLE_BODY_POLICIES, SUPPORT_WORK_POLICY, ROCKER_WORK_POLICY, step_energy_layout,
                                   STEP_ENERGY_FLAG_NAMES, STEP_ENERGY_WRITE_FIELDS)
 
 DT = plant.SAMPLE
@@ -438,7 +438,9 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
     settings = step_model.TRANSFER_V2 if block['policy'] == STEP_ENERGY_TRANSFER else step_model.FROZEN
     replay = algebra_start = None
     if start in (-1,1) and block.get('period_us')==5000:
-        if is_whole:
+        if block['policy'] == ROCKER_WORK_POLICY:
+            replay = whole_body.RockerWork(start, sink.append)
+        elif is_whole:
             policy = whole_body.FIRMWARE if block['policy']==SUPPORT_WORK_POLICY else whole_body.STEP4
             replay = whole_body.EventEnergy(policy,start,sink.append)
             algebra_start = whole_body.EventEnergy(policy,start)
@@ -512,7 +514,9 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
             sink.clear()
         if valid and evaluated:
             work = value('target_mj')-value('energy_mj')+sum(value(k) for k in ('loss_mj','correction_mj','yaw_mj'))
-            if is_whole:
+            if block['policy'] == ROCKER_WORK_POLICY:
+                work = value('swing_side')*value('commanded_stroke_work_mj')
+            elif is_whole:
                 work = value('swing_side')*np.clip(work,-min(.55,value('energy_mj')),value('work_cap_mj'))
             else:
                 work = (work+value('foot_mj'))*np.cos(value('phase_rad')+settings.lead_s*value('phase_rate_rad_s'))
@@ -595,6 +599,14 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
     active = [r for r in decisions if int(r['valid']) and not int(r['fore_aft_guard'])]
     def samples(field):
         return np.array([float(r[field]) for r in active])
+    if block['policy'] == ROCKER_WORK_POLICY:
+        events = np.array([int(row['event']) for row in active], dtype=int)
+        result['stationary_recovery'] = {
+            'reserve_ticks': int(np.count_nonzero(events & 8)),
+            'return_work_ticks': int(np.count_nonzero(events & 16)),
+            'return_left_ticks': int(np.count_nonzero(events & 32)),
+            'return_right_ticks': int(np.count_nonzero(((events & 24) != 0) & ((events & 32) == 0))),
+            'event_bits': 'low 3 = support event, 8 = wheel reserve, 16 = return work, 32 = return toward left'}
     if not is_whole:
         result['longest_heading_lock_s'] = step_model.heading_lock_seconds(samples('tick'),samples('angle_rad'),
                 samples('input_side'),samples('requested_ma'),samples('yaw_mj'),samples('work_mj'))

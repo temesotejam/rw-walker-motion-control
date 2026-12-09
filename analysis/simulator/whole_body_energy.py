@@ -207,6 +207,154 @@ class EventEnergy:
         return output
 
 
+class RockerWork:
+    """Independent RWLOG replay of the 5-degree machine's signed work controller."""
+    def __init__(self, sign, sink):
+        self.side, self.sink = sign, sink
+        self.last, self.capture = -1, -1
+        self.aligned_feet = None
+        self.feet = [0., 0.]
+        self.loss = [0., 0.]
+        self.heading = [None, None]
+        self.low = self.travel = 0.
+        self.departed = False
+        self.unload_side = self.frames = 0
+        self.span_low = self.span_high = 0.
+        self.span = [3.9, 3.9]
+        self.span_us = [-1, -1]
+        self.last_moving = self.recovery_tick = 0
+        self.return_side = 0
+        self.reserving = False
+
+    def set_aligned_feet(self, left, right):
+        self.aligned_feet = np.array((left, right))
+
+    def recovery_phase(self, tick, roll, speed, rpm):
+        if self.last < 0 or tick-self.last > 10:
+            self.return_side, self.last_moving = 0, tick
+        if abs(speed) > 4.*RAD:
+            self.last_moving = tick
+        still = (tick-self.last_moving)*DT >= .30
+        if not self.return_side and still:
+            direction = -roll if abs(roll) > 1.5*RAD else (-rpm if abs(rpm) > 300. else self.side)
+            self.return_side = 1 if direction > 0. else -1
+            self.reserving, self.recovery_tick = True, tick
+        if self.return_side and self.return_side*roll >= 4.*RAD:
+            self.return_side, self.last_moving = 0, tick
+        if not self.return_side:
+            return 0
+        inward = self.return_side*speed
+        wheel = self.return_side*rpm
+        elapsed = (tick-self.recovery_tick)*DT
+        can_reserve = inward >= -15.*RAD and abs(roll) <= 16.*RAD
+        if self.reserving and (wheel <= -400. or not can_reserve or elapsed > .60):
+            self.reserving, self.recovery_tick = False, tick
+        elif not self.reserving and can_reserve and wheel >= 460. and still and elapsed > .25:
+            self.reserving, self.recovery_tick = True, tick
+        return (8 if self.reserving else 16) | (32 if self.return_side < 0 else 0)
+
+    def observe_swing(self, us, now, roll, speed, feet):
+        previous = self.capture
+        self.capture, self.feet = us, feet - self.aligned_feet
+        age = now-us
+        if age > 75000 or (previous >= 0 and us-previous > 75000):
+            self.unload_side = self.frames = 0
+            self.span_us = [-1, -1]
+            if age > 75000:
+                return
+        lean = roll-speed*age*1.e-6
+        side = 1 if lean > 2.*RAD else (-1 if lean < -2.*RAD else self.unload_side)
+        if side != self.unload_side:
+            if self.unload_side:
+                foot = 0 if self.unload_side > 0 else 1
+                self.span[foot] = LEG_ARM_MM*(self.span_high-self.span_low)
+                self.span_us[foot] = previous if self.frames >= 3 else -1
+            self.unload_side, self.frames = side, 0
+        if side:
+            value = self.feet[0 if side > 0 else 1]
+            if not self.frames:
+                self.span_low = self.span_high = value
+            self.span_low, self.span_high = min(self.span_low, value), max(self.span_high, value)
+            self.frames += 1
+
+    def command(self, tick, capture, roll, speed, yaw, rpm, feet, *, motion, decision_us):
+        capture_us = round(capture * 5000)
+        if (tick <= self.last or capture_us < 0 or not 0 <= decision_us - capture_us <= 250000
+                or not all(math.isfinite(v) for v in (roll, speed, yaw, rpm, *feet))):
+            return 0.
+        if self.last < 0:
+            self.start = self.turn = tick
+        if self.aligned_feet is None:
+            self.set_aligned_feet(*feet)
+        if capture_us > self.capture:
+            self.observe_swing(capture_us, decision_us, roll, speed, feet)
+        ramp = bound((tick-self.start)*DT/.90, 0., 1.)
+        course = 0. if None in self.heading else sum(self.heading)/2.
+        centre = ramp*(-3.*RAD+bound(.14*course, -4.*RAD, 4.*RAD))
+        angle = roll-centre
+        foot = 0 if self.side > 0 else 1
+        elapsed = (tick-self.turn)*DT
+        self.low = min(self.low, self.feet[foot])
+        self.travel = max(self.travel, LEG_ARM_MM*(self.feet[foot]-self.low))
+        self.departed |= self.side*speed > .18
+        reverse = elapsed > .075 and self.side*speed < -.13
+        spent = elapsed > .25 and self.side*rpm > 455. and abs(speed) < .11
+        event = 0
+        if reverse or spent:
+            event = 1 if reverse and self.departed else 4
+            if self.side*angle > 2.*RAD:
+                self.heading[foot] = yaw
+            if decision_us-self.capture <= 75000 and self.capture >= self.turn*5000:
+                self.loss[foot] = bound(.85*self.loss[foot]+.15*(3.9-self.travel), -.8, 1.5)
+            self.side, foot = -self.side, 1-foot
+            self.turn, self.low, self.travel, self.departed = tick, self.feet[foot], 0., False
+        strong = 0 if self.span[0] > self.span[1] else 1
+        valid = (min(self.span_us) >= 0 and decision_us-min(self.span_us) <= 1500000
+                 and decision_us-self.capture <= 75000)
+        deficit = bound(min(2.-self.span[1-strong], self.span[strong]-2.)/1.2, 0., 1.) if valid else 0.
+        amplitude = (4.+ramp*(8.+(-5. if foot==strong else 1.)*deficit))*RAD
+        inertia = baseline.I_ROLL
+        spring = inertia*(math.pi/.425)**2
+        kinetic = 500.*inertia*speed**2
+        energy, target = kinetic+500.*spring*angle**2, 500.*spring*amplitude**2
+        work = target-energy+.5+self.loss[foot]
+        direction = math.copysign(1., speed) if abs(speed)>.13 else self.side
+        inner = bound(roll, -4.*RAD, 4.*RAD)
+        gravity = baseline.STIFFNESS*inner+.059*(roll-inner)
+        torque = gravity-spring*angle+direction*bound(.001*work/baseline.WORK_ANGLE, -.016, .016)
+        raw = torque*800./.016+.08*rpm
+        loss, compensation = .5, self.loss[foot]
+        recovery = self.recovery_phase(tick, roll, speed, rpm)
+        if recovery:
+            event |= recovery
+            energy, target = kinetic, 500.*inertia*(50.*RAD)**2
+            loss = compensation = 0.
+            work = target + (kinetic if self.return_side*speed < 0. else -kinetic)
+            if self.reserving:
+                raw = -self.return_side*160.
+            else:
+                torque = bound(.001*work/baseline.WORK_ANGLE, -.016, .016)
+                raw = self.return_side*torque*800./.016+.08*rpm
+        crossing = (75.-(22.*deficit if foot==strong else 0.))*RAD
+        surplus = kinetic-500.*inertia*crossing**2
+        if surplus > 0.:
+            direction = math.copysign(1., speed)
+            raw = direction*min(direction*raw, -surplus*.001*800./(baseline.WORK_ANGLE*.016))
+        limit = 580.+220.*ramp
+        request = bound(raw, -limit, limit)
+        room = max(0., 550.-math.copysign(1., request)*rpm)
+        output = request*bound(room/95., 0., 1.)
+        cap = 1000.*baseline.WORK_ANGLE*.016
+        self.last = tick
+        self.sink(dict(swing_side=self.side, event=event, elapsed_s=(tick-self.turn)*DT,
+                  foot_goal_mm=3.9, excursion_mm=self.travel, target_mj=target, energy_mj=energy,
+                  loss_mj=loss, correction_mj=compensation, foot_ahead_mm=LEG_ARM_MM*self.feet[foot],
+                  yaw_mj=0., work_mj=work, raw_ma=raw, requested_ma=request, rpm_room=room, output_ma=output,
+                  torque_limited=abs(raw)>800., rpm_limited=request!=0. and room<95., work_cap_mj=cap,
+                  commanded_stroke_work_mj=self.side*request*cap/800.))
+        return output
+
+
 class OnboardSensors(baseline.Sensors):
     def __init__(self, case, settings):
         super().__init__(case, baseline.TRANSFER_V2)

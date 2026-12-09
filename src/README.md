@@ -19,7 +19,7 @@
 
 | 現在の30秒歩行 | 実装 |
 | --- | --- |
-| 左右の支持切り替え、支持へ届く前の折り返しと再試行、目標エネルギー、左右別損失、ホイール電流 | [step_energy_policy.h](walking/step_energy_policy.h) · [式と検証](../docs/SUPPORT_TRANSFER_V39.md#physical-stop-step5) |
+| 撮影時の胴体傾きと左右の足の振り幅、揺れに加える仕事、過速時の制動と静止後の復帰 | [step_energy_policy.h](walking/step_energy_policy.h) · [式と検証](../docs/SUPPORT_TRANSFER_V39.md#step6-stop5) |
 | 撮影時刻のIMU姿勢と左右足角から、腰の前進速度・予測前後傾を求める | [whole_body_motion.h](walking/whole_body_motion.h) |
 | センサーの符号・撮影時刻、5 ms周期、出力許可と停止 | [step_energy_run.cpp](walking/step_energy_run.cpp) |
 | 各判断、受付電流、ドライバ書き込み結果のバイナリ記録 | [step_energy_log.h](step_energy_log.h) |

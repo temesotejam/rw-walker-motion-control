@@ -110,10 +110,11 @@ function footTargetWalking(s = latest) {
   return stepEnergyWalking(s) || /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-step[1-5]-start1$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-step[1-6]-start1$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyProfile(s) {
   if (s?.walking_profile) return s.walking_profile;
+  if (s?.diagnostic_build_id?.endsWith('step6-start1')) return 'step_energy_rocker_work_v5';
   if (s?.diagnostic_build_id?.endsWith('step5-start1')) return 'step_energy_support_work_v4';
   if (s?.diagnostic_build_id?.endsWith('step4-start1')) return 'step_energy_whole_body_v3';
   return s?.diagnostic_build_id?.endsWith('step3-start1') ? 'step_energy_transfer_v2' : 'step_energy_frozen_v1';
@@ -390,7 +391,9 @@ function render(s) {
   renderGaitTurn(s.gait_turn);
   if (singleWalkingBuild(s)) {
     $('work-title').textContent = '歩行のエネルギー制御';
-    $('work-description').textContent = stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_support_work_v4'
+    $('work-description').textContent = stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_rocker_work_v5'
+      ? '左右5°の機械ストッパーで両足をそろえて開始します。足の振り出しに必要な仕事を調節し、胴体の揺れが速すぎるときは制動します。'
+      : stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_support_work_v4'
       ? '足を前後にそろえて開始します。前振れは機械ストッパーで制限します。胴体の揺れと両足の動きで、次の支持足へ体重を移す仕事を調節します。'
       : stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_whole_body_v3'
       ? '左右の足を前後にそろえて開始してください。30秒間、腰の推定前進速度、胴体の傾き、左右の足の前振れを使って、次の足へ体重を移す仕事を調節します。'
@@ -676,7 +679,13 @@ async function poll() {
   finally { setTimeout(poll, statusPollDelayMs()); }
 }
 function renderWalkingProfile(profile) {
-  if (profile === 'step_energy_support_work_v4') {
+  if (profile === 'step_energy_rocker_work_v5') {
+    $('run-target').textContent = '遊脚の振り出し基準3.9 mm（機上の足角から換算）';
+    $('run-model').textContent = '揺れのエネルギー不足に応じて加勢し、運動エネルギーが過大なら角速度に逆らう向きに通電します。';
+    $('run-percent').textContent = '左右の折り返しで得た方位の平均を使って揺れの中心を調節します。';
+    $('run-adaptation').textContent = '左右それぞれの足で直前の振り出し量と基準との差を、次の一歩の仕事に反映します。';
+    $('run-brake').textContent = '始動時は最大580 mA。通常上限は800 mAで、ホイールは455～550 rpmで同方向の指令を絞ります。';
+  } else if (profile === 'step_energy_support_work_v4') {
     $('run-target').textContent = '遊脚の振り出し基準3.9 mm（足角から換算）';
     $('run-model').textContent = '胴体の揺れのエネルギーと左右の足の振れ幅から、ホイールの仕事を求めます。';
     $('run-percent').textContent = '中央の手前で折り返し、ホイールの回転に余裕があれば、腰の前進を待たずに同じ支持足への荷重移動を続けます。';

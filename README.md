@@ -1,13 +1,13 @@
 # RW Walker Motion Control
 
-リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。前方10°の機械ストッパーに合わせた配布版は **`walking-support-transfer-v39-walk8-step5-start1`** です。
+リアクションホイールで左右に揺動し、受動脚を交互に振り出す歩行器です。左右とも前方5°の機械ストッパーで次の実験に使う配布版は **`walking-support-transfer-v39-walk8-step6-start1`** です。
 
-始動前に左右の足を前後にそろえてください。step5は、機上カメラとIMUで遊脚の振り出しと胴体の揺れを観測し、次の支持へ体重を移す仕事を5 msごとに求めます。足の最大前振れは機械ストッパーで決まります。中央の手前で折り返し、ホイールの回転に余裕があるときは、腰の前進が止まっていても同じ側への荷重移動を続けます。通常の歩調には腰の推定前進速度を使います。[制御則と実験結果](docs/SUPPORT_TRANSFER_V39.md#physical-stop-step5) · [機体の版と試験状況](CURRENT_STATUS_20261109.md)
+始動前に左右の足を前後にそろえてください。step6は機上カメラで両足の振り幅を比べ、IMUで胴体の揺れを測り、5 msごとに必要な仕事を求めます。片足の振り出しが小さいと、その足を浮かせる側へ傾くためのエネルギーを増やします。揺れが速すぎるときは制動し、片側で静止が続いたときは、ホイールに回転の余裕を作って中央を越える仕事を加えます。[制御則とPCでの比較](docs/SUPPORT_TRANSFER_V39.md#step6-stop5) · [機体の版と試験状況](CURRENT_STATUS_20261109.md)
 
 ## 歩行実験で使うもの
 
-1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk8-step5-start1)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
-2. **測定とログ保存**　USBを外してバッテリー給電に切り替え、機体のWi-Fiに接続します。[測定画面](http://192.168.4.1/)で通常始動か逆始動を選んで「歩行を開始（30秒）」を押します。終了後は「RWLOGを取得・再開」で各走を保存します。[足目標と実験手順](docs/SUPPORT_TRANSFER_V39.md#foot-placement)
+1. **書き込み**　バッテリーを外しUSB給電にして、[書き込みページ](http://127.0.0.1:8767/support-transfer/?v=walking-support-transfer-v39-walk8-step6-start1)を開きます。このPCでページが起動していないときは [open-flasher.cmd](open-flasher.cmd) を実行します。
+2. **測定とログ保存**　USBを外してバッテリー給電に切り替え、機体のWi-Fiに接続します。[測定画面](http://192.168.4.1/)で通常始動か逆始動を選んで「歩行を開始（30秒）」を押します。終了後は「RWLOGを取得・再開」で各走を保存します。[5°機での歩行判定](docs/SUPPORT_TRANSFER_V39.md#step6-stop5)
 
 保存したログをCSVに展開するときは `python tools/convert_rwlog_to_csv.py run.rwlog --out analysis/local/my-run` を実行します。直近で実機確認した版・結果・未確認点は[研究の引き継ぎ](CURRENT_STATUS_20261109.md)にあります。
 

@@ -1,0 +1,125 @@
+"""Compare the installed December 9 controller with the working tree on paired 5-degree plants."""
+import argparse
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
+from functools import partial
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+import numpy as np
+
+import contact_replay
+import fore_aft_trials
+import firmware_closed_loop
+import robust_step_energy as gait
+
+
+ROOT = Path(__file__).resolve().parents[2]
+INSTALLED = 'f53e9f8197d4208d15007b93ee5440a755ba4c71'
+SIM = fore_aft_trials.sim
+
+
+def paired_cases(seed, count, field, signs):
+    # Independent samples in each contact family. Both controllers receive exactly the same disturbance.
+    families = ('patch2', 'patch6') if field else ('coupled', 'free')
+    for terrain, terrain_seed in zip(families, seed):
+        for case in fore_aft_trials.walking_cases(terrain_seed, count, True, november_contact=terrain != 'free',
+                                                  unrestricted_return=terrain == 'free'):
+            machine = case.machine
+            if field:
+                # Centre this suite on the older 10-degree replay; the later 5-degree trial was held out.
+                machine = replace(machine, sagittal_com_mm=8. + .30 * (machine.sagittal_com_mm - 5.),
+                                  bearing_arm_mm=4. + .46 * (machine.bearing_arm_mm - 5.25))
+            for knee in (2., 4., 6.):
+                for lean in (-1.96, 3.71):
+                    for sign in signs:
+                        trial = replace(machine, start_roll_deg=lean, rocker_transition_deg=knee,
+                                        forward_stop_deg=5., sign=sign)
+                        yield terrain, replace(case, machine=trial)
+
+
+def simulate(job):
+    version, library, terrain, case, cad = job
+    native = firmware_closed_loop.NativePolicy(library, True, case)
+    sensors = gait.Sensors(case, gait.TRANSFER_V2)
+    sensors.control = native
+    sensors.observe_attitude = native.observe_attitude
+    setup = None
+    if terrain == 'coupled':
+        setup = partial(contact_replay.november_contact_hypothesis, sliding_friction=case.changes[0].friction)
+    elif terrain.startswith('patch'):
+        def setup(model, _data, at):
+            if at == 0.:
+                contact_replay.configure_contact(model, ('right',), float(terrain[5:]))
+    try:
+        raw = SIM.run(case.machine, SIM.SELECTED, 30., cad, controller=sensors,
+                      changes=case.changes, replay_constraints=setup)
+    finally:
+        native.close()
+    trace = fore_aft_trials.before_sagittal_stop(raw)
+    score = gait.score(trace, 30.)
+    if score['complete']:
+        stop = 'complete'
+    elif len(trace) == len(raw) and abs(trace[-1, 18]) < 30.*SIM.gait.RAD:
+        stop = 'lateral'
+    else:
+        stop = 'backward' if trace[-1, 18] < trace[0, 18] else 'forward'
+    pairs = [min(s['small_body_pairs'][i] for s in score['support'].values()) for i in range(3)]
+    straight = (score['continued_small_initial'] and score['yaw_deg'] <= 15. and
+                score['lateral_mm'] <= max(15., .2 * score['forward_mm']))
+    return dict(version=version, terrain=terrain, case=case.name, knee_deg=case.machine.rocker_transition_deg,
+                lean_deg=case.machine.start_roll_deg, sign=case.machine.sign, stop=stop,
+                duration_s=float(trace[-1, 0]), walk=bool(score['continued_small_body']), straight=bool(straight),
+                pairs=pairs, travel_mm=float(sum(score['body_forward_thirds_mm'])), max_yaw_deg=score['yaw_deg'],
+                body_forward_thirds_mm=score['body_forward_thirds_mm'],
+                longest_support_gap_s=max(s['gap_s'] for s in score['support'].values()),
+                placement_median_mm_80ms=score['support']['80']['width_mm'])
+
+
+def build(directory, baseline):
+    directory.mkdir()
+    if baseline:
+        for filename in ('step_energy_policy.h', 'whole_body_motion.h'):
+            source = subprocess.check_output(['git', '-c', f'safe.directory={ROOT.as_posix()}', '-C', str(ROOT),
+                                              'show', f'{INSTALLED}:src/walking/{filename}'])
+            (directory / filename).write_bytes(source)
+    return firmware_closed_loop.build_library(directory, compare_step3=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output', type=Path, help='JSON with every paired result and the aggregate counts')
+    parser.add_argument('--seeds', type=int, nargs=2, default=(1243187, 1243367))
+    parser.add_argument('--count', type=int, default=3, help='independent machines per contact family')
+    parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--reverse', action='store_true', help='test the opposite launch sign as well')
+    parser.add_argument('--cad', type=Path, default=SIM.gait.plant.SOURCE)
+    args = parser.parse_args()
+    if args.count < 1 or args.workers < 1:
+        parser.error('count and workers must be positive')
+    signs = (1, -1) if args.reverse else (1,)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        libs = {name: build(Path(tmpdir) / name, name == 'installed') for name in ('installed', 'candidate')}
+        jobs = [(v, lib, terrain, case, args.cad) for field in (True, False)
+                for terrain, case in paired_cases(args.seeds, args.count, field, signs) for v, lib in libs.items()]
+        with ProcessPoolExecutor(args.workers) as pool:
+            rows = list(pool.map(simulate, jobs))
+    groups = {}
+    for group, terrains in (('field', ('patch2', 'patch6')), ('wide', ('coupled', 'free'))):
+        groups[group] = {}
+        for version in libs:
+            subset = [r for r in rows if r['version'] == version and r['terrain'] in terrains]
+            groups[group][version] = dict(n=len(subset), walking=sum(r['walk'] for r in subset),
+                    straight=sum(r['straight'] for r in subset), stop=dict(Counter(r['stop'] for r in subset)),
+                    median_pairs=float(np.median([sum(r['pairs']) for r in subset])),
+                    median_travel_mm=round(float(np.median([r['travel_mm'] for r in subset])), 1))
+    args.output.write_text(json.dumps(dict(installed_commit=INSTALLED, seeds=args.seeds, count=args.count,
+                              result=groups, trials=rows), indent=2, allow_nan=False), encoding='utf8')
+    print(json.dumps(groups, indent=2))
+
+
+if __name__ == '__main__':
+    main()

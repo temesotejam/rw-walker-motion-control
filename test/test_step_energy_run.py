@@ -254,6 +254,77 @@ void duration_and_reverse() {
         t.run(30200000); assert(r.real_logger.rows.size()==6000 && r.real_roller.current==0);
     }
 }
+void foot_balance_and_surplus_work() {
+    using namespace step_energy;
+    for (int sign : {1, -1}) {
+        Policy policy;
+        policy.reset(sign);
+        policy.setAlignedFeet(0., 0.);
+        Sensors s{};
+        auto advance = [&](unsigned tick, double tilt, double speed, bool frame) {
+            s.tick=tick; s.angle_rad=tilt; s.rate_rad_s=speed;
+            if (frame) s.capture_us=int32_t(tick*5000);
+            return policy.step(s, whole_body::Motion{}, tick*5000);
+        };
+        // In the first window the unloaded foot moves 4 degrees. In the second the other foot stays still.
+        for (unsigned tick=0; tick<200; ++tick) {
+            const double motion=tick<100 && (tick/5)%2 ? 4.*kRad : 0.;
+            s.left_rad=sign>0 ? motion : 0.;
+            s.right_rad=sign<0 ? motion : 0.;
+            assert(advance(tick, (tick<100 ? sign : -sign)*.12, sign*.08, tick%5==0).valid);
+        }
+        auto target = [](double deg) { return 500.*kOrbitStiffness*(deg*kRad)*(deg*kRad); };
+        auto strong=advance(200,sign*.12,0.,true);
+        assert(strong.swing_side==sign && near(strong.target_mj,target(7.)));
+        auto weak=advance(201,sign*.12,-sign*.3,false);
+        assert(weak.swing_side==-sign && near(weak.target_mj,target(13.)));
+        auto stale=advance(216,sign*.12,0.,false);
+        assert(stale.valid && near(stale.target_mj,target(12.)));
+        assert(!advance(251,sign*.12,0.,false).valid);
+        auto fresh=advance(252,sign*.12,0.,true);
+        assert(fresh.valid && near(fresh.target_mj,target(12.)));
+
+        // Test both velocity signs, including a reversal of the requested support.
+        for (int direction : {1, -1}) {
+            const unsigned tick=direction==1 ? 270 : 300;
+            const double speed=direction*100.*kRad;
+            auto braking=advance(tick,.02,speed,true);
+            assert(braking.valid && braking.requested_ma*speed<0. && braking.output_ma*speed<0.);
+            s.encoder_rpm=-direction*kLimitRpm;
+            auto limited=advance(tick+1,.02,speed,false);
+            assert(limited.valid && limited.rpm_limited && limited.requested_ma*speed<0. && limited.output_ma==0.);
+            s.encoder_rpm=0.;
+        }
+    }
+}
+void stationary_support_recovery() {
+    using namespace step_energy;
+    for (int sign : {-1, 1}) {
+        Policy policy; policy.reset(sign);
+        auto run = [&](unsigned tick,double roll,double rate,double rpm) {
+            Sensors s{tick,int32_t(tick*5000),roll*kRad,rate*kRad,0.,rpm,0.,0.};
+            return policy.step(s,whole_body::Motion{},tick*5000);
+        };
+        for (unsigned tick=0; tick<60; ++tick)
+            assert(!(run(tick,-sign*5.,0.,0.).event & (WheelReserve|ReturnWork)));
+        auto reserve=run(60,-sign*5.,0.,0.);
+        assert((reserve.event&WheelReserve) && bool(reserve.event&ReturnLeft)==(sign<0));
+        assert(near(reserve.raw_ma,-sign*160.));
+        auto push=run(61,-sign*5.,0.,-sign*410.);
+        assert((push.event&ReturnWork) && push.output_ma*sign>0. && near(push.work_mj,push.target_mj));
+        auto away=run(62,-sign*5.,-sign*22.,-sign*410.);
+        assert(away.work_mj>away.target_mj && away.output_ma*sign>0.);
+        for (unsigned tick=63; tick<=125; ++tick)
+            assert(!(run(tick,-sign*17.,0.,sign*500.).event&WheelReserve));
+        auto passed=run(126,sign*4.1,sign*8.,0.);
+        assert(!(passed.event&(WheelReserve|ReturnWork)));
+        // An observation gap cannot count as a confirmed stop.
+        assert(!(run(210,-sign*5.,0.,0.).event&(WheelReserve|ReturnWork)));
+        for (unsigned tick=211; tick<=270; ++tick) reserve=run(tick,-sign*5.,0.,0.);
+        assert(reserve.event&WheelReserve);
+        assert(run(271,-sign*8.,-sign*20.,0.).event&ReturnWork);
+    }
+}
 void observed_turns() {
     Trial t; auto& r=t.r; t.arm();
     for(unsigned tick=0;tick<410;++tick) {
@@ -266,7 +337,7 @@ void observed_turns() {
     assert(r.gait_turn_run_.sides==std::vector<int>({1,-1,1,-1}));
     for(unsigned i=0;i<4;++i) assert(r.gait_turn_run_.times[i]>=250+i*500 && r.gait_turn_run_.times[i]<=255+i*500);
 }
-int main() { startup_and_camera(); guards_and_stop(); delayed_first_observation(); measured_sagittal_axis(); duration_and_reverse(); observed_turns(); std::cout<<"runner checks passed\n"; }
+int main() { startup_and_camera(); guards_and_stop(); delayed_first_observation(); measured_sagittal_axis(); duration_and_reverse(); foot_balance_and_surplus_work(); stationary_support_recovery(); observed_turns(); std::cout<<"runner checks passed\n"; }
 '''
 
 

@@ -24,11 +24,11 @@ if has_physics:
 
 def write_decision_log(path, block, decisions, writes):
     """Construct a v56 transport independently of the decoder's extension struct constants."""
-    whole = block['policy'] in ('step_energy_whole_body_v3','step_energy_support_work_v4')
+    whole = block['policy'] in ('step_energy_whole_body_v3','step_energy_support_work_v4','step_energy_rocker_work_v5')
     row_bytes = 160 if whole else 144
     metadata = json.dumps({'diagnostic_build_id':'PC fixture','step_energy_audit':block,
                            'walking_energy':{'revision':block['policy'],
-                                             'control_math_revision':{'step_energy_support_work_v4':24,'step_energy_whole_body_v3':23,
+                                             'control_math_revision':{'step_energy_rocker_work_v5':25,'step_energy_support_work_v4':24,'step_energy_whole_body_v3':23,
                                                                       'step_energy_transfer_v2':22}.get(block['policy'],21),
                                              'target_step_proxy_mm':8,'roll_energy_reference_deg':7.3}}).encode()
     sample = bytes(struct.calcsize(converter.SAMPLE_FORMAT_V56))
@@ -48,7 +48,17 @@ def write_decision_log(path, block, decisions, writes):
     path.write_bytes(data+struct.pack('<I',zlib.crc32(data)))
 
 
-def build_wire_probe(folder):
+def build_wire_probe(folder, *, installed_step5=False):
+    root = Path(__file__).resolve().parents[2]
+    if installed_step5:
+        # This regression describes the firmware that recorded the December 9 fall.
+        # Keep its historical inputs and expected commands independently reproducible.
+        commit = 'f53e9f8197d4208d15007b93ee5440a755ba4c71'
+        (folder/'walking').mkdir()
+        for path in ('step_energy_log.h', 'walking/step_energy_policy.h', 'walking/whole_body_motion.h'):
+            data = subprocess.check_output(['git', '-c', f'safe.directory={root.as_posix()}', '-C', str(root),
+                                            'show', f'{commit}:src/{path}'])
+            (folder/path).write_bytes(data)
     source = folder/'wire.cpp'
     source.write_text(r'''
 #include "step_energy_log.h"
@@ -92,7 +102,7 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
     def test_missed_crossing_retains_support_and_foot_peak_does_not_cut_work(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest=Path(tmp)
-            probe=build_wire_probe(dest)
+            probe=build_wire_probe(dest, installed_step5=True)
             for sign in (-1,1):
                 def evaluate(poses, hip_speed=0., wheel_rpm=0.):
                     lines=[f'{sign} 0 0']
@@ -146,17 +156,20 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
                     if tick%4==0 and not 600<tick<690:
                         capture=max(0,tick*5000-24943)
                         seq+=1
-                        left=.01+.10*max(0.,np.sin(ts*7.))
+                        amplitude=.006 if 1.5<ts<4.5 else .10
+                        left=.01+amplitude*max(0.,np.sin(ts*7.))
                         right=-.02+.19*max(0.,-np.sin(ts*7.))
                     lean=sign*.14*np.sin(ts*7.) if ts<5. else 0.
                     rate=sign*.98*np.cos(ts*7.) if 0.<ts<5. else 0.
                     hip=8.+14.*np.sin(ts*3.) if .7<ts<6. else -9999.
                     pitch=.13*np.sin(ts*3.) if tick>5 else -9999.
-                    rows.append(f'{tick} {capture} {lean} {rate} {.43*np.sin(ts)} {590.*np.sin(ts*6.)} '
+                    # A late image must not replace a newer accepted exposure in either implementation.
+                    delivered_capture=capture-80000 if capture>80000 and tick%47==3 else capture
+                    rows.append(f'{tick} {delivered_capture} {lean} {rate} {.43*np.sin(ts)} {590.*np.sin(ts*6.)} '
                                 f'{left} {right} {seq} {seq} {hip} {pitch} {now}')
                 path=root/'decisions.bin'
                 subprocess.run([str(probe),str(path)],input='\n'.join(rows),text=True,check=True)
-                block=dict(revision=2,policy='step_energy_support_work_v4',available=True,start_sign=sign,period_us=5000,
+                block=dict(revision=2,policy='step_energy_rocker_work_v5',available=True,start_sign=sign,period_us=5000,
                            initial_left_rad=.01,initial_right_rad=-.02,epoch_boot_us=1000000,seal_boot_us=11000000,
                            count=len(rows)-1,capacity=6000,dropped=0,write_count=0,write_dropped=0,write_capacity=6064)
                 full=root/'test.rwlog'
@@ -176,11 +189,16 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(out[0]['submitted_ma'],sign*580)
                 self.assertTrue(any(r['event']==4 for r in out))
                 self.assertTrue(any(r['event'] in (1,2,3) for r in out))
+                phases=arc['stationary_recovery']
+                self.assertGreater(phases['reserve_ticks'],0)
+                self.assertGreater(phases['return_work_ticks'],0)
+                self.assertEqual(phases['return_left_ticks']+phases['return_right_ticks'],
+                                 phases['reserve_ticks']+phases['return_work_ticks'])
 
     @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
     def test_actual_firmware_record_layout_and_decisions(self):
         tests = '1 0.01012345678912345 -.012\n0 0 .0003 .2 0 0 .01012345678912345 -.012 0 0 0 0 217\n4 5137 .033 .8 .001 521.22 .019 -.017 2 2 13 .02 20410\n'
-        block = dict(revision=2,policy='step_energy_support_work_v4',available=True,start_sign=1,period_us=5000,
+        block = dict(revision=2,policy='step_energy_rocker_work_v5',available=True,start_sign=1,period_us=5000,
                      initial_left_rad=.01012345678912345,initial_right_rad=-.012,epoch_boot_us=321000,seal_boot_us=420000,
                      count=2,dropped=0,capacity=6000,write_count=0,write_dropped=0,write_capacity=6064)
         with tempfile.TemporaryDirectory() as tmp:

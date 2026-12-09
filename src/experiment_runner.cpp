@@ -1268,7 +1268,7 @@ bool ExperimentRunner::startEnergyControlAutonomousCapture(bool reverse_start) {
   resetEnergyControlAutonomous();
 #if WALKING_STEP_ENERGY
   if (profile == walking_trial::Profile::StepEnergy) {
-    lateral_target_energy_j_ = 0.001 * step_energy::kTargetMj;
+    lateral_target_energy_j_ = .001 * step_energy::kInitialTargetMj;
   } else
 #endif
   {
@@ -10037,12 +10037,15 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
   if (stepEnergyWalking()) {
     json += ",\"walking_energy\":{\"revision\":\"";
     json += step_energy::kPolicyId;
-    json += "\",\"control_math_revision\":24,"
-            "\"target_foot_excursion_mm\":3.9,\"roll_event_deg\":4.9,\"speed_window_ms\":600,\"decision_period_us\":5000,"
-            "\"work_axis\":\"5deg_stroke_toward_selected_support\",\"pitch_ahead_positive\":\"forward\","
-            "\"foot_ahead_source\":\"measured_aligned_swing_foot\",\"missed_return\":\"retry_with_directional_rpm_headroom\","
-            "\"hip_speed_role\":\"normal_step_timing_and_work_reference_full_reference_on_missed_return\","
-            "\"event_codes\":[\"hold\",\"roll_reversal\",\"foot_excursion\",\"roll_target\",\"missed_transfer\"],"
+    json += "\",\"control_math_revision\":25,"
+            "\"target_foot_excursion_mm\":3.9,\"nominal_amplitude_deg\":[4,12],\"full_imbalance_amplitudes_deg\":[7,13],"
+            "\"foot_window\":\"IMU_lean_at_exposure_over_2deg_three_frames_both_sides\",\"decision_period_us\":5000,"
+            "\"work_axis\":\"5deg_toward_logged_support_after_current_limit_before_rpm_taper\","
+            "\"energy_mj\":\"kinetic_plus_shaped_roll_potential_or_kinetic_during_recovery\",\"crossing_speed_bounds_dps\":[53,75],"
+            "\"heading_source\":\"average_at_opposing_peaks\",\"foot_ahead_source\":\"measured_aligned_swing_foot\","
+            "\"pitch_ahead_positive\":\"forward\",\"hip_speed_role\":\"recorded_observer\","
+            "\"event_base_mask\":7,\"event_codes\":[\"hold\",\"roll_reversal\",\"unused\",\"unused\",\"missed_transfer\"],"
+            "\"recovery_flags\":{\"wheel_reserve\":8,\"return_work\":16,\"return_left\":32},"
             "\"current_limit_mA\":800,\"rpm_taper_start\":455,\"rpm_taper_end\":550}";
     return;
   }
