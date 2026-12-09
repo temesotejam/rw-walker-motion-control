@@ -1,10 +1,35 @@
 """Measure the local right-foot pixel scale with fixed soles; check it on held poses and walks."""
 import argparse
+import base64
 import csv
 import json
 from pathlib import Path
+import zlib
 
 import numpy as np
+
+
+def right_marker_centre(image, source_y, threshold):
+    """Midpoint of the two interpolated white edges on a fixed preview row, in source pixels."""
+    raw = base64.b64decode(image['pixels_gray8_base64'], validate=True)
+    if zlib.crc32(raw) != image['crc32']:
+        raise ValueError('Preview CRC mismatch')
+    pixels = np.frombuffer(raw, np.uint8).reshape(image['height'], image['width'])
+    scale = image['source_width']/image['width']
+    line = pixels[round(source_y*image['height']/image['source_height'])].astype(float)
+    seed = round(image['right']['x']/scale)
+    if line[seed] <= threshold:
+        raise ValueError('Right marker is not bright at the recorded position')
+    left, right = seed, seed
+    while left>0 and line[left-1]>threshold:
+        left-=1
+    while right+1<len(line) and line[right+1]>threshold:
+        right+=1
+    if left==0 or right==len(line)-1:
+        raise ValueError('Marker extends beyond preview')
+    x1=left-1+(threshold-line[left-1])/(line[left]-line[left-1])
+    x2=right+(threshold-line[right])/(line[right+1]-line[right])
+    return scale*(x1+x2)/2
 
 
 def main():
@@ -42,6 +67,18 @@ def main():
                   old_residual_deg=(measured-truth).tolist(), withheld_residual_deg=withheld,
                   old_accel_residual_deg=(measured-accel).tolist(),
                   new_accel_residual_deg=(slope*dx-accel).tolist(), runs={})
+    if all(p.get('image',{}).get('pixels_gray8_base64') for p in [poses['baseline'],*rows]):
+        image_test=[]
+        for threshold in (120,150,180):
+            for p in rows:
+                a,b=poses['baseline']['image'],p['image']
+                ya,yb=a['right']['scan_y'],b['right']['scan_y']
+                x0=right_marker_centre(a,ya,threshold)
+                measured_shift=x0-right_marker_centre(b,yb,threshold)
+                fixed_shift=x0-right_marker_centre(b,ya,threshold)
+                image_test.append(dict(threshold=threshold,reference_y=ya,pose_y=yb,
+                    selected_shift_px=measured_shift,fixed_shift_px=fixed_shift))
+        result['right_marker_rows']=image_test
     for spec in args.walk:
         dirname,ends = spec.rsplit('=',1)
         video_end,log_end = map(float,ends.split(','))
