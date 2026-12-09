@@ -36,6 +36,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('poses', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--validate', type=Path, help='independent pose session; apply the original fitted curve unchanged')
     parser.add_argument('walk', nargs='*', help='decoded run parent and end times: path=video_end,free_log_end')
     args = parser.parse_args()
     poses = json.loads(args.poses.read_bytes())
@@ -67,6 +68,27 @@ def main():
                   old_residual_deg=(measured-truth).tolist(), withheld_residual_deg=withheld,
                   old_accel_residual_deg=(measured-accel).tolist(),
                   new_accel_residual_deg=(slope*dx-accel).tolist(), runs={})
+    if args.validate:
+        validation = json.loads(args.validate.read_bytes())
+        ref = validation['baseline']
+        if not np.array_equal(points,ref['frames'][0]['calibration']['right_points']):
+            raise ValueError('Validation firmware uses a different camera calibration')
+        evaluated = []
+        for index,pose in enumerate(validation['poses'],1):
+            delta = pose['comparison']['delta']
+            x = pose['summary']['right_x']
+            corrected = delta['right_deg'] + adjustment(x) - adjustment(ref['summary']['right_x'])
+            ev = dict(pose=index, planar=pose['comparison']['planar_check'], expected_deg=-delta['roll_deg'],
+                      expected_gravity_deg=-delta['accel_roll_deg'], right_deg=delta['right_deg'],
+                      left_deg=delta['left_deg'], corrected_right_deg=float(corrected), right_x=x)
+            if ref.get('image') and pose.get('image'):
+                a,b=ref['image'],pose['image']
+                yr,yp=a['right']['scan_y'],b['right']['scan_y']
+                ev['row_shift_px']=[right_marker_centre(b,yr,q)-right_marker_centre(b,yp,q)
+                                     for q in (120,150,180)]
+                right_marker_centre(a,yr,150)  # Verify the reference image too.
+            evaluated.append(ev)
+        result['heldout_session'] = evaluated
     if all(p.get('image',{}).get('pixels_gray8_base64') for p in [poses['baseline'],*rows]):
         image_test=[]
         for threshold in (120,150,180):
