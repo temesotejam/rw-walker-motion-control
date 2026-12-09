@@ -253,6 +253,7 @@ def walk(job, *, november_contact=False, native_library=None):
     return dict(case=case.name, method=method, duration_s=float(trace[-1, 0]),
                 stop=stop, initial_direction=case.machine.sign, rear_clearance_deg=case.machine.rear_clearance_deg,
                 forward_stop_deg=case.machine.forward_stop_deg,
+                rocker_transition_deg=case.machine.rocker_transition_deg,
                 november_contact=november_contact, native_firmware=native is not None,
                 sliding_friction=[change.friction for change in case.changes],
                 final_lateral_left_mm=float(trace[-1,5]), final_heading_right_deg=float(trace[-1,3]/gait.RAD),
@@ -280,6 +281,7 @@ if __name__ == '__main__':
     walking.add_argument('--november-contact', action='store_true', help='use the contact model checked on November floor tracks')
     walking.add_argument('--unrestricted-return', action='store_true', help='also free the backward leg return at the bearing housing')
     walking.add_argument('--forward-stop-deg', type=float, help='install a mechanical forward stop on both model legs')
+    walking.add_argument('--rocker-transition-deg', type=float, help='use the single-sole restoring slope beyond this body angle')
     walking.add_argument('--native', action='store_true', help='host-compile the C++ policy and feed its integer mA back into the plant')
     walking.add_argument('--methods', nargs='+', choices=['firmware_event', 'event', 'deployed', 'time_ramp', 'idle'],
                          default=None)
@@ -298,10 +300,17 @@ if __name__ == '__main__':
         save_method = next((m for m in args.methods if m in ('firmware_event', 'event')), None)
         cases = walking_cases(args.seed, args.count, args.changing, november_contact=args.november_contact,
                               unrestricted_return=args.unrestricted_return)
+        overrides = {}
         if args.forward_stop_deg is not None:
             if not np.isfinite(args.forward_stop_deg) or args.forward_stop_deg <= 0.:
                 parser.error('--forward-stop-deg must be a positive finite angle')
-            cases = [replace(c, machine=replace(c.machine, forward_stop_deg=args.forward_stop_deg)) for c in cases]
+            overrides['forward_stop_deg'] = args.forward_stop_deg
+        if args.rocker_transition_deg is not None:
+            if not 0. < args.rocker_transition_deg <= np.degrees(sim.ARC_END_RAD):
+                parser.error('--rocker-transition-deg must lie in the positive sole arc')
+            overrides['rocker_transition_deg'] = args.rocker_transition_deg
+        if overrides:
+            cases = [replace(c, machine=replace(c.machine, **overrides)) for c in cases]
         jobs = [(c, m, args.cad, args.output.with_suffix('.npz') if m==save_method and c.name==args.save_case else None)
                 for c in cases for m in args.methods]
         worker = partial(walk, november_contact=args.november_contact)

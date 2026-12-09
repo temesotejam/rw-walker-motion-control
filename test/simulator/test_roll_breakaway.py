@@ -1,4 +1,5 @@
 import importlib.util
+import math
 from types import SimpleNamespace
 import unittest
 
@@ -43,3 +44,23 @@ class RollBreakawayTests(unittest.TestCase):
             v = side*.002
             acceleration = self.contact.acceleration(0., v, (0., 0.), (0., 0.), 0., gain)
             self.assertAlmostEqual(v+plant.SAMPLE*acceleration, 0.)
+
+    def test_rocker_preserves_central_fit_and_both_large_angle_slopes(self):
+        transition = math.radians(4.)
+        step = 1.e-6
+        for coeff in (plant.WITH_FEET, plant.ROLL_ONLY):
+            def acceleration(angle, knee=None, offset=0.):
+                return plant.roll_acceleration(coeff,angle,.7,(.04,.01),.002,knee,offset)
+
+            expected = -1000.*coeff[0]*plant.gait.WEIGHT*(plant.SOLE_RADIUS_M-plant.COM_HEIGHT_M)
+            for side in (-1.,1.):
+                knee = side*transition
+                self.assertEqual(acceleration(knee,transition),acceleration(knee))
+                self.assertAlmostEqual(acceleration(knee+side*step,transition)-acceleration(knee),side*step*expected)
+                interior = side*math.radians(12.)
+                self.assertAlmostEqual((acceleration(interior+step,transition)-acceleration(interior,transition))/step,expected)
+                offset = math.radians(-2.)
+                edge = side*plant.ARC_END_RAD-offset
+                # At the physical end of the arc the fixed pivot begins reducing the restoring torque.
+                slope = (acceleration(edge+side*step,transition,offset)-acceleration(edge,transition,offset))/(side*step)
+                self.assertAlmostEqual(slope,expected+1000.*coeff[0]*plant.gait.WEIGHT*plant.SOLE_RADIUS_M,places=5)

@@ -75,6 +75,7 @@ class Machine:
     rear_clearance_deg: Optional[float] = None  # Effective backward leg clearance between arm and housing.
     sole_contact_time_s: float = .003  # Compliant normal-contact time constant for both soles.
     forward_stop_deg: Optional[float] = None  # Physical forward stop on both passive legs.
+    rocker_transition_deg: Optional[float] = None  # Body roll where the single-sole restoring slope takes over.
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,10 @@ class PlantChange:
 
 
 SAMPLE = .005
+SOLE_RADIUS_M = .150
+COM_HEIGHT_M = .120
+ARC_END_RAD = math.asin(.045/SOLE_RADIUS_M)  # End of the curved surface, measured from its circle centre.
+EDGE_MODEL_LIMIT_RAD = math.radians(30.)  # The feet-only model cannot simulate a torso impact.
 TRACE_COLUMNS = ('time_s', 'roll_rad', 'roll_rate_rad_s', 'heading_right_rad',
                  'hip_forward_mm', 'hip_left_mm', 'left_load_n', 'right_load_n',
                  'left_sole_forward_mm', 'right_sole_forward_mm',
@@ -113,7 +118,7 @@ WITH_FEET = (0.24919524904456966, -0.6745906501424496, 113.73155224703181,
 ROLL_ONLY = (0.14153651213781349, -1.4173640575904314, 70.23257119769639, 1.643334484747539)
 
 
-def roll_acceleration(coefficients, angle, rate, feet, torque):
+def roll_acceleration(coefficients, angle, rate, feet, torque, rocker_transition_rad=None, geometry_offset_rad=0.):
     gain, offset, slope, friction = coefficients[:4]
     value = (gain * torque * 1000. + offset - slope * angle
              - friction * gait.clip(rate / (8. * gait.RAD), 1.))
@@ -121,6 +126,21 @@ def roll_acceleration(coefficients, angle, rate, feet, torque):
         left, right, plus_angle, plus_rate = coefficients[4:]
         value += left * feet[0] + right * feet[1]
         value += plus_angle * max(angle, 0.) + plus_rate * max(rate, 0.)
+    if rocker_transition_rad is not None and abs(angle) > rocker_transition_rad:
+        # Keep torque continuous on both sides. For a round sole the gravity
+        # stiffness is mg(R-h), using the plant's 150 mm radius and 120 mm COM
+        # height. The empirical near-centre fit has two different slopes.
+        near_slope = slope - (coefficients[6] if angle > 0. and len(coefficients) == 8 else 0.)
+        far_slope = 1000. * gain * gait.WEIGHT * (SOLE_RADIUS_M - COM_HEIGHT_M)
+        value += (near_slope - far_slope) * (angle - math.copysign(rocker_transition_rad, angle))
+    if rocker_transition_rad is not None:
+        physical_angle = angle + geometry_offset_rad
+        beyond = abs(physical_angle) - ARC_END_RAD
+        if beyond > 0.:
+            # Relative to an unbounded circle the finite outer edge moves the
+            # support inward by R sin(beyond). Gravity can still restore here.
+            edge_acceleration = 1000. * gain * gait.WEIGHT * SOLE_RADIUS_M * math.sin(beyond)
+            value += math.copysign(edge_acceleration, physical_angle)
     return value
 
 
@@ -547,10 +567,17 @@ def evaluate(a, duration, support_s=.020):
 
 def run(machine, gains, duration, cad, short_step=False, diagnostics=None, controller=None, changes=(),
         observed_roll=None, observed_pitch=None, replay_constraints=None):
+    transition = machine.rocker_transition_deg
+    if transition is not None:
+        if not math.isfinite(transition) or not 0. < transition <= math.degrees(ARC_END_RAD):
+            raise ValueError('rocker transition must lie in the positive sole arc')
+        transition *= gait.RAD
+    roll_limit = ARC_END_RAD if transition is None else EDGE_MODEL_LIMIT_RAD
+    geometry_offset = machine.geometry_offset_deg * gait.RAD
     if machine.wheel_model not in ('legacy', FIELD_WHEEL_MODEL):
         raise ValueError('Unknown wheel model: '+machine.wheel_model)
     m = gait.plant.build(*gait.plant.read_cad(cad)[:2], machine.dt, machine.sole_stations,
-                         machine.mu, machine.pitch_deg, .00015, 1., 120., True,
+                         machine.mu, machine.pitch_deg, .00015, 1., COM_HEIGHT_M * 1000., True,
                          machine.left_loss, machine.right_loss, machine.right_heel_relief_mm,
                          free_pitch=machine.free_pitch, sagittal_com_mm=machine.sagittal_com_mm,
                          rear_clearance_deg=machine.rear_clearance_deg, sole_contact_time_s=machine.sole_contact_time_s,
@@ -583,7 +610,7 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
         mj.mj_step(m, d, nstep=round(.20/machine.dt))
     else:
         # The operator releases the upright machine with both legs aligned.
-        d.qpos[roll] = angle + machine.geometry_offset_deg*gait.RAD
+        d.qpos[roll] = angle + geometry_offset
         mj.mj_forward(m,d)
         pads = np.isin(m.geom_bodyid,[m.body(s).id for s in gait.FEET])
         d.qpos[m.joint('vertical').qposadr[0]] -= np.min(d.geom_xpos[pads,2]-m.geom_size[pads,0])
@@ -617,7 +644,7 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
         if observed_roll is not None:
             # Identification only: isolate ground/leg dynamics under measured lateral motion.
             angle, rate = observed_roll(t)
-        if abs(angle) >= math.asin(.045/.150):
+        if abs(angle) >= roll_limit:
             break
         # Once tipped this feet-only collision mesh cannot model torso impact.
         if pitch is not None and abs(d.qpos[pitch]+machine.pitch_deg*gait.RAD) >= 30.*gait.RAD:
@@ -666,12 +693,12 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
         delivered = net if register is not None else gait.limit_wheel_torque(net, wheel, machine.max_rpm*gait.RPM_TO_RAD_S, SAMPLE)
         wheel_abs -= delivered * SAMPLE / gait.WHEEL_INERTIA
         foot_pose = d.qpos[hinges]
-        acceleration = roll_acceleration(coeffs, angle, rate, foot_pose, delivered)
+        acceleration = roll_acceleration(coeffs, angle, rate, foot_pose, delivered, transition, geometry_offset)
         if contact and d.ncon:
             if pitch is not None:
                 contact.pitch = machine.pitch_deg*gait.RAD + d.qpos[pitch]
             acceleration = contact.acceleration(angle, rate, foot_pose, d.qvel[hinge_rates], acceleration, coeffs[0])
-        target = angle + machine.geometry_offset_deg*gait.RAD
+        target = angle + geometry_offset
         d.qfrc_applied[roll] = 60.*(target-d.qpos[roll]) + .17*(rate-d.qvel[roll])
         if observed_pitch is not None:
             # Diagnostic replay to isolate leg/ground mismatch under measured torso pose.
@@ -731,6 +758,8 @@ if __name__ == '__main__':
                           help='Reproduce the historical 8.4 degree command-budget comparison')
     parser.add_argument('--reverse', action='store_true')
     parser.add_argument('--roll-model', choices=('with-feet', 'roll-only'), default='with-feet')
+    parser.add_argument('--rocker-transition-deg', type=float,
+                        help='Body roll beyond which the restoring slope follows a single rounded sole')
     parser.add_argument('--motor', choices=('corrected','history','pulse'), default=Machine.motor_model,
                         help='Drive variant when replaying the legacy wheel')
     parser.add_argument('--wheel-model', choices=('legacy',FIELD_WHEEL_MODEL), default=Machine.wheel_model,
@@ -763,7 +792,7 @@ if __name__ == '__main__':
                    right_neutral_resistance=args.right_neutral_resistance or camera_fit,
                    right_heel_relief_mm=.4 if load_fit else 0., right_resistance_width_deg=1.8 if load_fit else 1.5,
                    roll_model=args.roll_model, motor_model=args.motor, wheel_model=args.wheel_model, pulse_period_s=period,
-                   max_duty=args.duty, pulse_phase=phase)
+                   max_duty=args.duty, pulse_phase=phase, rocker_transition_deg=args.rocker_transition_deg)
     diagnostics = {}
     trace = run(case, gains, args.seconds, args.cad, short_step, diagnostics)
     if args.samples:
@@ -771,6 +800,6 @@ if __name__ == '__main__':
     result = evaluate(trace, args.seconds, args.support_ms/1000.)
     print(json.dumps(dict(motor=case.motor_model if case.wheel_model=='legacy' else case.wheel_model,
                           wheel_model=case.wheel_model, max_command_ma=current_limit,
-                          geometry_offset_deg=case.geometry_offset_deg,
+                          geometry_offset_deg=case.geometry_offset_deg, rocker_transition_deg=case.rocker_transition_deg,
                           right_neutral_resistance=case.right_neutral_resistance,
                           right_heel_relief_mm=case.right_heel_relief_mm, **diagnostics, **result), indent=2))
