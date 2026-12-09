@@ -1,6 +1,7 @@
 """Paired offline tests of a pre-crossing energy reserve on the five-degree walker."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -10,6 +11,96 @@ import short_step_comparison as sim
 def policy(source, variant):
     if variant == 'installed':
         return source
+    if variant == 'release-window':
+        # During outward roll, use the current swing rather than waiting for its
+        # peak to close. Keep the same work gain and limits as the preceding swing.
+        source = policy(source, 'release-centre')
+        anchor = '        d.correction_mj=ramp*bound(transfer+.5*roll_gap,-.8,1.5);'
+        if source.count(anchor) != 1:
+            raise ValueError('Cannot locate the per-swing work correction')
+        return source.replace(anchor, '''
+        const bool observing_release=unload_side_==side_ && frame_count_>=3 &&
+            now_us-uint32_t(capture_)<=75000u && side_*speed>.13 && side_*s.angle_rad>2.*kRad;
+        const double current_lead=kSoleArmMm*std::fmax(0.,span_max_);
+        const double remaining=kFootGoal-current_lead;
+        const double live_work=std::copysign(.15*std::fmax(0.,std::abs(remaining)-.6),remaining);
+        const double foot_work=observing_release ? bound(live_work,-.5,.5) : transfer;
+        d.correction_mj=ramp*bound(foot_work+.5*roll_gap,-.8,1.5);''')
+    if variant in ('mean-lean','momentum-centre'):
+        source=policy(source,'release-centre')
+        source=source.replace('    unsigned peaks_seen_=0;', '    double learned_centre_=0.;\n    unsigned peaks_seen_=0;')
+        correction='''
+        if (started_ && s.tick-launch_tick_>=600u && s.tick-last_tick_<=2u && !return_side_) {
+            const double gain=.25*(s.tick-last_tick_)*kDt/(2.*kHalfCyclePeriod);
+            learned_centre_=bound(learned_centre_+gain*(bias-s.angle_rad),-4.*kRad,4.*kRad);
+        }
+        const double centre=ramp*learned_centre_;
+'''
+        if variant=='momentum-centre':
+            # Rotor angular momentum / half-period is the torque needed to
+            # restore wheel authority. Divide by roll stiffness for the equivalent
+            # centre displacement. A nonzero physical equilibrium is permitted.
+            correction=correction.replace('bias-s.angle_rad',
+                'bias-.000028*(2.*kPi/60.)*s.encoder_rpm/(kHalfCyclePeriod*kOrbitStiffness)')
+        return source.replace('        const double centre=ramp*(-3.*kRad+bias);',correction)
+    if variant in ('learn-centre','learn-release','symmetric-release'):
+        source=policy(source,'fixed-centre')
+        source=source.replace('    unsigned peaks_seen_=0;', '''
+    double learned_centre_=0.;
+    unsigned observed_sides_=0;
+    unsigned peaks_seen_=0;''')
+        centre=('ramp*learned_centre_' if variant=='symmetric-release'
+                else 'ramp*(-3.*kRad+learned_centre_)')
+        source=source.replace('const double centre=-3.*kRad*ramp;',f'const double centre={centre};')
+        mark='            if (side_*angle>2.*kRad) {'
+        update='''
+            if (reversed && departed_ && !return_side_ && s.tick-launch_tick_>=600u) {
+                observed_sides_|=1u<<foot;
+                if (observed_sides_==3u) {
+                    if (s.tick-peak_tick_[1-foot]<=300u) {
+                        const double midpoint=.5*(last_peak_[0]-last_peak_[1]);
+                        learned_centre_=bound(learned_centre_-.25*midpoint,-4.*kRad,4.*kRad);
+                    }
+                    observed_sides_=0;
+                }
+            } else observed_sides_=0;
+'''
+        if variant in ('learn-release','symmetric-release'):
+            # A full alternating pair updates once, using only earlier exposed frames.
+            update=update.replace('learned_centre_-.25*midpoint','learned_centre_+.25*(desired-midpoint)')
+            pivot='                        learned_centre_=bound('
+            update=update.replace(pivot,'''
+                        const double gap=span_mm_[1]-span_mm_[0];
+                        const bool fresh=span_us_[0]>=0 && span_us_[1]>=0 &&
+                            now_us-uint32_t(span_us_[0])<=1500000 && now_us-uint32_t(span_us_[1])<=1500000 &&
+                            now_us-uint32_t(capture_)<=75000;
+                        const double mismatch=std::copysign(std::fmax(0.,std::abs(gap)-1.2),gap);
+                        const double desired=fresh ? bound(.001*.15*mismatch/(2.*kOrbitStiffness*8.*kRad),
+                                                           -3.*kRad,3.*kRad) : 0.;
+'''+pivot)
+        return source.replace(mark,update+mark)
+    if variant in ('fixed-centre', 'release-centre', 'mirror-centre'):
+        source = policy(source,'lead-and-roll')
+        begin = source.index('        const double course=')
+        end = source.index('        const double angle=',begin)
+        if variant=='fixed-centre':
+            centre='        const double centre=-3.*kRad*ramp;\n'
+        else:
+            # For U=k*(angle-centre)^2/2, shifting the centre by c changes the
+            # energy difference at +/-A by 2*k*A*c (magnitudes, in joules).
+            centre='''
+        const double gap=span_mm_[1]-span_mm_[0];
+        const double trusted_gap=std::copysign(std::fmax(0.,std::abs(gap)-1.2),gap);
+        const bool paired=span_us_[0]>=0 && span_us_[1]>=0 &&
+            now_us-uint32_t(span_us_[0])<=1500000 && now_us-uint32_t(span_us_[1])<=1500000 &&
+            now_us-uint32_t(capture_)<=75000;
+        const double bias=paired ? bound(.001*.15*trusted_gap/(2.*kOrbitStiffness*8.*kRad),
+                                          -3.*kRad,3.*kRad) : 0.;
+        const double centre=ramp*(-3.*kRad+bias);
+'''
+            if variant=='mirror-centre':
+                centre=centre.replace('kRad+bias','kRad-bias')
+        return source[:begin]+centre+source[end:]
     if variant in ('paired-work','paired-feedback','single-lead','lead-and-roll'):
         one_foot_term = variant in ('single-lead','lead-and-roll')
         # Positive lead is swing foot minus opposite foot in the same exposure.
@@ -138,6 +229,8 @@ def main():
     parser.add_argument('--reverse', action='store_true')
     parser.add_argument('--right-gain',type=float,default=1.,
                         help='effective gain of simulated right angle changes from the aligned stance')
+    parser.add_argument('--bias-matrix', action='store_true',
+                        help='compare nominal and flipped COM / sole height offsets at the 4-degree rocker transition')
     args = parser.parse_args()
     source = (sim.ROOT/'src/walking/step_energy_policy.h').read_text(encoding='utf8')
     jobs = []
@@ -156,9 +249,19 @@ def main():
         library = sim.firmware_closed_loop.build_library(folder, compare_step3=False)
         for field in (True, False):
             for terrain, case in sim.paired_cases(args.seeds, 1, field, (-1, 1) if args.reverse else (1,)):
-                jobs.append((variant, library, terrain, case, sim.SIM.gait.plant.SOURCE))
+                if args.bias_matrix and case.machine.rocker_transition_deg!=4.:
+                    continue
+                settings=[(0.,0.)]
+                if args.bias_matrix:
+                    settings += [(2.,0.),(-2.,0.),(0.,1.),(0.,-1.),(2.,1.),(-2.,-1.),(2.,-1.),(-2.,1.)]
+                for com,height in settings:
+                    machine=replace(case.machine,lateral_com_mm=com,sole_height_difference_mm=height)
+                    jobs.append((variant, library, terrain, replace(case,machine=machine), sim.SIM.gait.plant.SOURCE))
     with ProcessPoolExecutor(args.workers) as pool:
         results = list(pool.map(sim.simulate, jobs, chunksize=2))
+    for row,job in zip(results,jobs):
+        row['lateral_com_mm']=job[3].machine.lateral_com_mm
+        row['sole_height_difference_mm']=job[3].machine.sole_height_difference_mm
     (args.directory/'results.json').write_text(json.dumps(results, allow_nan=False), encoding='utf8')
     for variant in args.variants:
         group = [r for r in results if r['version'] == variant]

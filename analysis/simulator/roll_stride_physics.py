@@ -145,7 +145,7 @@ def clearance_geometry(arcs, amplitude, side):
 
 def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_height_mm, free_yaw, left_loss_nm,
           right_loss_nm=0., right_heel_relief_mm=0., free_pitch=False, sagittal_com_mm=0., rear_clearance_deg=None,
-          sole_contact_time_s=.003, forward_stop_deg=None):
+          sole_contact_time_s=.003, forward_stop_deg=None, lateral_com_mm=0., sole_height_difference_mm=0.):
     if not math.isfinite(sole_contact_time_s) or sole_contact_time_s <= 0.:
         raise ValueError('Sole contact response time must be positive')
     if rear_clearance_deg is not None and (not math.isfinite(rear_clearance_deg) or rear_clearance_deg < 0.):
@@ -180,7 +180,7 @@ def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_heigh
     leg_mass = {s: MASS * groups[s][0] / volumes * foot_mass_scale for s in PARTS}
     torso_mass = MASS - sum(leg_mass.values())
     cg_height = cg_height_mm*.001 - .08282576
-    torso_center = (MASS * np.array([0., sagittal_com_mm*.001, cg_height]) -
+    torso_center = (MASS * np.array([lateral_com_mm*.001, sagittal_com_mm*.001, cg_height]) -
                     sum(leg_mass[s] * groups[s][1] for s in PARTS)) / torso_mass
     inertial(body, torso_mass, torso_center, groups['body'][2])
     for side in PARTS:
@@ -204,10 +204,13 @@ def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_heigh
         front, rear = arc['y_extrema_mm']
         relieved = side == 'right' and right_heel_relief_mm > 0.
         rows = np.linspace(front, rear, 7) if relieved else (front, rear)
+        # Positive difference extends the right contact face downward relative to the left.
+        sole_z_offset = (.0005 if side == 'left' else -.0005)*sole_height_difference_mm
         for x in np.linspace(xmin, xmax, stations):
             depth = math.sqrt(r*r-(x-cx)**2)
             for y in rows:
                 center = np.array([x+pad*(cx-x)/r, y, cz-depth+pad*depth/r]) * .001
+                center[2] += sole_z_offset
                 if relieved:
                     center[2] += .001*right_heel_relief_mm*max(0., y/rear)**2
                 SubElement(leg, 'geom', type='sphere', size=str(pad*.001), pos=vec(center),
@@ -216,6 +219,7 @@ def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_heigh
         # floor coordinate across heel/edge changes during load transfer.
         middle = .5*(xmin+xmax)
         mark = np.array([middle, np.mean(arc['y_extrema_mm']), cz-math.sqrt(r*r-(middle-cx)**2)]) * .001
+        mark[2] += sole_z_offset
         SubElement(leg, 'site', name=side+'_centre', pos=vec(mark), size='.001')
     return mj.MjModel.from_xml_string(tostring(root, encoding='unicode'))
 

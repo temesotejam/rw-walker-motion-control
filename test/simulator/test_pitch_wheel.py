@@ -19,6 +19,27 @@ if has_physics:
 
 @unittest.skipUnless(has_physics, 'install the optional MuJoCo simulator dependencies')
 class PitchWheelTests(unittest.TestCase):
+    def test_signed_bias_moves_whole_com_and_both_soles_independently(self):
+        if not gait.plant.SOURCE.is_file():
+            self.skipTest('requires the supplied walker CAD')
+        args = (*gait.plant.read_cad(gait.plant.SOURCE)[:2], .0005, 3, .20, .4, .00015, 1., 120., True, .006)
+        nominal = gait.plant.build(*args)
+
+        def centre_of_mass(model):
+            state = gait.plant.mj.MjData(model)
+            gait.plant.mj.mj_forward(model, state)
+            return np.average(state.xipos, weights=model.body_mass, axis=0)
+
+        for com, height in ((2., 0.), (0., 1.), (-2., -1.)):
+            with self.subTest(com=com, height=height):
+                model = gait.plant.build(*args, lateral_com_mm=com, sole_height_difference_mm=height)
+                np.testing.assert_allclose(centre_of_mass(model)-centre_of_mass(nominal), [com*.001, 0., 0.], atol=1e-10)
+                for side, sign in (('left', 1), ('right', -1)):
+                    pads = model.geom_bodyid == model.body(side).id
+                    delta = model.geom_pos[pads] - nominal.geom_pos[pads]
+                    np.testing.assert_allclose(delta[:, 2], sign*height*.0005, atol=1e-10)
+                    np.testing.assert_allclose(delta[:, :2], 0., atol=1e-10)
+
     def test_forward_mechanical_stop_preserves_each_rear_clearance(self):
         if not gait.plant.SOURCE.is_file():
             self.skipTest('requires the supplied walker CAD')

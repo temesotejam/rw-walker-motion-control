@@ -76,6 +76,8 @@ class Machine:
     sole_contact_time_s: float = .003  # Compliant normal-contact time constant for both soles.
     forward_stop_deg: Optional[float] = None  # Physical forward stop on both passive legs.
     rocker_transition_deg: Optional[float] = None  # Body roll where the single-sole restoring slope takes over.
+    lateral_com_mm: float = 0.  # Whole-machine CAD +X (right) offset from its nominal lateral COM.
+    sole_height_difference_mm: float = 0.  # Differential contact-face thickness, right minus left.
 
 
 @dataclass(frozen=True)
@@ -580,6 +582,7 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
                          machine.mu, machine.pitch_deg, .00015, 1., COM_HEIGHT_M * 1000., True,
                          machine.left_loss, machine.right_loss, machine.right_heel_relief_mm,
                          free_pitch=machine.free_pitch, sagittal_com_mm=machine.sagittal_com_mm,
+                         lateral_com_mm=machine.lateral_com_mm, sole_height_difference_mm=machine.sole_height_difference_mm,
                          rear_clearance_deg=machine.rear_clearance_deg, sole_contact_time_s=machine.sole_contact_time_s,
                          forward_stop_deg=machine.forward_stop_deg)
     d = mj.MjData(m)
@@ -694,6 +697,10 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
         wheel_abs -= delivered * SAMPLE / gait.WHEEL_INERTIA
         foot_pose = d.qpos[hinges]
         acceleration = roll_acceleration(coeffs, angle, rate, foot_pose, delivered, transition, geometry_offset)
+        if machine.lateral_com_mm:
+            # Roll is integrated separately from the contact solver. Project the
+            # added gravitational moment about CAD +Y into that same equation.
+            acceleration += coeffs[0]*gait.WEIGHT*machine.lateral_com_mm*math.cos(angle+geometry_offset)
         if contact and d.ncon:
             if pitch is not None:
                 contact.pitch = machine.pitch_deg*gait.RAD + d.qpos[pitch]
