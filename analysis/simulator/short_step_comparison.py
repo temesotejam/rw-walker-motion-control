@@ -41,7 +41,7 @@ def paired_cases(seed, count, field, signs):
                         yield terrain, replace(case, machine=trial)
 
 
-def simulate(job):
+def simulate(job, steering_probe=False):
     version, library, terrain, case, cad = job
     native = firmware_closed_loop.NativePolicy(library, True, case)
     sensors = gait.Sensors(case, gait.TRANSFER_V2)
@@ -70,13 +70,21 @@ def simulate(job):
     pairs = [min(s['small_body_pairs'][i] for s in score['support'].values()) for i in range(3)]
     straight = (score['continued_small_initial'] and score['yaw_deg'] <= 15. and
                 score['lateral_mm'] <= max(15., .2 * score['forward_mm']))
+    probe = {}
+    if steering_probe:
+        # Ground-referenced yaw is evaluation only. Average over the preceding
+        # second to reduce the roll-synchronous yaw ripple. Never fill a stopped run.
+        probe['course_deg'] = {
+            str(t): float(np.rad2deg(np.mean(trace[(trace[:, 0] > t-1.) & (trace[:, 0] <= t), 3])))
+            for t in (8, 10, 13, 15, 20, 30) if trace[-1, 0] >= t-1e-6
+        }
     return dict(version=version, terrain=terrain, case=case.name, knee_deg=case.machine.rocker_transition_deg,
                 lean_deg=case.machine.start_roll_deg, sign=case.machine.sign, stop=stop,
                 duration_s=float(trace[-1, 0]), walk=bool(score['continued_small_body']), straight=bool(straight),
                 pairs=pairs, travel_mm=float(sum(score['body_forward_thirds_mm'])), max_yaw_deg=score['yaw_deg'],
                 body_forward_thirds_mm=score['body_forward_thirds_mm'],
                 longest_support_gap_s=max(s['gap_s'] for s in score['support'].values()),
-                placement_median_mm_80ms=score['support']['80']['width_mm'])
+                placement_median_mm_80ms=score['support']['80']['width_mm'], **probe)
 
 
 def build(directory, baseline):
