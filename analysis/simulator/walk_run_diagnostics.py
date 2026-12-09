@@ -355,6 +355,11 @@ def passive_replay(cad, angle, rate):
 
 def lobes(grid, angle, rate, feet, model_foot, raw, yaw, cmd, rpm):
     changes = np.flatnonzero(np.isfinite(angle[:-1]) & np.isfinite(angle[1:]) & ((angle[:-1]>0.) != (angle[1:]>0.)))+1
+    frame_time, paired_feet = raw['feet']
+    # Both angles in a difference must come from the same camera exposure.
+    relative_deg = paired_feet[:,0] - paired_feet[:,1]
+    aligned = relative_deg[(frame_time >= -.35) & (frame_time < 0.) & np.isfinite(relative_deg)]
+    aligned_deg = np.median(aligned) if len(aligned) >= 3 else None
     result = []
     for i, j in zip(changes, changes[1:]):
         sign = 1 if angle[i]>0. else -1
@@ -365,6 +370,14 @@ def lobes(grid, angle, rate, feet, model_foot, raw, yaw, cmd, rpm):
         t, captured = raw[SIDES[side]+'_camera']
         roi = (t>=grid[i]) & (t<grid[j])
         observations = captured[roi,0]
+        both = (frame_time >= grid[i]) & (frame_time < grid[j]) & np.isfinite(relative_deg)
+        paired_count = int(np.count_nonzero(both))
+        lead = None
+        if aligned_deg is not None and paired_count >= 4:
+            stamps = frame_time[both]
+            if np.max(np.diff(np.r_[grid[i], stamps, grid[j]])) <= .075:
+                projected = sign * (relative_deg[both] - aligned_deg) * RAD * plant.gait.SOLE_ARM_MM
+                lead = q([np.partition(projected, -2)[-2]])
         model_at_frames = interpolate(grid, model_foot, t[roi], DT*1.01)[:,side]
         rise = pred_rise = None
         if len(observations)>=4 and np.all(np.isfinite(feet[i:j+1,side])):
@@ -380,7 +393,8 @@ def lobes(grid, angle, rate, feet, model_foot, raw, yaw, cmd, rpm):
                            applied_signed_charge_mAs=q([np.sum(cmd[i:j])*DT]), fresh_current_count=len(readbacks),
                            median_abs_readback_ma=q(abs(readbacks)), encoder_delta_rpm=q([rpm[j]-rpm[i]]),
                            wheel_work_estimate_mj=q([work]), entry_body_rate_dps=q([rate[i]]), exit_body_rate_dps=q([rate[j]]),
-                           foot_frames=len(observations), rise_deg=rise, model_rise_deg=pred_rise,
+                           foot_frames=len(observations), paired_foot_frames=paired_count,
+                           relative_foot_lead_proxy_mm=lead, rise_deg=rise, model_rise_deg=pred_rise,
                            rise_residual_deg=round(rise-pred_rise,5) if rise is not None and pred_rise is not None else None,
                            return_deg=q([feet[j,side]-feet[i,side]]), yaw_left_deg=q([yaw[j]-yaw[i]])))
     return result
@@ -756,6 +770,7 @@ def diagnose(folder, cad, integrity, floor_track=None, floor_anchors=None):
                 interpretation={'residual':'Measured minus conditional model, over non-overlapping 100 ms. The encoder comparison reports the historical drive response and the same drive with the nominal PC wheel-speed limit. Driven denotes nonzero applied command in this or the preceding window. Unknown command sequences are masked and wheel-memory estimates recover after 0.5 s.',
                                 'actuation':'Applied command means accepted by the driver interface. Current readback is a separate electrical observation. Wheel work is inferred from rotor angular momentum and gyro with provisional inertia/sign.',
                                 'feet':'Excursions use the valid raw image timestamps of each foot independently. Frame time is the camera-driver timestamp. Periodic held/estimated angles are used only for the cadence counters.',
+                                'relative_foot_lead_proxy_mm':'Second largest signed swing-minus-opposite angle in the half-cycle, relative to the aligned pre-start stance, times the CAD hinge-to-marker arm. An onboard approximation of relative fore-aft marker position, not ground travel or contact. Null without baseline or paired camera coverage.',
                                 'yaw':'Gyro yaw is relative, positive robot-left. Yaw and foot angles alone do not measure floor translation or individual contact loads.',
                                 'decisions':'Only decisions reported by this firmware are listed. Missing controller internals of a different revision cannot be reconstructed as observed values.'},
                 periods=summary, half_cycles=halves, windows_100ms=windows, recorded_energy_decisions=decisions)
