@@ -68,6 +68,20 @@ def main():
                   old_residual_deg=(measured-truth).tolist(), withheld_residual_deg=withheld,
                   old_accel_residual_deg=(measured-accel).tolist(),
                   new_accel_residual_deg=(slope*dx-accel).tolist(), runs={})
+    def paired_gaps(session):
+        # One exposure supplies both marker positions. Remove the starting offset
+        # and preserve any difference between the legs after they move.
+        def frame_gaps(record):
+            return np.array([[f['right_deg']-f['left_deg'],
+                              f['right_deg']+adjustment(f['right']['x'])-f['left_deg']]
+                             for f in record['frames'] if f['right_valid'] and f['left_valid']]).reshape(-1,2)
+        aligned=frame_gaps(session['baseline'])
+        if len(aligned)==0:
+            raise ValueError('No valid simultaneous marker pair in the baseline')
+        baseline=aligned.mean(axis=0)
+        return [(frame_gaps(p)-baseline).tolist() for p in session['poses']]
+
+    result['paired_gaps_deg_raw_corrected']=paired_gaps(poses)
     if args.validate:
         validation = json.loads(args.validate.read_bytes())
         ref = validation['baseline']
@@ -89,6 +103,7 @@ def main():
                 right_marker_centre(a,yr,150)  # Verify the reference image too.
             evaluated.append(ev)
         result['heldout_session'] = evaluated
+        result['heldout_paired_gaps_deg_raw_corrected']=paired_gaps(validation)
     if all(p.get('image',{}).get('pixels_gray8_base64') for p in [poses['baseline'],*rows]):
         image_test=[]
         for threshold in (120,150,180):

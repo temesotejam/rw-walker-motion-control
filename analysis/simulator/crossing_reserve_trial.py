@@ -10,6 +10,59 @@ import short_step_comparison as sim
 def policy(source, variant):
     if variant == 'installed':
         return source
+    if variant in ('paired-work','paired-feedback','single-lead','lead-and-roll'):
+        one_foot_term = variant in ('single-lead','lead-and-roll')
+        # Positive lead is swing foot minus opposite foot in the same exposure.
+        # Keep the timing probe identical in this comparison.
+        source = source.replace('kSoleArmMm*(span_max_-span_min_)',
+                                'kSoleArmMm*std::fmax(0.,span_max_)')
+        source = source.replace('const double value=feet_[side>0 ? 0 : 1];',
+                                'const double value=side*(feet_[0]-feet_[1]);')
+        begin = source.index('        const double deficit=recent_spans')
+        end = source.index('        // Shape the roll potential',begin)
+        amplitude = '        const double amplitude=(4.+8.*ramp)*kRad;\n'
+        if one_foot_term:
+            rule = '''
+        const double lead_error=kFootGoal-span_mm_[foot];
+        const double trusted_error=std::copysign(std::fmax(0.,std::abs(lead_error)-.6),lead_error);
+        const double transfer=recent_spans && now_us-uint32_t(capture_)<=75000u
+            ? bound(.15*trusted_error,-.5,.5) : 0.;
+'''
+        else:
+            rule = '''
+        const double lead_gap=std::abs(span_mm_[0]-span_mm_[1]);
+        // Each lead can differ by 0.6 mm in the fixed-sole session. Allow twice
+        // this when comparing two separate swings. Units are mJ per mm.
+        const double share=recent_spans && now_us-uint32_t(capture_)<=75000u
+            ? bound(.15*(lead_gap-1.2),0.,.5) : 0.;
+        const double transfer=foot==stronger ? -share : share;
+'''
+        source = source[:begin] + rule + amplitude + source[end:]
+        source = source.replace('(75.-(foot==stronger ? 22.*deficit : 0.))*kRad', '75.*kRad')
+        if one_foot_term:
+            source = source.replace('d.correction_mj=foot_work_[foot];','d.correction_mj=ramp*transfer;')
+        else:
+            source = source.replace('500.*kOrbitStiffness*amplitude*amplitude;',
+                                    '500.*kOrbitStiffness*amplitude*amplitude+ramp*transfer;')
+            source = source.replace('kinetic-500.*kInertia*crossing_speed*crossing_speed;',
+                                    'kinetic-500.*kInertia*crossing_speed*crossing_speed-std::fmin(0.,transfer);')
+        if variant == 'paired-feedback':
+            source = source.replace('kSoleArmMm*(feet_[foot]-foot_min_)',
+                                    'kSoleArmMm*(feet_[foot]-feet_[1-foot])')
+        if variant == 'lead-and-roll':
+            source=source.replace('    unsigned peaks_seen_=0;', '''
+    double peak_rad_=0., last_peak_[2]{};
+    uint32_t peak_tick_[2]{};
+    unsigned peaks_seen_=0;''')
+            source=source.replace('        if (reversed || wheel_spent) {','''
+        peak_rad_=std::fmax(peak_rad_,side_*s.angle_rad);
+        if (reversed || wheel_spent) {
+            last_peak_[foot]=peak_rad_; peak_tick_[foot]=s.tick; peak_rad_=0.;''')
+            source=source.replace('d.correction_mj=ramp*transfer;', '''
+        const double roll_gap=peak_tick_[foot] && s.tick-peak_tick_[foot]<=300u
+            ? 500.*kOrbitStiffness*((8.*kRad)*(8.*kRad)-last_peak_[foot]*last_peak_[foot]) : 0.;
+        d.correction_mj=ramp*bound(transfer+.5*roll_gap,-.8,1.5);''')
+        return source
     start = source.index('        // A-B-control crossover')
     end = source.index('        d.rpm_room=', start)
     source = source[:start] + source[end:]
@@ -83,13 +136,23 @@ def main():
     parser.add_argument('--workers', type=int, default=5)
     parser.add_argument('--variants', nargs='+', default=['installed', 'normal', 'work', 'torque'])
     parser.add_argument('--reverse', action='store_true')
+    parser.add_argument('--right-gain',type=float,default=1.,
+                        help='effective gain of simulated right angle changes from the aligned stance')
     args = parser.parse_args()
     source = (sim.ROOT/'src/walking/step_energy_policy.h').read_text(encoding='utf8')
     jobs = []
     for variant in args.variants:
         folder = args.directory/variant
         folder.mkdir(parents=True, exist_ok=True)
-        (folder/'step_energy_policy.h').write_text(policy(source, variant), encoding='utf8')
+        header=policy(source,variant)
+        if args.right_gain != 1.:
+            if not 0.<args.right_gain<2.:
+                parser.error('right-gain must be between zero and two')
+            key='feet_[1]=s.right_rad-zero_[1];'
+            if header.count(key)!=1:
+                raise ValueError('Cannot locate the right foot observation')
+            header=header.replace(key,f'feet_[1]={args.right_gain:.12g}*(s.right_rad-zero_[1]);')
+        (folder/'step_energy_policy.h').write_text(header, encoding='utf8')
         library = sim.firmware_closed_loop.build_library(folder, compare_step3=False)
         for field in (True, False):
             for terrain, case in sim.paired_cases(args.seeds, 1, field, (-1, 1) if args.reverse else (1,)):
