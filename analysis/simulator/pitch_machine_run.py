@@ -78,6 +78,7 @@ class Machine:
     rocker_transition_deg: Optional[float] = None  # Body roll where the single-sole restoring slope takes over.
     lateral_com_mm: float = 0.  # Whole-machine CAD +X (right) offset from its nominal lateral COM.
     sole_height_difference_mm: float = 0.  # Differential contact-face thickness, right minus left.
+    swap_hinge_friction: bool = False  # Swap just the left/right dry-friction laws in a sensitivity trial.
 
 
 @dataclass(frozen=True)
@@ -578,9 +579,12 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
     geometry_offset = machine.geometry_offset_deg * gait.RAD
     if machine.wheel_model not in ('legacy', FIELD_WHEEL_MODEL):
         raise ValueError('Unknown wheel model: '+machine.wheel_model)
+    fixed_losses = (machine.left_loss, machine.right_loss)
+    if machine.swap_hinge_friction:
+        fixed_losses = fixed_losses[::-1]
     m = gait.plant.build(*gait.plant.read_cad(cad)[:2], machine.dt, machine.sole_stations,
                          machine.mu, machine.pitch_deg, .00015, 1., COM_HEIGHT_M * 1000., True,
-                         machine.left_loss, machine.right_loss, machine.right_heel_relief_mm,
+                         *fixed_losses, machine.right_heel_relief_mm,
                          free_pitch=machine.free_pitch, sagittal_com_mm=machine.sagittal_com_mm,
                          lateral_com_mm=machine.lateral_com_mm, sole_height_difference_mm=machine.sole_height_difference_mm,
                          rear_clearance_deg=machine.rear_clearance_deg, sole_contact_time_s=machine.sole_contact_time_s,
@@ -601,6 +605,8 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
     hinge_rates = [m.joint(s+'_foot').dofadr[0] for s in gait.FEET] if contact else None
     right_hinge = m.joint('right_foot').dofadr[0]
     left_hinge = m.joint('left_foot').dofadr[0]
+    variable_side = 0 if machine.swap_hinge_friction else 1
+    hinge_ids = (left_hinge, right_hinge)
     sites = [m.site(s+'_centre').id for s in gait.FEET]
     geom_side = np.full(m.ngeom, -1)
     for j, name in enumerate(gait.FEET):
@@ -608,7 +614,7 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
     angle, rate = machine.start_roll_deg * gait.RAD, 0.
     d.qpos[roll] = angle
     if machine.right_neutral_resistance:
-        m.dof_frictionloss[right_hinge] = .001
+        m.dof_frictionloss[hinge_ids[variable_side]] = .001
     if pitch is None:
         mj.mj_step(m, d, nstep=round(.20/machine.dt))
     else:
@@ -712,11 +718,12 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
             ref, ref_rate = observed_pitch(t)
             m.qpos_spring[pitch_joint.qposadr[0]] = ref
             d.qfrc_applied[pitch] = m.dof_damping[pitch]*ref_rate
+        base_losses = list(fixed_losses)
         if machine.right_neutral_resistance:
-            m.dof_frictionloss[right_hinge] = right_joint_resistance(d.qpos[hinges[1]], machine.right_resistance_width_deg)
+            base_losses[variable_side] = right_joint_resistance(d.qpos[hinges[variable_side]], machine.right_resistance_width_deg)
+            m.dof_frictionloss[hinge_ids[variable_side]] = base_losses[variable_side]
         if machine.bearing_arm_mm or machine.unloaded_hinge_fraction != 1. or machine.bearing_viscous_m_s:
-            right_base = right_joint_resistance(d.qpos[hinges[1]], machine.right_resistance_width_deg) if machine.right_neutral_resistance else machine.right_loss
-            for hinge,load,base in zip((left_hinge,right_hinge),loads,(machine.left_loss,right_base)):
+            for hinge,load,base in zip(hinge_ids,loads,base_losses):
                 contact_share = min(1.,max(0.,2.*load/gait.WEIGHT))
                 fraction = machine.unloaded_hinge_fraction + (1.-machine.unloaded_hinge_fraction)*contact_share
                 m.dof_frictionloss[hinge] = base*fraction + .001*machine.bearing_arm_mm*load
