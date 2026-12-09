@@ -22,11 +22,11 @@ if has_physics:
     import convert_rwlog_to_csv as converter
 
 
-def write_decision_log(path, block, decisions, writes):
+def write_decision_log(path, block, decisions, writes, build_id='PC fixture'):
     """Construct a v56 transport independently of the decoder's extension struct constants."""
     whole = block['policy'] in ('step_energy_whole_body_v3','step_energy_support_work_v4','step_energy_rocker_work_v5')
     row_bytes = 160 if whole else 144
-    metadata = json.dumps({'diagnostic_build_id':'PC fixture','step_energy_audit':block,
+    metadata = json.dumps({'diagnostic_build_id':build_id,'step_energy_audit':block,
                            'walking_energy':{'revision':block['policy'],
                                              'control_math_revision':{'step_energy_rocker_work_v5':25,'step_energy_support_work_v4':24,'step_energy_whole_body_v3':23,
                                                                       'step_energy_transfer_v2':22}.get(block['policy'],21),
@@ -144,6 +144,7 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             probe=build_wire_probe(root)
+            total_marked=0
             for sign in (-1,1):
                 rows=[f'{sign} .01 -.02']
                 capture=seq=-1
@@ -173,10 +174,13 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
                            initial_left_rad=.01,initial_right_rad=-.02,epoch_boot_us=1000000,seal_boot_us=11000000,
                            count=len(rows)-1,capacity=6000,dropped=0,write_count=0,write_dropped=0,write_capacity=6064)
                 full=root/'test.rwlog'
-                write_decision_log(full,block,path.read_bytes(),[])
+                write_decision_log(full,block,path.read_bytes(),[],build_id='walking-support-transfer-v39-walk8-step6-timing1')
                 with redirect_stdout(io.StringIO()):
                     converter.convert(full,root)
-                arc=diag.step_observation(root,{'step_energy_audit':block},dict(readback=diag.series({},1)),1000000)
+                arc=diag.step_observation(root,json.loads((root/'metadata.json').read_bytes()),dict(readback=diag.series({},1)),1000000)
+                visits=arc['timing_probe']['visits']
+                self.assertTrue(all(v['assignment']=='unknown' for v in visits))  # intentionally missing ticks
+                total_marked+=sum(v['marked_ticks'] for v in visits)
                 self.assertEqual(arc['validity_disagreements'],0)
                 self.assertEqual(sum(arc['replay_discrete_disagreements'].values()),0)
                 self.assertGreater(arc['sensor_replay']['count'],1700)
@@ -194,6 +198,7 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
                 self.assertGreater(phases['return_work_ticks'],0)
                 self.assertEqual(phases['return_left_ticks']+phases['return_right_ticks'],
                                  phases['reserve_ticks']+phases['return_work_ticks'])
+            self.assertGreater(total_marked,0)
 
     @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
     def test_actual_firmware_record_layout_and_decisions(self):

@@ -22,7 +22,7 @@ struct Sensors {
 
 enum Event : int8_t { NoEvent, BodyTurn, FootTravel, RollTarget, MissedTransfer };
 // Higher bits record what the wheel did while the low three retain the support event.
-enum RecoveryFlag : int8_t { WheelReserve=8, ReturnWork=16, ReturnLeft=32 };
+enum RecoveryFlag : int8_t { WheelReserve=8, ReturnWork=16, ReturnLeft=32, TimingProbe=64 };
 struct Decision {
     int8_t swing_side=0, event=NoEvent; // +1 commands right lean and unloads the left leg.
     bool torque_limited=false, rpm_limited=false, valid=false;
@@ -50,6 +50,7 @@ class Policy {
     int32_t capture_=-1;
     double zero_[2]{}, feet_[2]{}, foot_work_[2]{}, heading_at_peak_[2]{};
     unsigned peaks_seen_=0;
+    unsigned visits_[2]{};
     double foot_min_=0., excursion_mm_=0.;
     int unload_side_=0;
     unsigned frame_count_=0;
@@ -166,6 +167,7 @@ public:
                 foot_work_[foot]=bound(.85*foot_work_[foot]+.15*(kFootGoal-excursion_mm_),-.8,1.5);
             }
             side_=-side_; foot=1-foot; turn_tick_=s.tick;
+            ++visits_[foot];
             foot_min_=feet_[foot]; excursion_mm_=0.; departed_=false;
         }
 
@@ -201,6 +203,20 @@ public:
         const double start_limit=580.+220.*ramp;
         d.torque_limited=std::abs(d.raw_ma)>kMaxMa;
         d.requested_ma=bound(d.raw_ma,-start_limit,start_limit);
+        // A-B-control crossover per leg. Remove 10% of an assisting command only.
+        // No added drive, braking, recovery or startup excitation.
+        const unsigned visit=(visits_[foot]+foot)%6u;
+        const bool before=visit==1u || visit==4u;
+        const bool after=visit==2u || visit==3u;
+        const double phase=side_*s.angle_rad;
+        const bool in_window=(before && phase>=-6.*kRad && phase<0.) ||
+                             (after && phase>=0. && phase<6.*kRad);
+        if (in_window && s.tick-launch_tick_>=600u && !return_side_ &&
+            now_us-uint32_t(capture_)<=75000u && side_*speed>.13 &&
+            side_*d.requested_ma>0. && side_*s.encoder_rpm<kLimitRpm) {
+            d.requested_ma*=.90;
+            d.event|=TimingProbe;
+        }
         d.rpm_room=std::fmax(0.,kLimitRpm-std::copysign(1.,d.requested_ma)*s.encoder_rpm);
         d.rpm_limited=d.requested_ma!=0. && d.rpm_room<kTaperRpm;
         d.output_ma=d.requested_ma*bound(d.rpm_room/kTaperRpm,0.,1.);

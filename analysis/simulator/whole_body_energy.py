@@ -209,7 +209,9 @@ class EventEnergy:
 
 class RockerWork:
     """Independent RWLOG replay of the 5-degree machine's signed work controller."""
-    def __init__(self, sign, sink):
+    def __init__(self, sign, sink, timing_probe=False):
+        self.timing_probe = timing_probe
+        self.visits = [0, 0]
         self.side, self.sink = sign, sink
         self.last, self.capture = -1, -1
         self.aligned_feet = None
@@ -307,6 +309,7 @@ class RockerWork:
             if decision_us-self.capture <= 75000 and self.capture >= self.turn*5000:
                 self.loss[foot] = bound(.85*self.loss[foot]+.15*(3.9-self.travel), -.8, 1.5)
             self.side, foot = -self.side, 1-foot
+            self.visits[foot] += 1
             self.turn, self.low, self.travel, self.departed = tick, self.feet[foot], 0., False
         strong = 0 if self.span[0] > self.span[1] else 1
         valid = (min(self.span_us) >= 0 and decision_us-min(self.span_us) <= 1500000
@@ -342,6 +345,16 @@ class RockerWork:
             raw = direction*min(direction*raw, -surplus*.001*800./(baseline.WORK_ANGLE*.016))
         limit = 580.+220.*ramp
         request = bound(raw, -limit, limit)
+        if self.timing_probe:
+            visit = (self.visits[foot]+foot) % 6
+            phase = self.side*roll
+            selected = ((visit in (1,4) and -6.*RAD <= phase < 0.) or
+                        (visit in (2,3) and 0. <= phase < 6.*RAD))
+            if (selected and tick-self.start >= 600 and not self.return_side and
+                    decision_us-capture_us <= 75000 and self.side*speed > .13 and
+                    self.side*request > 0. and self.side*rpm < 550.):
+                request *= .90
+                event |= 64
         room = max(0., 550.-math.copysign(1., request)*rpm)
         output = request*bound(room/95., 0., 1.)
         cap = 1000.*baseline.WORK_ANGLE*.016

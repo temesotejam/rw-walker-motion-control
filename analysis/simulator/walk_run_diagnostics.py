@@ -451,9 +451,10 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
     sink = []
     settings = step_model.TRANSFER_V2 if block['policy'] == STEP_ENERGY_TRANSFER else step_model.FROZEN
     replay = algebra_start = None
+    timing_probe = (meta.get('diagnostic_build_id') or '').endswith(('step6-timing1','step6-timing2'))
     if start in (-1,1) and block.get('period_us')==5000:
         if block['policy'] == ROCKER_WORK_POLICY:
-            replay = whole_body.RockerWork(start, sink.append)
+            replay = whole_body.RockerWork(start, sink.append, timing_probe=timing_probe)
         elif is_whole:
             policy = whole_body.FIRMWARE if block['policy']==SUPPORT_WORK_POLICY else whole_body.STEP4
             replay = whole_body.EventEnergy(policy,start,sink.append)
@@ -610,6 +611,7 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
         return dict(count=len(a),max_abs_ma=q(abs(np.asarray(a)),100),p95_abs_ma=q(abs(np.asarray(a)),95),
                     above_0_03_ma=int(np.count_nonzero(abs(np.asarray(a))>.03)))
     ticks = np.array([int(r['tick']) for r in decisions],dtype=np.int64)
+    diff = np.diff(ticks)
     active = [r for r in decisions if int(r['valid']) and not int(r['fore_aft_guard'])]
     def samples(field):
         return np.array([float(r[field]) for r in active])
@@ -621,10 +623,38 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
             'return_left_ticks': int(np.count_nonzero(events & 32)),
             'return_right_ticks': int(np.count_nonzero(((events & 24) != 0) & ((events & 32) == 0))),
             'event_bits': 'low 3 = support event, 8 = wheel reserve, 16 = return work, 32 = return toward left'}
+        if timing_probe and start in (-1,1):
+            visits = [0, 0]
+            previous_side = start
+            groups = []
+            first_tick = next((int(r['tick']) for r in decisions if int(r['valid'])), None)
+            complete = (not block.get('dropped', 0) and len(ticks) and ticks[0] == 0 and np.all(diff == 1))
+            for r in decisions:
+                if not int(r['valid']):
+                    continue
+                side = int(r['swing_side'])
+                foot = 0 if side > 0 else 1
+                changed = side != previous_side
+                if changed:
+                    visits[foot] += 1
+                    previous_side = side
+                if not groups or changed:
+                    arm = ('normal','before','after','after','before','normal')[(visits[foot]+foot) % 6]
+                    groups.append(dict(side=SIDES[foot], assignment=arm if complete else 'unknown',
+                                       start_s=round(offset+int(r['decision_us'])*1.e-6,5),
+                                       post_start_ticks=0, marked_ticks=0, peak_output_reduction_ma=0.))
+                g = groups[-1]
+                g['end_s'] = round(offset+int(r['decision_us'])*1.e-6,5)
+                g['post_start_ticks'] += int(int(r['tick'])-first_tick >= 600)
+                if int(r['event']) & 64:
+                    g['marked_ticks'] += 1
+                    g['peak_output_reduction_ma'] = max(g['peak_output_reduction_ma'],
+                                                        round(abs(float(r['output_ma']))/9.,3))
+            result['timing_probe'] = dict(visits=groups, event_mask=64, fraction_removed=.1,
+                        interpretation='Peak reduction is a fixed-state policy output difference before integer submission. Pair marked and normal visits with the next foot lead; actual current and motion can differ.')
     if not is_whole:
         result['longest_heading_lock_s'] = step_model.heading_lock_seconds(samples('tick'),samples('angle_rad'),
                 samples('input_side'),samples('requested_ma'),samples('yaw_mj'),samples('work_mj'))
-    diff = np.diff(ticks)
     scheduling = np.array([int(r['decision_us']) for r in decisions])-ticks*block.get('period_us',5000)
     for check in image_checks.values():
         for name in ('capture_disagreement_us','angle_disagreement_deg'):
@@ -753,9 +783,15 @@ def diagnose(folder, cad, integrity, floor_track=None, floor_anchors=None):
                                     plant.gait.plant.read_cad(cad)[:2], floor_track, floor_anchors,
                                     gyro_heading=(times,heading[:,0]) if len(times)>=2 else None,
                                     measured_halves=halves)
+    controller = step_observation(folder,meta,io,epoch,header['run_id'])
+    for visit in controller.get('timing_probe',{}).get('visits',[]):
+        matches = [h for h in halves if h['expected_swing']==visit['side'] and
+                   visit['start_s']<=h['start_s']<=visit['end_s']]
+        visit['central_crossing_s'] = matches[0]['start_s'] if len(matches)==1 else None
+        visit['relative_foot_lead_proxy_mm'] = matches[0]['relative_foot_lead_proxy_mm'] if len(matches)==1 else None
     return dict(run_id=header['run_id'], run_start_us=header['run_start_us'], firmware=meta.get('diagnostic_build_id'),
                 format=header['format_version'], integrity=integrity, clock_origin=origin, terminal=meta.get('terminal_state'),
-                controller_observation=step_observation(folder,meta,io,epoch,header['run_id']),
+                controller_observation=controller,
                 camera=dict(clock_by_foot=periodic_camera_clock(meta,header['run_id']),
                             record_to_control_ms={'median':q(latency),'p95':q(latency,95),'max':q(latency,100),'count':len(latency)},
                             prestart_valid_frames=len(pre), aligned_camera_zero_deg=[q(pre[:,i]) for i in range(2)],
