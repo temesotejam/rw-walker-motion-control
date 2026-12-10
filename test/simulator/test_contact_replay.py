@@ -23,6 +23,21 @@ if AVAILABLE:
 class ContactReplayTests(unittest.TestCase):
     @unittest.skipUnless(all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
                          'video reconstruction dependencies required')
+    def test_roll_peak_split_respects_side_and_sample_coverage(self):
+        from roll_peak_turn import confirmed_positive_peak, split_at_peak
+        t = np.arange(6)*.05
+        roll = np.deg2rad([0., 3., 4., 2., 1., 0.])
+        self.assertEqual(split_at_peak(t, roll, 0., .25, 1), (0., .10, .25))
+        self.assertEqual(split_at_peak(t, -roll, 0., .25, -1), (0., .10, .25))
+        self.assertIsNone(split_at_peak(t, -roll, 0., .25, 1))
+        self.assertIsNone(split_at_peak(t[[0,1,4,5]], roll[[0,1,4,5]], 0., .25, 1))
+        # A larger, later peak cannot change a decision already made.
+        self.assertIsNone(confirmed_positive_peak(t, roll, 0., .10))
+        roll[-1] = np.deg2rad(6.)
+        self.assertEqual(confirmed_positive_peak(t,roll,0.,.25), (t[2],t[3]))
+
+    @unittest.skipUnless(all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
+                         'video reconstruction dependencies required')
     def test_cycle_work_prediction_excludes_held_out_run_and_breaks_at_gaps(self):
         from cycle_work_response import response_pairs, validate_field, turn_persistence
         def row(t, work, yaw):
