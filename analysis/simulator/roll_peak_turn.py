@@ -93,6 +93,8 @@ def turn_forecast(runs):
 
 
 def analyze(folder, rows):
+    report = json.loads((folder/f'walk-{folder.name}.json').read_bytes())
+    visits = report['controller_observation'].get('timing_probe',{}).get('visits',[])
     cad = support.replay.sim.gait.plant.SOURCE
     markers, soles = support.marker_geometry(cad)
     ti, roll, *_ = support.replay.recorded_motion(folder/'decoded', sensor_time=True)
@@ -117,6 +119,14 @@ def analyze(folder, rows):
             if bounds is None or not support.bracket(td,lo,hi):
                 continue
             item = dict(start=lo, peak=bounds[1], end=hi, swing='left' if sign==1 else 'right')
+            # The controller names the visit for its *next* swing. The crossing
+            # ending this return belongs to that visit, not the preceding one.
+            matched = [v for v in visits if v.get('central_crossing_s') is not None
+                       and abs(v['central_crossing_s']-hi) <= .015 and v['start_s'] < hi < v['end_s']
+                       and v['side'] != item['swing']]
+            if len(matched) == 1:
+                v = matched[0]
+                item['return_probe'] = dict(assignment=v['assignment'], marked_ticks=v['marked_ticks'])
             if sign==1:
                 estimate = early_return(ti,roll,td,yaw,lo,hi,r['end'])
                 if estimate is not None:

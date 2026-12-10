@@ -279,7 +279,7 @@ class RockerWork:
             self.span_low, self.span_high = min(self.span_low, value), max(self.span_high, value)
             self.frames += 1
 
-    def command(self, tick, capture, roll, speed, yaw, rpm, feet, *, motion, decision_us):
+    def command(self, tick, capture, roll, speed, yaw, rpm, feet, *, motion, decision_us, extra_work_mj=0., from_usable=False):
         capture_us = round(capture * 5000)
         if (tick <= self.last or capture_us < 0 or not 0 <= decision_us - capture_us <= 250000
                 or not all(math.isfinite(v) for v in (roll, speed, yaw, rpm, *feet))):
@@ -320,13 +320,18 @@ class RockerWork:
         spring = inertia*(math.pi/.425)**2
         kinetic = 500.*inertia*speed**2
         energy, target = kinetic+500.*spring*angle**2, 500.*spring*amplitude**2
-        work = target-energy+.5+self.loss[foot]
+        nominal = target-energy+.5+self.loss[foot]
+        work = nominal
+        if from_usable and extra_work_mj:
+            cap = 1000.*baseline.WORK_ANGLE*.016
+            work = bound(work,-cap,cap)
+        work += extra_work_mj
         direction = math.copysign(1., speed) if abs(speed)>.13 else self.side
         inner = bound(roll, -4.*RAD, 4.*RAD)
         gravity = baseline.STIFFNESS*inner+.059*(roll-inner)
         torque = gravity-spring*angle+direction*bound(.001*work/baseline.WORK_ANGLE, -.016, .016)
         raw = torque*800./.016+.08*rpm
-        loss, compensation = .5, self.loss[foot]
+        loss, compensation = .5, self.loss[foot]+(work-nominal)
         recovery = self.recovery_phase(tick, roll, speed, rpm)
         if recovery:
             event |= recovery

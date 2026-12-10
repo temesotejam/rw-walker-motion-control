@@ -23,6 +23,33 @@ if AVAILABLE:
 class ContactReplayTests(unittest.TestCase):
     @unittest.skipUnless(all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
                          'video reconstruction dependencies required')
+    def test_energy_shift_only_on_return_and_with_correct_polarity(self):
+        from cycle_work_response import return_work
+        self.assertEqual(return_work(.1,-1,3,.2),-.4)
+        self.assertEqual(return_work(-.1,1,3,.2),.4)
+        self.assertEqual(return_work(.1,-1,-1,.2),.2)
+        self.assertEqual(return_work(.1,-1,3,.2,'add'),0.)
+        self.assertEqual(return_work(-.1,1,3,.2,'trim'),0.)
+        for roll, rate in [(.1,1),(-.1,-1),(0.,1),(.1,0.)]:
+            self.assertEqual(return_work(roll,rate,3,.2),0.)
+
+    def test_return_trim_can_reduce_a_saturated_request_without_raising_the_limit(self):
+        from whole_body_energy import RockerWork
+        def command(usable, shift):
+            policy = RockerWork(1, lambda row: None)
+            policy.set_aligned_feet(0.,0.)
+            for tick in (0,800):
+                result = policy.command(tick,tick,.02,.35,0.,0.,(0.,0.),motion=None,
+                                        decision_us=tick*5000,extra_work_mj=shift if tick else 0.,
+                                        from_usable=usable)
+            return result
+        base = command(False,0.)
+        self.assertEqual(command(False,-.4),base)
+        self.assertEqual(command(True,.4),base)
+        self.assertLess(command(True,-.4),base)
+
+    @unittest.skipUnless(all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
+                         'video reconstruction dependencies required')
     def test_roll_peak_split_respects_side_and_sample_coverage(self):
         from roll_peak_turn import confirmed_positive_peak, split_at_peak
         t = np.arange(6)*.05
