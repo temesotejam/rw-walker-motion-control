@@ -78,6 +78,7 @@ class Machine:
     rocker_transition_deg: Optional[float] = None  # Body roll where the single-sole restoring slope takes over.
     lateral_com_mm: float = 0.  # Whole-machine CAD +X (right) offset from its nominal lateral COM.
     sole_height_difference_mm: float = 0.  # Differential contact-face thickness, right minus left.
+    rear_contact_retreat_mm: float = 0.  # Exclude a rear strip from the effective contact surface.
     swap_hinge_friction: bool = False  # Swap just the left/right dry-friction laws in a sensitivity trial.
 
 
@@ -588,6 +589,7 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
                          free_pitch=machine.free_pitch, sagittal_com_mm=machine.sagittal_com_mm,
                          lateral_com_mm=machine.lateral_com_mm, sole_height_difference_mm=machine.sole_height_difference_mm,
                          rear_clearance_deg=machine.rear_clearance_deg, sole_contact_time_s=machine.sole_contact_time_s,
+                         rear_contact_retreat_mm=machine.rear_contact_retreat_mm,
                          forward_stop_deg=machine.forward_stop_deg)
     d = mj.MjData(m)
     roll = m.joint('roll').dofadr[0]

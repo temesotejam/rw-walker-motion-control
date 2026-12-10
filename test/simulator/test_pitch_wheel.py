@@ -19,6 +19,22 @@ if has_physics:
 
 @unittest.skipUnless(has_physics, 'install the optional MuJoCo simulator dependencies')
 class PitchWheelTests(unittest.TestCase):
+    def test_rear_contact_retreat_preserves_mass_and_landmarks(self):
+        if not gait.plant.SOURCE.is_file():
+            self.skipTest('requires the supplied walker CAD')
+        args = (*gait.plant.read_cad(gait.plant.SOURCE)[:2], .0005, 3, .20, .4, .00015, 1., 120., True, .006)
+        full = gait.plant.build(*args, right_heel_relief_mm=.4)
+        short = gait.plant.build(*args, right_heel_relief_mm=.4, rear_contact_retreat_mm=8.)
+        np.testing.assert_array_equal(full.site_pos, short.site_pos)
+        np.testing.assert_array_equal(full.body_mass, short.body_mass)
+        for side in ('left', 'right'):
+            pads = full.geom_bodyid == full.body(side).id
+            a, b = full.geom_pos[pads, 1], short.geom_pos[pads, 1]
+            self.assertAlmostEqual(a.max()-b.max(), .008)
+            self.assertEqual(a.min(), b.min())
+        with self.assertRaises(ValueError):
+            gait.plant.build(*args, rear_contact_retreat_mm=56.)
+
     def test_signed_bias_moves_whole_com_and_both_soles_independently(self):
         if not gait.plant.SOURCE.is_file():
             self.skipTest('requires the supplied walker CAD')

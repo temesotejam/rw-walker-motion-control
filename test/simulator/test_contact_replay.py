@@ -23,6 +23,33 @@ if AVAILABLE:
 class ContactReplayTests(unittest.TestCase):
     @unittest.skipUnless(all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
                          'video reconstruction dependencies required')
+    def test_handoff_requires_old_and_new_dwell_and_does_not_bridge_a_camera_gap(self):
+        from return_contact_study import handoff
+        t = np.array([0., .04, .06, .08, .25, .28, .30])
+        score = np.array([-1., -1., 0., 1., 1., 1., 1.])
+        self.assertEqual(handoff(t, score, 0., .30, .3), .25)
+        self.assertIsNone(handoff(t, score, 0., .28, .3))
+        self.assertIsNone(handoff(t, score, .06, .30, .3))
+
+    @unittest.skipUnless(all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
+                         'video reconstruction dependencies required')
+    def test_rolling_prediction_rotates_about_the_same_material_point(self):
+        from return_contact_study import rolling_midpoint
+        heading = np.array([0., np.pi/2])
+        rotations = {'right': np.array([np.eye(3), np.eye(3)])}
+        points = {'right': np.array([[2., -5., 0.], [2., 5., 0.]])}
+        clouds = {'right': np.array([[1., 1.], [0., 0.]])}
+        # Use two identical markers to form the defined midpoint.
+        rotations['left'] = rotations['right']
+        points['left'] = points['right']
+        clouds['left'] = clouds['right']+1.
+        tracks, _ = rolling_midpoint(heading, rotations, clouds, {k:p[1] for k,p in points.items()}, points)
+        np.testing.assert_allclose(tracks['rear'], 0., atol=1e-10)
+        np.testing.assert_allclose(tracks['lowest'], 0., atol=1e-10)
+        self.assertGreater(np.linalg.norm(tracks['front'][1]), 1.)
+
+    @unittest.skipUnless(all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
+                         'video reconstruction dependencies required')
     def test_relative_travel_cancels_common_translation_in_peak_heading_frame(self):
         from return_contact_study import footprint
         t = np.array([0., .5, 1.])
