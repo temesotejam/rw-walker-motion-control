@@ -195,7 +195,9 @@ def onboard_midpoint(folder, windows, markers, soles):
     """
     ti, roll, pitch, _, t, feet = support.replay.recorded_motion(folder/'decoded', sensor_time=True)
     td, _, _, yaw = support.replay.drive_and_heading(folder/'decoded')
-    valid = (t >= max(ti[0], td[0])) & (t <= min(12.2, ti[-1], td[-1]))
+    if not windows:
+        return
+    valid = (t >= max(ti[0], td[0])) & (t <= min(max(w['end'] for w in windows)+.2, ti[-1], td[-1]))
     t, feet = t[valid], feet[valid]
     heading = -np.interp(t, td, yaw)
     angles = np.rad2deg(np.interp(t, ti, pitch)[:, None] - feet)

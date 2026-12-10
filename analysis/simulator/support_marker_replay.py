@@ -96,13 +96,13 @@ def replace_marker_motion(trace, row):
     return result
 
 
-def capture(folder, markers, soles, threshold, offset_shift=0., height_shift=0., grid_index=1):
+def capture(folder, markers, soles, threshold, offset_shift=0., height_shift=0., grid_index=1, *, end_s=12.3):
     video = folder/'video'
     offset = json.loads((video/'alignment.json').read_bytes())['offset']+offset_shift
     cal = json.loads((video/'grid.json').read_bytes())[grid_index]
     table = np.loadtxt(video/'tracking.csv', delimiter=',', skiprows=1)
     mask = ((table[:,1]==threshold) & np.all(table[:,2:6]==1,axis=1) &
-            (table[:,0]>=offset-.35) & (table[:,0]<=offset+12.3))
+            (table[:,0]>=offset-.35) & (table[:,0]<=offset+end_s))
     frames = table[mask]
     t = frames[:,0]-offset
     imu, roll, pitch, _, ft, feet = replay.recorded_motion(folder/'decoded',sensor_time=True,need_feet=True)

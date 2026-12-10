@@ -23,6 +23,20 @@ if AVAILABLE:
 class ContactReplayTests(unittest.TestCase):
     @unittest.skipUnless(all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
                          'video reconstruction dependencies required')
+    def test_cycle_work_prediction_excludes_held_out_run_and_breaks_at_gaps(self):
+        from cycle_work_response import response_pairs, validate_field, turn_persistence
+        def row(t, work, yaw):
+            return dict(start=t, end=t+1, work_difference=work, yaw=yaw)
+        train = [row(0,0,2), row(1,1,3), row(2,2,5)]
+        test = [row(0,0,-2), row(1,2,-3), row(2,25,-4), row(4,1,70)]
+        self.assertEqual(response_pairs(test,'yaw'), [(2,-1)])
+        result = validate_field(dict(train=train,test=test),'yaw')['test']
+        self.assertEqual((result['n'],result['slope'],result['baseline_mae'],result['work_mae']),
+                         (1,2.,1.,5.))
+        self.assertEqual(turn_persistence(test,2.)['left'],dict(total=2,same=2))
+
+    @unittest.skipUnless(all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
+                         'video reconstruction dependencies required')
     def test_handoff_requires_old_and_new_dwell_and_does_not_bridge_a_camera_gap(self):
         from return_contact_study import handoff
         t = np.array([0., .04, .06, .08, .25, .28, .30])
