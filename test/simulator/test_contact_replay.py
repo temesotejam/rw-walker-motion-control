@@ -21,6 +21,21 @@ if AVAILABLE:
 
 @unittest.skipUnless(AVAILABLE, 'simulator dependencies required')
 class ContactReplayTests(unittest.TestCase):
+    @unittest.skipUnless(all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
+                         'video reconstruction dependencies required')
+    def test_relative_travel_cancels_common_translation_in_peak_heading_frame(self):
+        from return_contact_study import footprint
+        t = np.array([0., .5, 1.])
+        # At the roll peak, grid +X is body-forward, grid -Y is body-left.
+        heading = np.array([0., np.pi/2, 0.])
+        right = np.array([[0., 0.], [2., 4.], [7., 5.]])
+        left = right + np.array([[0., 1.], [0., 1.], [2., 0.]])
+        result = footprint(t, dict(right=right, left=left), heading, .5, 1.)
+        self.assertAlmostEqual(result['relative']['forward_mm'], 2.)
+        self.assertAlmostEqual(result['relative']['left_mm'], 1.)
+        self.assertAlmostEqual(result['midpoint']['forward_mm'], 6.)
+        self.assertAlmostEqual(result['midpoint']['left_mm'], -.5)
+
     def test_body_constraints_leave_current_playback_identical_without_foot_data(self):
         fields = ('state_id','t_test_ms','pitch_mekf_abs_deg','roll_mekf_abs_deg','physical_roll_rate_dps',
                   'roller_applied_current_mA','roller_battery_mV','gyro_heading_deg')

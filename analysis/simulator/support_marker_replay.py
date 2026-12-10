@@ -134,7 +134,8 @@ def capture(folder, markers, soles, threshold, offset_shift=0., height_shift=0.,
     return t, pos, heading, rotations, clouds, hip_height, upper_yaw
 
 
-def model_trace(folder, markers, cad, *, torsion_mm=(4.,4.), sliding_friction=.15, capture=None):
+def model_trace(folder, markers, cad, *, torsion_mm=(4.,4.), sliding_friction=.15, capture=None,
+                machine=replay.NOMINAL, measured_heading=False):
     def setup(model, data, time):
         replay.november_contact_hypothesis(model,data,time,sliding_friction=sliding_friction)
         if time == 0.:
@@ -147,8 +148,8 @@ def model_trace(folder, markers, cad, *, torsion_mm=(4.,4.), sliding_friction=.1
                 model.geom_friction[model.geom_bodyid==model.body(s).id,1]=length*.001
         if capture is not None:
             capture(model,data,time)
-    machine = replace(replay.NOMINAL,mu=sliding_friction,forward_stop_deg=5.)
-    return replay.replay(folder/'decoded',12.1,cad,feet=('left','right'),heading=False,
+    machine = replace(machine,mu=sliding_friction,forward_stop_deg=5.)
+    return replay.replay(folder/'decoded',12.1,cad,feet=('left','right'),heading=measured_heading,
                          machine=machine,contact_model=setup)
 
 
