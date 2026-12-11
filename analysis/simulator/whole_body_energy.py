@@ -209,7 +209,8 @@ class EventEnergy:
 
 class RockerWork:
     """Independent RWLOG replay of the 5-degree machine's signed work controller."""
-    def __init__(self, sign, sink, timing_probe=False):
+    def __init__(self, sign, sink, timing_probe=False, uncapped_course=False):
+        self.uncapped_course = uncapped_course
         self.timing_probe = timing_probe
         self.visits = [0, 0]
         self.side, self.sink = sign, sink
@@ -292,7 +293,8 @@ class RockerWork:
             self.observe_swing(capture_us, decision_us, roll, speed, feet)
         ramp = bound((tick-self.start)*DT/.90, 0., 1.)
         course = 0. if None in self.heading else sum(self.heading)/2.
-        centre = ramp*(-3.*RAD+bound(.14*course, -4.*RAD, 4.*RAD))
+        offset = .14*course if self.uncapped_course else bound(.14*course, -4.*RAD, 4.*RAD)
+        centre = ramp*(-3.*RAD+offset)
         angle = roll-centre
         foot = 0 if self.side > 0 else 1
         elapsed = (tick-self.turn)*DT

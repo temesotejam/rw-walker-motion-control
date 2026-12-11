@@ -10,7 +10,7 @@ import short_step_comparison as sim
 
 ADAPTIVE = ('identify-only', 'identified-work', 'reverse-probe', 'observed-work', 'cycle-centre', 'cycle-centre-work')
 BASE_MODES = ('installed', 'hold', 'plus', 'minus', 'gyro-plus', 'gyro-minus', 'gyro-centre', 'gyro-walking-centre')
-MODES = BASE_MODES + ADAPTIVE
+MODES = BASE_MODES + ADAPTIVE + ('capped-course',)
 
 
 def add_audit(source):
@@ -91,8 +91,7 @@ def observed_work_policy(source, mode):
         # yaw rate so a persistent machine bias does not require steady turning.
         source = source.replace(key, key+'''
                         centre_trim_=bound(centre_trim_+.14*(s.yaw_right_rad-pair_yaw_),-4.*kRad,4.*kRad);''')
-        source = source.replace('.14*held_course_,-4.*kRad',
-                                '.14*held_course_+centre_trim_,-4.*kRad')
+        source = source.replace('.14*held_course_', '(.14*held_course_+centre_trim_)')
         if mode=='cycle-centre':
             source = source.replace('if (probe && valid) d.correction_mj+=lean*trim_;','')
     return add_audit(source)
@@ -186,14 +185,21 @@ def policy(source, mode):
         return identified_policy(source, mode)
     if mode == 'installed':
         return source
+    unlimited = '        const double centre=ramp*(-3.*kRad+.14*course);'
+    capped = '        const double centre=ramp*(-3.*kRad+bound(.14*course,-4.*kRad,4.*kRad));'
+    centre = unlimited if unlimited in source else capped
+    if mode == 'capped-course':
+        if source.count(centre) != 1:
+            raise ValueError('Cannot identify the reference steering law')
+        return source.replace(centre, capped)
     changes = {
         '    unsigned peaks_seen_=0;': '''    double held_course_=0., cycle_yaw_=0.;
     uint32_t yaw_sample_tick_[2]{}, cycle_tick_=0;
     unsigned peaks_seen_=0;''',
-        '        const double centre=ramp*(-3.*kRad+bound(.14*course,-4.*kRad,4.*kRad));': '''
+        centre: '''
         const bool probe=s.tick-launch_tick_>=2000u;
         if (!probe) held_course_=course;
-        const double centre=ramp*(-3.*kRad+bound(.14*held_course_,-4.*kRad,4.*kRad));''',
+''' + centre.replace('course', 'held_course_'),
         '                heading_at_peak_[foot]=s.yaw_right_rad;': '''
                 const uint32_t age=s.tick-yaw_sample_tick_[foot];
                 if (reversed && departed_ && yaw_sample_tick_[foot] && age>=40u && age<=300u) {
@@ -209,7 +215,6 @@ def policy(source, mode):
         # counter a persistent mechanical bias without integrating global yaw.
         state = '    unsigned peaks_seen_=0;'
         changes[state] = '    double steering_trim_=0.;\n' + changes[state]
-        centre = '        const double centre=ramp*(-3.*kRad+bound(.14*course,-4.*kRad,4.*kRad));'
         changes[centre] = changes[centre].replace('.14*held_course_', '.14*held_course_+steering_trim_')
         peak = '                heading_at_peak_[foot]=s.yaw_right_rad;'
         changes[peak] = changes[peak].replace('cycle_tick_=s.tick;', '''cycle_tick_=s.tick;
@@ -253,7 +258,7 @@ def main():
         folder = args.directory/mode
         folder.mkdir(parents=True, exist_ok=True)
         header = policy(src, mode)
-        if args.from_start and mode != 'installed':
+        if args.from_start and mode not in ('installed','capped-course'):
             key = 'const bool probe=s.tick-launch_tick_>=2000u;'
             if header.count(key)!=1:
                 raise ValueError('Cannot locate the steering onset')

@@ -451,10 +451,11 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
     sink = []
     settings = step_model.TRANSFER_V2 if block['policy'] == STEP_ENERGY_TRANSFER else step_model.FROZEN
     replay = algebra_start = None
-    timing_probe = (meta.get('diagnostic_build_id') or '').endswith(('step6-timing1','step6-timing2','step6-footcal1'))
+    timing_probe = (meta.get('diagnostic_build_id') or '').endswith(('step6-timing1','step6-timing2','step6-footcal1','step6-course1'))
     if start in (-1,1) and block.get('period_us')==5000:
         if block['policy'] == ROCKER_WORK_POLICY:
-            replay = whole_body.RockerWork(start, sink.append, timing_probe=timing_probe)
+            replay = whole_body.RockerWork(start, sink.append, timing_probe=timing_probe,
+                                          uncapped_course=(meta.get('diagnostic_build_id') or '').endswith('step6-course1'))
         elif is_whole:
             policy = whole_body.FIRMWARE if block['policy']==SUPPORT_WORK_POLICY else whole_body.STEP4
             replay = whole_body.EventEnergy(policy,start,sink.append)

@@ -149,7 +149,7 @@ public:
 
         const double ramp=bound((s.tick-launch_tick_)*kDt/.90,0.,1.);
         const double course=peaks_seen_==3 ? .5*(heading_at_peak_[0]+heading_at_peak_[1]) : 0.;
-        const double centre=ramp*(-3.*kRad+bound(.14*course,-4.*kRad,4.*kRad));
+        const double centre=ramp*(-3.*kRad+.14*course);
         const double angle=s.angle_rad-centre, speed=s.rate_rad_s;
         int foot=side_>0 ? 0 : 1;
         const double elapsed=(s.tick-turn_tick_)*kDt;

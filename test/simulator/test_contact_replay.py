@@ -132,6 +132,20 @@ int main() {
         for roll, rate in [(.1,1),(-.1,-1),(0.,1),(.1,0.)]:
             self.assertEqual(return_work(roll,rate,3,.2),0.)
 
+    def test_course_replay_places_the_energy_minimum_at_the_build_specific_centre(self):
+        from math import radians
+        from whole_body_energy import RockerWork
+        for heading in (-100., 0., 100.):
+            for uncapped in (False, True):
+                rows = []
+                policy = RockerWork(1, rows.append, uncapped_course=uncapped)
+                policy.command(0, 0, 0., 0., 0., 0., (0., 0.), motion=None, decision_us=0)
+                policy.heading = [radians(heading - 3.), radians(heading + 3.)]
+                offset = .14 * heading if uncapped else max(-4., min(4., .14 * heading))
+                policy.command(200, 200, radians(-3. + offset), 0., radians(heading), 0.,
+                               (0., 0.), motion=None, decision_us=1000000)
+                self.assertAlmostEqual(rows[-1]['energy_mj'], 0.)
+
     def test_return_trim_can_reduce_a_saturated_request_without_raising_the_limit(self):
         from whole_body_energy import RockerWork
         def command(usable, shift):
