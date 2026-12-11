@@ -102,17 +102,37 @@ def course_work_header(source):
 '''+torque)
 
 
-def build(directory, baseline, course_work=False):
+def foot_catch_header(source):
+    """PC experiment on top of course work. Final current and wheel speed limits still apply."""
+    source = course_work_header(source)
+    limited_work = 'work_direction*bound(.001*d.work_mj/kWorkAngle,-kMaxTorqueNm,kMaxTorqueNm)'
+    recovery = '        recoverFromStandstill(s,kinetic,d);'
+    if source.count(limited_work) != 1 or source.count(recovery) != 1:
+        raise ValueError('Cannot identify the work and current stages in this firmware revision')
+    source = source.replace(limited_work, '''work_direction*((ramp==1. && speed*s.angle_rad<0. && d.work_mj>0.)
+                             ? .001*d.work_mj/kWorkAngle
+                             : bound(.001*d.work_mj/kWorkAngle,-kMaxTorqueNm,kMaxTorqueNm))''')
+    return source.replace(recovery, '''        if (ramp==1. && side_*s.angle_rad>0. && side_*speed>0. &&
+            now_us-uint32_t(capture_)<=75000u) {
+            // Reduce outgoing assistance as the observed swing reaches its target.
+            const double remaining=bound((kFootGoal-excursion_mm_)/kFootGoal,-1.,1.);
+            d.raw_ma=side_*std::fmin(side_*d.raw_ma,kMaxMa*remaining);
+        }
+''' + recovery)
+
+
+def build(directory, baseline, course_work=False, foot_catch=False):
     directory.mkdir()
     if baseline:
         for filename in ('step_energy_policy.h', 'whole_body_motion.h'):
             source = subprocess.check_output(['git', '-c', f'safe.directory={ROOT.as_posix()}', '-C', str(ROOT),
                                               'show', f'{INSTALLED}:src/walking/{filename}'])
             (directory / filename).write_bytes(source)
-    elif course_work:
+    elif course_work or foot_catch:
         name = 'step_energy_policy.h'
         source = (ROOT / 'src' / 'walking' / name).read_text(encoding='utf8')
-        (directory / name).write_text(course_work_header(source), encoding='utf8')
+        header = foot_catch_header(source) if foot_catch else course_work_header(source)
+        (directory / name).write_text(header, encoding='utf8')
     return firmware_closed_loop.build_library(directory, compare_step3=False)
 
 
@@ -124,15 +144,21 @@ def main():
     parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--reverse', action='store_true', help='test the opposite launch sign as well')
     parser.add_argument('--cad', type=Path, default=SIM.gait.plant.SOURCE)
-    parser.add_argument('--course-work', action='store_true',
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument('--course-work', action='store_true',
                         help='compare current firmware against steering by receiving-side swing work on PC')
+    comparison.add_argument('--foot-catch', action='store_true',
+                        help='compare course work with added return work and swing-dependent braking on PC')
     args = parser.parse_args()
     if args.count < 1 or args.workers < 1:
         parser.error('count and workers must be positive')
     signs = (1, -1) if args.reverse else (1,)
     with tempfile.TemporaryDirectory() as tmpdir:
         versions = ('current', 'course_work') if args.course_work else ('installed', 'candidate')
-        libs = {name: build(Path(tmpdir) / name, name == 'installed', name == 'course_work') for name in versions}
+        if args.foot_catch:
+            versions = ('course_work', 'foot_catch')
+        libs = {name: build(Path(tmpdir) / name, name == 'installed', name == 'course_work',
+                            name == 'foot_catch') for name in versions}
         jobs = [(v, lib, terrain, case, args.cad) for field in (True, False)
                 for terrain, case in paired_cases(args.seeds, args.count, field, signs) for v, lib in libs.items()]
         with ProcessPoolExecutor(args.workers) as pool:
@@ -147,6 +173,8 @@ def main():
                     median_pairs=float(np.median([sum(r['pairs']) for r in subset])),
                     median_travel_mm=round(float(np.median([r['travel_mm'] for r in subset])), 1))
     reference = dict(baseline='working_tree') if args.course_work else dict(installed_commit=INSTALLED)
+    if args.foot_catch:
+        reference = dict(baseline='course_work')
     args.output.write_text(json.dumps(dict(**reference, seeds=args.seeds, count=args.count,
                               result=groups, trials=rows), indent=2, allow_nan=False), encoding='utf8')
     print(json.dumps(groups, indent=2))
