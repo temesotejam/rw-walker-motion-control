@@ -29,15 +29,12 @@ class Observer {
     (void)minimum; (void)maximum;
     return detected && std::isfinite(x);
   }
-  static float fixedAngle(const foot_calibration::Point* points,float x,float fixed_x) {
-    return foot_calibration::angleAt(points,x)-foot_calibration::angleAt(points,fixed_x);
-  }
   bool rawFrame(uint16_t id,uint32_t ms,bool left_detected,bool right_detected,
                 float left_x,float right_x) {
     const bool lv=boundedMarker(left_detected,left_x,appcfg::kFootAngleBMinCalXPx,appcfg::kFootAngleBMaxCalXPx);
     const bool rv=boundedMarker(right_detected,right_x,appcfg::kFootAngleAMinCalXPx,appcfg::kFootAngleAMaxCalXPx);
-    const float left=lv ? fixedAngle(foot_calibration::left,left_x,appcfg::kFootAngleBZeroXPx) : NAN;
-    const float right=rv ? fixedAngle(foot_calibration::right,right_x,appcfg::kFootAngleAZeroXPx) : NAN;
+    const float left=lv ? foot_calibration::relativeAngle(false,left_x,appcfg::kFootAngleBZeroXPx) : NAN;
+    const float right=rv ? foot_calibration::relativeAngle(true,right_x,appcfg::kFootAngleAZeroXPx) : NAN;
     return frame(id,ms,
         lv,rv,left,right);
   }

@@ -849,7 +849,18 @@ static void lowerOverlapAdmission(){
  std::cout<<"real v26 observer: staged/missing/repeated prefix, frame reset/admission, owned features, all-row copy skip/fallback, no speculative state commits PASS\n";
 #endif
 }
-int main(){fullPipeline();edgeCases();sealedTransferPause();manualOneShot();idleReceipt();overlapAdmission();nativeGeometryAdmission();nativePreviewCadence();lowerOverlapAdmission();}
+static void rightLocalCalibration() {
+    using namespace foot_calibration;
+    float gain=0;
+    assert(fabs(relativeAngle(true,180.61f,214.77f)-5.f)<.0001f);
+    assert(fabs(relativeAngle(true,197.69f,214.77f,&gain)-2.5f)<.0001f);
+    assert(fabs(gain-5.f/34.16f)<.0001f);
+    assert(relativeAngle(true,213.29f,213.29f)==0.f);
+    assert(fabs(relativeAngle(true,179.f,178.f)-(angleAt(right,179.f)-angleAt(right,178.f)))<.0001f);
+    assert(fabs(relativeAngle(true,217.f,218.f)-(angleAt(right,217.f)-angleAt(right,218.f)))<.0001f);
+    assert(relativeAngle(false,182.f,216.f)==angleAt(left,182.f)-angleAt(left,216.f));
+}
+int main(){rightLocalCalibration();fullPipeline();edgeCases();sealedTransferPause();manualOneShot();idleReceipt();overlapAdmission();nativeGeometryAdmission();nativePreviewCadence();lowerOverlapAdmission();}
 ''')
 
 

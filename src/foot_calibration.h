@@ -22,13 +22,31 @@ static constexpr Point left[] = {
   {201.6569000f, 0.0000000f},
 };
 static constexpr size_t count = 5;
+// Keep the original November table for measured-support and admission diagnostics.
+// Within the December right-foot working range the aligned CAD projects five
+// degrees onto 34.16 pixels. Continue the old slopes at both ends, without clipping.
+constexpr float rightLocalLowX = 180.61f, rightLocalHighX = 214.77f;
+constexpr float rightLocalLowDeg = right[2].angle + (rightLocalLowX-right[2].x) *
+    (right[3].angle-right[2].angle)/(right[3].x-right[2].x);
+constexpr float rightEndSlope = (right[4].angle-right[3].angle)/(right[4].x-right[3].x);
+static constexpr Point rightOperating[] = {
+    right[0], right[1], right[2], {rightLocalLowX,rightLocalLowDeg},
+    {rightLocalHighX,rightLocalLowDeg-5.f},
+    {rightLocalHighX+1.f,rightLocalLowDeg-5.f+rightEndSlope}
+};
+constexpr size_t rightOperatingCount = sizeof(rightOperating)/sizeof(rightOperating[0]);
 // Interpolate inside measured support; use the nearest end segment outside.
-inline float angleAt(const Point* p, float x, float* gain = nullptr) {
+inline float angleAt(const Point* p, float x, float* gain = nullptr, size_t n = count) {
   size_t i = 0;
-  while (i + 2 < count && x > p[i+1].x) ++i;
+  while (i + 2 < n && x > p[i+1].x) ++i;
   const float slope = (p[i+1].angle-p[i].angle)/(p[i+1].x-p[i].x);
   if (gain) *gain = -slope;
   return p[i].angle + slope*(x-p[i].x);
+}
+inline float relativeAngle(bool isRight, float x, float zeroX, float* gain=nullptr) {
+    const Point* curve=isRight ? rightOperating : left;
+    const size_t n=isRight ? rightOperatingCount : count;
+    return angleAt(curve,x,gain,n)-angleAt(curve,zeroX,nullptr,n);
 }
 } // namespace foot_calibration
 

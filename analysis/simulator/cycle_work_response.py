@@ -224,8 +224,8 @@ def audit_return_current(folder, cycles, gain, usable=False):
     from walk_run_diagnostics import clock_and_rows, relative_ms
     decoded = folder/'decoded'
     _, meta, _, epoch, _ = clock_and_rows(decoded)
-    if not meta['diagnostic_build_id'].endswith('step6-timing2'):
-        raise ValueError('This comparison expects the timing2 decision history.')
+    if not meta['diagnostic_build_id'].endswith(('step6-timing2','step6-footcal1')):
+        raise ValueError('This comparison expects the timing2 or footcal1 decision history.')
     block = meta['step_energy_audit']
     offset = relative_ms(block['epoch_boot_us'],epoch)*.001
     policies = [RockerWork(block['start_sign'],lambda r: None,timing_probe=True) for _ in range(2)]

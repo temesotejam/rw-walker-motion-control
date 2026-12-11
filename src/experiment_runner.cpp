@@ -3226,8 +3226,8 @@ void ExperimentRunner::observeFootFrame(uint16_t run_id,uint32_t frame_ms,bool l
     // boot zero; raw detection and finite pixels remain independently required.
     const bool lv=phase_left_detected && std::isfinite(phase_left_x);
     const bool rv=phase_right_detected && std::isfinite(phase_right_x);
-    const float l=lv ? foot_phase_observer::Observer::fixedAngle(foot_calibration::left,phase_left_x,appcfg::kFootAngleBZeroXPx) : NAN;
-    const float r=rv ? foot_phase_observer::Observer::fixedAngle(foot_calibration::right,phase_right_x,appcfg::kFootAngleAZeroXPx) : NAN;
+    const float l=lv ? foot_calibration::relativeAngle(false,phase_left_x,appcfg::kFootAngleBZeroXPx) : NAN;
+    const float r=rv ? foot_calibration::relativeAngle(true,phase_right_x,appcfg::kFootAngleAZeroXPx) : NAN;
     foot_span_observer_.frame(run_id,frame_ms,lv,rv,l,r);
     processFootPhaseCycle(frame_ms);
     processFootSpanCycle();

@@ -351,7 +351,7 @@ vm.runInContext(code,context);
   assert.match(element('work-description').textContent,/機械ストッパー/);
   vm.runInContext("renderWalkingProfile(stepEnergyProfile(gate))",context);
   assert.match(element('run-percent').textContent,/同じ支持足/);
-  for (const suffix of ['step6-start1','step6-timing1','step6-timing2']) {
+  for (const suffix of ['step6-start1','step6-timing1','step6-timing2','step6-footcal1']) {
     gate.diagnostic_build_id='walking-support-transfer-v39-walk8-'+suffix;
     vm.runInContext('adoptStatus(gate);render(gate);renderWalkingProfile(stepEnergyProfile(gate))',context);
     assert.strictEqual(element('walking-start-direction').hidden,false);

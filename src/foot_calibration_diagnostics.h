@@ -5,7 +5,8 @@
 
 inline String footCalibrationDiagnosticsJson() {
   String json; json.reserve(1400);
-  json = "{\"revision\":\"fixed_leg_five_pose_repeat_20261101\",\"provisional\":true";
+  json = "{\"revision\":\"aligned_cad_right_local_20261211\",\"provisional\":true";
+  json += ",\"right_local_source\":\"Assembly 1 (2).stl aligned; 5deg in 34.16px\",\"right_local_x\":[180.61,214.77]";
   json += ",\"method\":\"piecewise_linear_with_endpoint_extrapolation\"";
   json += ",\"reference\":\"baseline_mekf_roll_minus_pose_mekf_roll\"";
   json += ",\"assumption\":\"feet_fixed_upper_body_camera_rotate_about_same_leg_joint\"";
@@ -19,8 +20,9 @@ inline String footCalibrationDiagnosticsJson() {
   json += ",\"source_sha256\":\"ceee4309646f2850f1bbf150ee3148438d60853f488b03f4c2245fe0ff85d146\"";
   for (int side=0; side<2; ++side) {
     json += side==0 ? ",\"right_points\":[" : ",\"left_points\":[";
-    const auto* points = side==0 ? foot_calibration::right : foot_calibration::left;
-    for (size_t i=0; i<foot_calibration::count; ++i) {
+    const auto* points = side==0 ? foot_calibration::rightOperating : foot_calibration::left;
+    const size_t count=side==0 ? foot_calibration::rightOperatingCount : foot_calibration::count;
+    for (size_t i=0; i<count; ++i) {
       if(i) json += ",";
       json += "[" + String(points[i].x, 5) + "," + String(points[i].angle, 6) + "]";
     }
