@@ -570,7 +570,8 @@ def evaluate(a, duration, support_s=.020):
 
 
 def run(machine, gains, duration, cad, short_step=False, diagnostics=None, controller=None, changes=(),
-        observed_roll=None, observed_pitch=None, replay_constraints=None):
+        observed_roll=None, observed_pitch=None, replay_constraints=None, initial_encoder_rpm=0.,
+        initial_foot_rad=None, initial_roll_rate=0.):
     transition = machine.rocker_transition_deg
     if transition is not None:
         if not math.isfinite(transition) or not 0. < transition <= math.degrees(ARC_END_RAD):
@@ -613,8 +614,11 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
     geom_side = np.full(m.ngeom, -1)
     for j, name in enumerate(gait.FEET):
         geom_side[m.geom_bodyid == m.body(name).id] = j
-    angle, rate = machine.start_roll_deg * gait.RAD, 0.
+    angle, rate = machine.start_roll_deg * gait.RAD, initial_roll_rate
     d.qpos[roll] = angle
+    if initial_foot_rad is not None:
+        d.qpos[hinges] = initial_foot_rad
+    d.qvel[roll] = rate
     if machine.right_neutral_resistance:
         m.dof_frictionloss[hinge_ids[variable_side]] = .001
     if pitch is None:
@@ -628,7 +632,7 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
         mj.mj_forward(m,d)
     origin = d.xpos[body, :2].copy()
     heading_zero = d.qpos[heading]
-    wheel_abs, held_speed = d.qvel[roll], 0.
+    wheel_abs, held_speed = d.qvel[roll] - initial_encoder_rpm*gait.RPM_TO_RAD_S, 0.
     feet = d.qpos[hinges].copy()
     held_feet = feet.copy()
     frame_phase = machine.camera_phase_ticks or 0

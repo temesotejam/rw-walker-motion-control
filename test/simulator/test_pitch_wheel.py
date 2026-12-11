@@ -19,6 +19,22 @@ if has_physics:
 
 @unittest.skipUnless(has_physics, 'install the optional MuJoCo simulator dependencies')
 class PitchWheelTests(unittest.TestCase):
+    @unittest.skipUnless(Path(gait.plant.SOURCE).exists() if has_physics else False, 'requires walker CAD')
+    def test_partial_run_starts_with_measured_wheel_and_body_state(self):
+        case = replace(machine.Machine(), free_pitch=True, start_roll_deg=7.9)
+        initial_feet = np.radians([2., 1.])
+        seen = []
+
+        def capture(model, data, time):
+            if time == 0.:
+                seen.extend(data.qpos[model.joint(side+'_foot').qposadr[0]] for side in gait.FEET)
+
+        trace = machine.run(case, machine.SELECTED, machine.SAMPLE, gait.plant.SOURCE,
+                            initial_encoder_rpm=-554., initial_roll_rate=.02,
+                            initial_foot_rad=initial_feet, replay_constraints=capture)
+        np.testing.assert_allclose(seen, initial_feet)
+        np.testing.assert_allclose(trace[0, [1, 2, 12]], [math.radians(7.9), .02, 554.])
+
     def test_rear_contact_retreat_preserves_mass_and_landmarks(self):
         if not gait.plant.SOURCE.is_file():
             self.skipTest('requires the supplied walker CAD')
