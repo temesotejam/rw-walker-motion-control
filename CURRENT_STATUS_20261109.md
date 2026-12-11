@@ -6,6 +6,29 @@
 
 <a id="research-overview"></a>
 
+### 12月11日　最初の60 msの追加仕事を足角と胴体角で調整
+
+前回の60 ms版（回転余裕は共通固定）を基準に、最初の60 msだけ許す追加の仕事を抑えた。次に荷重を受けると見込む足と反対足の関節角差に80.8 mmを掛け、胴体座標での前後の先行量を近似した。先行量3.9 mm以下で追加仕事を全量残し、3.9～7.8 mmで線形に減らす。カメラ観測が75 msを超えたときは追加分を外し、通常のエネルギー制御を使う。胴体角だけの案では絶対角8～12°で追加分を線形に減らす。両方使う案は小さい方の重み。仕事の正負と既存の電流・回転数制限は従来どおり。3.9 mmは既存の振り出し目標を流用した比較値で、床上の歩幅や荷重移行の実測値ではない。
+
+実測9走の245場面でこの重みを照合した。足が先行しているほど絞る重みの中央値は正常212場面0.355、弱い戻り33場面0.636。ただし最新走の9.695秒では先行量6.33 mmで、足角だけでは重み平均0.38となった。この照合は12°/sに達した直後から最大60 msを使い、制御器の補助開始閾値0.13 rad/sとは数 msから数十 ms違う可能性がある。[足角・胴体角・観測時刻の照合](analysis/local/273710412/return-trials/early-work/phase-impulse/redistribute/return-work/assist-prediction/continuous/placement/sensor-audit.json)
+
+9.695秒の分岐では60 msの補助をそのまま使うと8/9、足の先行量で絞ると5/9、胴体角で絞ると8/9、両方使うと5/9が中央を20°/s以上で通過。足が先行していても、ホイール余裕335 rpmが不足するほど追加仕事を残す案は8/9に戻った。代表条件（追加モータ遅れ50 ms・外力残差倍率1）で、足角だけの抑制は前の戻りから中央までの仕事を1.304→1.243 mJ、次の右ピークでの回転余裕を413→348 rpm、戻りの中央通過速度を25.7→23.8°/sに落とした。回転余裕による条件を加えると代表条件では元の60 ms版と一致した。短い分岐では足軌道・推定外力を記録から与えた。[代表条件のエネルギーと軸回転](analysis/local/273710412/return-trials/early-work/phase-impulse/redistribute/return-work/assist-prediction/continuous/placement/hardest-return.json)
+
+| PC上の制御 | 最新の停止3場面を通過 | 30秒の小股歩行 | 別の24条件で小股歩行 |
+| --- | ---: | ---: | ---: |
+| 前々回の固定回転余裕 | 20/27 | 40/96 | 3/24 |
+| 前回の60 ms補助 | 26/27 | 33/96 | 2/24 |
+| 足の先行量で絞る | 23/27 | 30/96 | — |
+| 胴体角で絞る | 26/27 | 35/96 | 3/24 |
+| 足の先行量と胴体角で絞る | 23/27 | 31/96 | — |
+| 足の先行量で絞り、回転余裕が不足する分を残す | 26/27 | 33/96 | 3/24 |
+
+別24条件を実施した4方式はいずれも直進条件0/24。30秒間の最大方位偏差の中央値は固定回転余裕41.9°、前回の60 msと回転余裕を残す足角版43.6°、胴体角版44.4°。同じ前進距離での方位制御は未確認。過去4走の停止7場面は、足角絞り／胴体角絞り／両方／足角＋回転余裕で23／22／23／22件（各63条件）、固定回転余裕23/63。既通過10場面では90／89／90／89（各90条件）。[同条件での歩行比較](analysis/local/273710412/return-trials/early-work/phase-impulse/redistribute/return-work/assist-prediction/continuous/placement/summary.json)・[以前の4走](analysis/local/273710412/return-trials/early-work/phase-impulse/redistribute/return-work/assist-prediction/continuous/placement/guard/replay.json)
+
+足の先行量で絞って標準48条件で合格を失った4件を再計算した。全件で30秒継続し、各10秒で胴体は5 mm以上前進。うち3件は歩幅上限を外した交互歩の組数が基準に届いたが、1～8 mmの組数が不足した。シミュレータの持続荷重で支持を確定し、床上の一歩を「その時点の足間隔」と「以前の支持足の足裏中央が前の支持開始から動いた量」に分解した。足角で絞った同4条件の8 mm超の一歩では、支持が80 ms続いた場合64歩中46歩、20 msの場合84歩中32歩で、確定時の足間隔は8 mm以下だった。足裏中央の移動には転がりと滑りの両方が入り得る。胴体座標での先行量だけを制限しても床上の歩幅が減るとは限らない。[不合格4件の歩幅の内訳](analysis/local/273710412/return-trials/early-work/phase-impulse/redistribute/return-work/assist-prediction/continuous/placement/lost-steps.json)
+
+すべてPC比較で実機への採用は見送った。関連テスト47件を通過。再現はローカルの `early_placement.py latest`、`full`、`latest contact contact_body`、`full contact`、`blind body`、`blind contact`、`replay foot body both contact`、`early_placement_results.py audit`、`detail`、引数なし、`early_placement_loss.py`。次は既存の足角と胴体姿勢から支持側の足裏中央の移動を推定し、床上の歩幅の見積もりに足間隔と合わせて使えるか、転がり・滑り条件を振って確認する。
+
 ### 12月11日　左右別に回転余裕を学習し、前の戻りの補助時期を比較
 
 過去4走の正常な戻り114場面で、折り返しから100 ms以内に使った回転余裕の最大値を比較した。過去3走の中央値を残り1走に当て、その走行中に確認済みの正常な戻りだけで順次更新する。平均絶対誤差は両側共通の固定値219 rpm、左右別固定223 rpm、左右別に逐次更新205 rpm。誤差の中央値は順に182、176、183 rpm。逐次更新は右傾後で平均238→216 rpm、左傾後では194→191 rpm。正常例だけを使った必要量の目安で、止まりかけた半周期で不足する量は直接示さない。[走行単位の予測比較](analysis/local/273710412/return-trials/early-work/phase-impulse/redistribute/return-work/assist-prediction/continuous/side-room/observed.json)
