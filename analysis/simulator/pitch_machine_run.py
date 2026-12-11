@@ -571,7 +571,7 @@ def evaluate(a, duration, support_s=.020):
 
 def run(machine, gains, duration, cad, short_step=False, diagnostics=None, controller=None, changes=(),
         observed_roll=None, observed_pitch=None, replay_constraints=None, initial_encoder_rpm=0.,
-        initial_foot_rad=None, initial_roll_rate=0.):
+        initial_foot_rad=None, initial_roll_rate=0., wheel_register_factory=FieldWheelRegister):
     transition = machine.rocker_transition_deg
     if transition is not None:
         if not math.isfinite(transition) or not 0. < transition <= math.degrees(ARC_END_RAD):
@@ -637,7 +637,7 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
     held_feet = feet.copy()
     frame_phase = machine.camera_phase_ticks or 0
     wheel_history = np.zeros(64)
-    register = FieldWheelRegister() if machine.wheel_model == FIELD_WHEEL_MODEL else None
+    register = wheel_register_factory() if machine.wheel_model == FIELD_WHEEL_MODEL else None
     foot_history = np.tile(feet, (64, 1))
     electric = 0.
     maximum = motor_goal(machine.max_command_ma, machine.voltage)[0]

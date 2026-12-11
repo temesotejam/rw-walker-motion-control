@@ -68,10 +68,97 @@ def response_policy(src, mode):
     return src.replace(state,fields+state).replace(start,record+start).replace(current,current+'\n'+trim)
 
 
+def wheel_reserve_policy(src, mode):
+    """PC candidates. Leave enough directional wheel speed to work through the next support."""
+    state = '    void recoverFromStandstill('
+    output = '        d.output_ma=d.requested_ma*bound(d.rpm_room/kTaperRpm,0.,1.);'
+    if mode not in ('wheel_lead','wheel_budget') or any(src.count(k)!=1 for k in (state,output)):
+        raise ValueError('Cannot identify wheel reserve policy')
+    # Track four valid ticks (20 ms). Predict continued wheel acceleration for
+    # 40 ms, using the directional rate so braking never reduces speed headroom.
+    fields = '    double wheel_speed_history_[4]{};\n    uint32_t wheel_tick_history_[4]{};\n'
+    reserve = ('const double reserved=0.;' if mode=='wheel_lead' else
+               'const double reserved=2.*kTaperRpm*bound((4.*kRad-return_side_*s.angle_rad)/(8.*kRad),0.,1.);')
+    rule = """
+        const unsigned slot=s.tick%4u;
+        const bool consecutive=s.tick>4u && wheel_tick_history_[slot]==s.tick-4u && started_;
+        const double increase=return_side_*(s.encoder_rpm-wheel_speed_history_[slot]);
+        wheel_speed_history_[slot]=s.encoder_rpm;
+        wheel_tick_history_[slot]=s.tick;
+        if (consecutive && return_side_ && !reserving_ && return_side_*d.requested_ma>0. &&
+            return_side_*s.rate_rad_s>4.*kRad) {
+            RESERVE
+            const double room=d.rpm_room-reserved-2.*std::fmax(0.,increase);
+            d.output_ma=d.requested_ma*bound(room/kTaperRpm,0.,1.);
+        }
+"""
+    return src.replace(state,fields+state).replace(output,output+rule.replace('RESERVE',reserve))
+
+
+class ShaftPositionSpeed:
+    """Causal 20 ms shaft displacement, with one 5 ms tick for sample availability."""
+    def __init__(self, position_weight=1.):
+        self.positions = [0.] * 6
+        self.angle_deg = 0.
+        self.previous_rpm = 0.
+        self.position_weight = position_weight
+        self.fallback = suite.SIM.FieldWheelRegister()
+
+    def sample(self, tick, physical_rpm):
+        fallback = self.fallback.sample(tick,physical_rpm)
+        dt = suite.SIM.SAMPLE
+        if tick:
+            self.angle_deg += 3.*dt*(physical_rpm+self.previous_rpm)
+        self.previous_rpm = physical_rpm
+        self.positions[tick%6] = round(self.angle_deg,2)
+        if tick<5:
+            return fallback
+        speed = (self.positions[(tick-1)%6]-self.positions[(tick-5)%6])/(24.*dt)
+        return fallback+self.position_weight*(speed-fallback)
+
+
+def audit_position_speed(folder, stop_s):
+    """Reconstruct only positions already read by each decision; compare with offline shaft speed."""
+    epoch = json.loads((folder/'metadata.json').read_bytes())['step_energy_audit']['epoch_boot_us']
+    cols = ('roller_position_sample_time_us','roller_position_read_end_us','roller_position_deg','roller_position_valid')
+    shaft = np.genfromtxt(folder/'timeseries.csv',delimiter=',',names=True,usecols=cols)
+    shaft = shaft[(shaft[cols[3]]==1) & np.isfinite(shaft[cols[2]]) & np.isfinite(shaft[cols[0]]) & np.isfinite(shaft[cols[1]])]
+    shaft = shaft[np.unique(shaft[cols[0]],return_index=True)[1]]
+    stamp = (shaft[cols[0]]-epoch)*1e-6
+    ready = (shaft[cols[1]]-epoch)*1e-6
+    if len(stamp)<2 or np.any(np.diff(ready)<=0):
+        raise ValueError('Need chronological shaft readings and their read completion times')
+    period = .01*2**32  # Signed centidegree position accumulator.
+    angle = np.r_[0.,np.cumsum((np.diff(shaft[cols[2]])+period/2)%period-period/2)]
+    rows = np.genfromtxt(folder/'step_energy_decisions.csv',delimiter=',',names=True,
+                         usecols=('decision_us','encoder_rpm','valid'))
+    time = rows['decision_us']*1e-6
+    last = np.maximum(0,ready.searchsorted(time,'right')-1)
+    old = np.maximum(0,stamp.searchsorted(stamp[last]-.020,'right')-1)
+    span = stamp[last]-stamp[old]
+    measured = (angle[last]-angle[old])/(6.*np.where(span>0.,span,np.nan))
+    scope = (rows['valid']==1) & (time>.050) & (time<stop_s-.020)
+    good = scope & (span>=.020-1.e-8) & (span<=.045) & (ready[last]<=time) & (time-stamp[last]<=.025)
+    # Exclude intervals which straddle a logging gap from the offline reference.
+    reference = np.zeros(len(time))
+    usable = good.copy()
+    for offset,sign in ((-.010,-1.),(.010,1.)):
+        t = time+offset
+        right = np.clip(stamp.searchsorted(t),1,len(stamp)-1)
+        usable &= (t>=stamp[0]) & (t<=stamp[-1]) & (stamp[right]-stamp[right-1]<=.025)
+        reference += sign*np.interp(t,stamp,angle)/.120
+    def error(values):
+        return float(np.median(np.abs(values[usable]-reference[usable]))) if np.any(usable) else None
+    return dict(decisions=int(sum(scope)),available=int(sum(good)),compared=int(sum(usable)),
+                register_median_error_rpm=error(rows['encoder_rpm']),position_median_error_rpm=error(measured))
+
+
 def library(out, mode):
     src = (suite.ROOT/'src/walking/step_energy_policy.h').read_text(encoding='utf8')
     if mode in ('response','response_cut','response_centre','response_predict'):
         src = response_policy(src,mode)
+    if mode in ('wheel_lead','wheel_budget'):
+        src = wheel_reserve_policy(src,mode)
     if mode in ('prepare', 'combined'):
         key = '        const double start_limit='
         if src.count(key) != 1:
@@ -130,8 +217,11 @@ def trial(job):
 
     try:
         initial_rpm = -np.copysign(554., lean) if loaded else 0.
+        register = ShaftPositionSpeed if mode=='wheel_position' else sim.FieldWheelRegister
+        if mode=='wheel_blend':
+            register = lambda: ShaftPositionSpeed(.5)
         raw = sim.run(machine,sim.SELECTED,30.,sim.gait.plant.SOURCE,controller=sensors,
-                      replay_constraints=contact,initial_encoder_rpm=initial_rpm)
+                      replay_constraints=contact,initial_encoder_rpm=initial_rpm,wheel_register_factory=register)
     finally:
         native.close()
     trace = suite.fore_aft_trials.before_sagittal_stop(raw)
@@ -145,12 +235,18 @@ def trial(job):
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('output',type=Path)
+    cli.add_argument('--field-speed',type=Path,metavar='DECODED',help='Audit wheel speed in one decoded field run')
+    cli.add_argument('--stop-s',type=float,default=30.,help='Last usable field time in seconds')
     cli.add_argument('--holdout',action='store_true')
     cli.add_argument('--loaded',action='store_true',help='Start leaning at rest with the return-direction wheel already at 554 rpm')
     cli.add_argument('--workers',type=int,default=4)
-    cli.add_argument('--modes',nargs='+',choices=['base','prepare','rearm','combined','handoff','response','response_cut','response_centre','response_predict'],
+    cli.add_argument('--modes',nargs='+',choices=['base','prepare','rearm','combined','handoff','response','response_cut','response_centre','response_predict','wheel_lead','wheel_budget','wheel_position','wheel_blend'],
                      default=['base','prepare','rearm','combined'])
     args = cli.parse_args()
+    if args.field_speed:
+        result = audit_position_speed(args.field_speed,args.stop_s)
+        args.output.write_text(json.dumps(result,indent=2,allow_nan=False),encoding='utf8')
+        raise SystemExit(0)
     libs = {m:library(args.output.parent,m) for m in args.modes}
     cases = conditions(args.holdout)
     if args.loaded:

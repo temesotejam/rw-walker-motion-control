@@ -17,6 +17,16 @@ else:
 
 @unittest.skipIf(sim is None, 'requires the stride physics environment')
 class WheelObservationTests(unittest.TestCase):
+    def test_position_window_has_correct_units_sign_and_read_latency(self):
+        from wheel_return_room import ShaftPositionSpeed
+        for sign in (-1.,1.):
+            sensor = ShaftPositionSpeed()
+            samples = [sensor.sample(t,sign*(200. if t<8 else 400.)) for t in range(15)]
+            self.assertAlmostEqual(samples[5],sign*200.)
+            self.assertAlmostEqual(samples[8],sign*200.)
+            self.assertAlmostEqual(samples[9],sign*225.)
+            self.assertAlmostEqual(samples[-1],sign*400.)
+
     def test_filter_step_and_register_publication(self):
         register = sim.FieldWheelRegister()
         self.assertEqual(register.sample(0, 0.), 0.)
