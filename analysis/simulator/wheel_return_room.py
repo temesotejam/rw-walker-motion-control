@@ -2,6 +2,7 @@
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
+from functools import partial
 import hashlib
 import itertools
 import json
@@ -153,12 +154,31 @@ def audit_position_speed(folder, stop_s):
                 register_median_error_rpm=error(rows['encoder_rpm']),position_median_error_rpm=error(measured))
 
 
+def release_work_policy(src):
+    """Use the next half-cycle once a short return has already turned back."""
+    edits = {
+        'if (return_side_*s.angle_rad>=4.*kRad)': '''const bool turned_back=return_side_*s.angle_rad>1.5*kRad &&
+                               return_side_*s.rate_rad_s< -4.*kRad;
+        if (return_side_*s.angle_rad>=4.*kRad || turned_back)''',
+        'rpm<=-400.': 'rpm<=-(kLimitRpm-.5*kTaperRpm)',
+        'd.raw_ma=-return_side_*160.;': '''// Prepare the opposite shaft direction while static support can take the reaction.
+            d.raw_ma=-return_side_*bound(160.+.4*(rpm+400.),160.,400.);''',
+    }
+    for target, replacement in edits.items():
+        if src.count(target)!=1:
+            raise ValueError('Recovery policy changed: '+target)
+        src = src.replace(target,replacement)
+    return src
+
+
 def library(out, mode):
     src = (suite.ROOT/'src/walking/step_energy_policy.h').read_text(encoding='utf8')
     if mode in ('response','response_cut','response_centre','response_predict'):
         src = response_policy(src,mode)
     if mode in ('wheel_lead','wheel_budget'):
         src = wheel_reserve_policy(src,mode)
+    if mode=='wheel_release':
+        src = release_work_policy(src)
     if mode in ('prepare', 'combined'):
         key = '        const double start_limit='
         if src.count(key) != 1:
@@ -188,7 +208,7 @@ def conditions(holdout):
                              (-1.,2.5) if holdout else (-1.96,3.71), (-1,1))
 
 
-def trial(job):
+def trial(job, support_arm_mm=None):
     mode, lib, condition, loaded = job
     (height, offset, torsion), mu, lean, sign = condition
     sim = suite.SIM
@@ -196,7 +216,8 @@ def trial(job):
     machine = replace(suite.contact_replay.NOMINAL, forward_stop_deg=5., sign=sign, start_roll_deg=lean,
                       geometry_offset_deg=0., mu=mu, sole_height_difference_mm=height, rocker_transition_deg=4.,
                       voltage=initial.machine.voltage, free_pitch=True, roll_contact=True,
-                      wheel_model=sim.FIELD_WHEEL_MODEL, rear_clearance_deg=.8, sagittal_com_mm=10., bearing_arm_mm=3.)
+                      wheel_model=sim.FIELD_WHEEL_MODEL, rear_clearance_deg=.8, sagittal_com_mm=10., bearing_arm_mm=3.,
+                      static_support_arm_mm=support_arm_mm)
     case = replace(initial, machine=machine, changes=())
     native = suite.firmware_closed_loop.NativePolicy(lib,True,case)
     sensors = suite.gait.Sensors(case,suite.gait.TRANSFER_V2)
@@ -217,7 +238,7 @@ def trial(job):
 
     try:
         initial_rpm = -np.copysign(554., lean) if loaded else 0.
-        register = ShaftPositionSpeed if mode=='wheel_position' else sim.FieldWheelRegister
+        register = ShaftPositionSpeed if mode in ('wheel_position','wheel_release') else sim.FieldWheelRegister
         if mode=='wheel_blend':
             register = lambda: ShaftPositionSpeed(.5)
         raw = sim.run(machine,sim.SELECTED,30.,sim.gait.plant.SOURCE,controller=sensors,
@@ -238,9 +259,10 @@ if __name__ == '__main__':
     cli.add_argument('--field-speed',type=Path,metavar='DECODED',help='Audit wheel speed in one decoded field run')
     cli.add_argument('--stop-s',type=float,default=30.,help='Last usable field time in seconds')
     cli.add_argument('--holdout',action='store_true')
+    cli.add_argument('--support-arm-mm',type=float,help='Test extra low-speed support resistance, released by body motion')
     cli.add_argument('--loaded',action='store_true',help='Start leaning at rest with the return-direction wheel already at 554 rpm')
     cli.add_argument('--workers',type=int,default=4)
-    cli.add_argument('--modes',nargs='+',choices=['base','prepare','rearm','combined','handoff','response','response_cut','response_centre','response_predict','wheel_lead','wheel_budget','wheel_position','wheel_blend'],
+    cli.add_argument('--modes',nargs='+',choices=['base','prepare','rearm','combined','handoff','response','response_cut','response_centre','response_predict','wheel_lead','wheel_budget','wheel_position','wheel_blend','wheel_release'],
                      default=['base','prepare','rearm','combined'])
     args = cli.parse_args()
     if args.field_speed:
@@ -253,5 +275,8 @@ if __name__ == '__main__':
         cases = itertools.product(((0.,0.,None),(.5,.15,.5)),(.35,.65),(-7.9,7.9),(-1,1))
     jobs = [(m,lib,c,args.loaded) for c in cases for m,lib in libs.items()]
     with ProcessPoolExecutor(args.workers) as pool:
-        rows = list(pool.map(trial,jobs))
+        rows = list(pool.map(partial(trial,support_arm_mm=args.support_arm_mm),jobs))
+    if args.support_arm_mm is not None:
+        for row in rows:
+            row['support_arm_mm'] = args.support_arm_mm
     args.output.write_text(json.dumps(rows,indent=2,allow_nan=False),encoding='utf8')

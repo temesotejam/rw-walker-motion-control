@@ -80,6 +80,7 @@ class Machine:
     sole_height_difference_mm: float = 0.  # Differential contact-face thickness, right minus left.
     rear_contact_retreat_mm: float = 0.  # Exclude a rear strip from the effective contact surface.
     swap_hinge_friction: bool = False  # Swap just the left/right dry-friction laws in a sensitivity trial.
+    static_support_arm_mm: Optional[float] = None  # Sensitivity hypothesis: body motion releases the resisting moment.
 
 
 @dataclass(frozen=True)
@@ -155,6 +156,9 @@ class RollContact:
 
     def __init__(self, model, machine):
         self.height_band_m = machine.contact_height_band_m
+        self.support_arm_mm = machine.static_support_arm_mm
+        if self.support_arm_mm is not None and (not math.isfinite(self.support_arm_mm) or self.support_arm_mm<0.):
+            raise ValueError('Static support arm must be finite and nonnegative')
         if self.height_band_m <= 0.:
             raise ValueError('Contact height tolerance must be positive')
         self.pads = tuple(model.geom_pos[model.geom_bodyid == model.body(side).id].T.copy()
@@ -179,10 +183,13 @@ class RollContact:
         return .5*gait.WEIGHT*abs(xr-xl)*closeness
 
     def acceleration(self, roll, rate, feet, foot_rates, free_acceleration, torque_gain):
-        speed = max(abs(rate), abs(foot_rates[0]), abs(foot_rates[1]))
+        speed = abs(rate) if self.support_arm_mm is not None else max(abs(rate), abs(foot_rates[0]), abs(foot_rates[1]))
         if speed >= self.moving_rate:
             return free_acceleration
-        capacity = torque_gain*1000.*self.support_moment_nm(roll, feet)*(1.-speed/self.moving_rate)
+        moment = self.support_moment_nm(roll,feet)
+        if self.support_arm_mm is not None:
+            moment += self.support_arm_mm*.001*gait.WEIGHT
+        capacity = torque_gain*1000.*moment*(1.-speed/self.moving_rate)
         # A support reaction can remove only available angular momentum. If the
         # applied moment exceeds that capacity the body breaks away in this step.
         return free_acceleration-gait.clip(rate/SAMPLE+free_acceleration, capacity)

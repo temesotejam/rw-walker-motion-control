@@ -25,6 +25,48 @@ if AVAILABLE:
 class ContactReplayTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('g++') and all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
                          'native compiler and simulator dependencies required')
+    def test_short_recovery_hands_off_only_after_the_opposite_side_reverses(self):
+        from wheel_return_room import release_work_policy
+        include = Path(__file__).resolve().parents[2] / 'src/walking'
+        program = r'''
+#include "step_energy_policy.h"
+#include <cassert>
+using namespace step_energy;
+int main() {
+    for (int side : {-1,1}) {
+        Policy policy;
+        policy.reset(side);
+        policy.setAlignedFeet(0.,0.);
+        unsigned tick=0;
+        auto step=[&](double roll,double rate,double rpm) {
+            ++tick;
+            Sensors s{tick,int(tick*5000),side*roll*kRad,side*rate*kRad,0.,side*rpm,0.,0.};
+            return policy.step(s,whole_body::Motion{},tick*5000);
+        };
+        for (int i=0;i<75;++i) step(7.,0.,0.);
+        const auto prep=step(7.,0.,0.);
+        assert(prep.event & WheelReserve);
+        assert(side*prep.output_ma==320.);
+        assert(step(7.,0.,490.).event & WheelReserve);
+        assert(step(7.,0.,510.).event & ReturnWork);
+        assert(step(-1.,6.,100.).event & ReturnWork);
+        assert(step(-2.,-6.,100.).event & ReturnWork);
+        assert(!(step(-2.,6.,100.).event & (ReturnWork|WheelReserve)));
+    }
+}
+'''
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            header = release_work_policy((include/'step_energy_policy.h').read_text(encoding='utf8'))
+            (folder/'step_energy_policy.h').write_text(header,encoding='utf8')
+            source = folder/'trial.cpp'
+            source.write_text('#include <initializer_list>\n'+program,encoding='utf8')
+            binary = folder/'trial.exe'
+            subprocess.run(['g++','-std=c++11','-I',str(include),str(source),'-o',str(binary)],check=True)
+            subprocess.run([str(binary)],check=True)
+
+    @unittest.skipUnless(shutil.which('g++') and all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
+                         'native compiler and simulator dependencies required')
     def test_predicted_surplus_preserves_recovery_current_when_return_slows(self):
         from wheel_return_room import response_policy
         include = Path(__file__).resolve().parents[2] / 'src/walking'
