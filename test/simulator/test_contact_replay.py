@@ -3,6 +3,8 @@ import importlib.util
 import json
 import math
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -21,6 +23,47 @@ if AVAILABLE:
 
 @unittest.skipUnless(AVAILABLE, 'simulator dependencies required')
 class ContactReplayTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('g++') and all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
+                         'native compiler and simulator dependencies required')
+    def test_predicted_surplus_preserves_recovery_current_when_return_slows(self):
+        from wheel_return_room import response_policy
+        include = Path(__file__).resolve().parents[2] / 'src/walking'
+        header = (include/'step_energy_policy.h').read_text(encoding='utf8')
+        program = r'''
+#include "step_energy_policy.h"
+#include <cstdio>
+int main() {
+    using namespace step_energy;
+    Policy p;
+    p.reset(1);
+    p.setAlignedFeet(0.,0.);
+    double angle=9.*kRad;
+    for (int tick=0; tick<=230; ++tick) {
+        double speed=tick<200 ? 0. : std::fmin(48.,2.*(tick-200));
+        if (tick==230) speed=5.;
+        angle-=speed*kRad*kDt;
+        Sensors s{unsigned(tick),tick*5000,angle,-speed*kRad,0.,500.,0.,0.};
+        auto d=p.step(s,whole_body::Motion{},tick*5000);
+        if (tick==215 || tick==223 || tick==230) std::printf("%.8f\n",d.output_ma);
+    }
+}
+'''
+        def outputs(folder, header_text):
+            folder.mkdir()
+            (folder/'step_energy_policy.h').write_text(header_text, encoding='utf8')
+            (folder/'trial.cpp').write_text(program, encoding='utf8')
+            binary = folder/'trial.exe'
+            subprocess.run(['g++','-std=c++11','-I',str(include),str(folder/'trial.cpp'),'-o',str(binary)],check=True)
+            return list(map(float,subprocess.check_output([str(binary)],text=True).split()))
+
+        with TemporaryDirectory() as tmp:
+            baseline = outputs(Path(tmp)/'base',header)
+            candidate = outputs(Path(tmp)/'candidate',response_policy(header,'response_predict'))
+        self.assertTrue(all(x < 0 for x in baseline))
+        self.assertAlmostEqual(candidate[0],baseline[0])
+        self.assertAlmostEqual(candidate[1],.5*baseline[1],places=4)
+        self.assertAlmostEqual(candidate[2],baseline[2])
+
     def test_quiet_support_counts_one_visit_and_uses_only_past_samples(self):
         from support_release_work import anchors
         t = np.arange(160)*.005

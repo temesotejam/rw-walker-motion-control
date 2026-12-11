@@ -27,8 +27,51 @@ PREPARE = """
 REARM = "(still || inward<4.*kRad)"
 
 
+def response_policy(src, mode):
+    """Gate recovery attenuation on a causal, direction-matched 40 ms IMU change."""
+    fields = '    uint32_t response_tick_[8]{};\n    double response_roll_[8]{};\n'
+    state = '    void recoverFromStandstill('
+    start = '        if (!started_ || s.tick-last_tick_>10u)'
+    current = '        d.raw_ma=return_side_*torque*kMaxMa/kMaxTorqueNm+.08*s.encoder_rpm;'
+    if any(src.count(k)!=1 for k in (state,start,current)):
+        raise ValueError('Cannot identify the recovery policy section')
+    record = """        const unsigned slot=s.tick%8u;
+        const bool fresh=s.tick>8u && response_tick_[slot]==s.tick-8u;
+        const double delta=s.angle_rad-response_roll_[slot];
+        response_tick_[slot]=s.tick;
+        response_roll_[slot]=s.angle_rad;
+"""
+    gate = 'fresh && return_side_*delta>=.25*kRad && inward>=4.*kRad'
+    if mode=='response_centre':
+        gate += ' && return_side_*s.angle_rad>=0.'
+    action = """            const double capacity=1000.*kWorkAngle*kMaxTorqueNm;
+            const double available=capacity*bound(return_side_*d.raw_ma/kMaxMa,0.,1.);
+            const double keep=available-std::fmin(.5*available,kinetic_mj);
+            d.raw_ma=return_side_*kMaxMa*keep/capacity;"""
+    if mode=='response_cut':
+        action = '            d.raw_ma=0.;'
+    elif mode=='response_predict':
+        fields += '    double response_rate_[8]{};\n'
+        record += """        const double previous_rate=response_rate_[slot];
+        response_rate_[slot]=s.rate_rad_s;
+"""
+        # Project only the measured increase during the next 20 ms. The current
+        # kinetic energy has already been subtracted in the recovery work request.
+        action = action.replace('const double keep=available-std::fmin(.5*available,kinetic_mj);',
+            """const double old_inward=std::fmax(0.,return_side_*previous_rate);
+            const double old_kinetic=500.*kInertia*old_inward*old_inward;
+            const double predicted=kinetic_mj+.5*std::fmax(0.,kinetic_mj-old_kinetic);
+            const double surplus=std::fmax(0.,predicted-d.target_mj);
+            if (surplus<=0.) return;
+            const double keep=available-std::fmin(.5*available,surplus);""")
+    trim = '        if ('+gate+' && d.work_mj>0. && return_side_*d.raw_ma>0.) {\n'+action+'\n        }'
+    return src.replace(state,fields+state).replace(start,record+start).replace(current,current+'\n'+trim)
+
+
 def library(out, mode):
     src = (suite.ROOT/'src/walking/step_energy_policy.h').read_text(encoding='utf8')
+    if mode in ('response','response_cut','response_centre','response_predict'):
+        src = response_policy(src,mode)
     if mode in ('prepare', 'combined'):
         key = '        const double start_limit='
         if src.count(key) != 1:
@@ -105,7 +148,7 @@ if __name__ == '__main__':
     cli.add_argument('--holdout',action='store_true')
     cli.add_argument('--loaded',action='store_true',help='Start leaning at rest with the return-direction wheel already at 554 rpm')
     cli.add_argument('--workers',type=int,default=4)
-    cli.add_argument('--modes',nargs='+',choices=['base','prepare','rearm','combined','handoff'],
+    cli.add_argument('--modes',nargs='+',choices=['base','prepare','rearm','combined','handoff','response','response_cut','response_centre','response_predict'],
                      default=['base','prepare','rearm','combined'])
     args = cli.parse_args()
     libs = {m:library(args.output.parent,m) for m in args.modes}
