@@ -578,7 +578,8 @@ def evaluate(a, duration, support_s=.020):
 
 def run(machine, gains, duration, cad, short_step=False, diagnostics=None, controller=None, changes=(),
         observed_roll=None, observed_pitch=None, replay_constraints=None, initial_encoder_rpm=0.,
-        initial_foot_rad=None, initial_roll_rate=0., wheel_register_factory=FieldWheelRegister):
+        initial_foot_rad=None, initial_roll_rate=0., wheel_register_factory=FieldWheelRegister,
+        observed_reaction_torque=None):
     transition = machine.rocker_transition_deg
     if transition is not None:
         if not math.isfinite(transition) or not 0. < transition <= math.degrees(ARC_END_RAD):
@@ -713,6 +714,11 @@ def run(machine, gains, duration, cad, short_step=False, diagnostics=None, contr
         # The controller sees its speed register and tapers its own current.
         # Only legacy replays also imposed a physical clamp at the policy limit.
         delivered = net if register is not None else gait.limit_wheel_torque(net, wheel, machine.max_rpm*gait.RPM_TO_RAD_S, SAMPLE)
+        if observed_reaction_torque is not None:
+            # Diagnostic input: mean body reaction over [t, t+SAMPLE], in N m.
+            delivered = observed_reaction_torque(t)
+            if not math.isfinite(delivered):
+                raise ValueError('Missing measured wheel impulse')
         wheel_abs -= delivered * SAMPLE / gait.WHEEL_INERTIA
         foot_pose = d.qpos[hinges]
         acceleration = roll_acceleration(coeffs, angle, rate, foot_pose, delivered, transition, geometry_offset)

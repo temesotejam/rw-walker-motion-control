@@ -51,6 +51,16 @@ class PitchWheelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gait.plant.build(*args, rear_contact_retreat_mm=56.)
 
+    @unittest.skipUnless(Path(gait.plant.SOURCE).exists() if has_physics else False, 'requires walker CAD')
+    def test_measured_reaction_impulse_changes_absolute_wheel_momentum(self):
+        case = replace(machine.Machine(), free_pitch=True, wheel_model=machine.FIELD_WHEEL_MODEL)
+        torque = [.003, -.002, 0.]
+        trace = machine.run(case, machine.SELECTED, 3*machine.SAMPLE, gait.plant.SOURCE,
+                            observed_reaction_torque=lambda t: torque[round(t/machine.SAMPLE)])
+        np.testing.assert_allclose(trace[:, 15], torque)
+        momentum = gait.WHEEL_INERTIA*(trace[:, 12]*gait.RPM_TO_RAD_S+trace[:, 2])
+        np.testing.assert_allclose(np.diff(momentum), -machine.SAMPLE*np.array(torque[:-1]))
+
     def test_signed_bias_moves_whole_com_and_both_soles_independently(self):
         if not gait.plant.SOURCE.is_file():
             self.skipTest('requires the supplied walker CAD')
