@@ -87,13 +87,32 @@ def simulate(job, steering_probe=False):
                 placement_median_mm_80ms=score['support']['80']['width_mm'], **probe)
 
 
-def build(directory, baseline):
+def course_work_header(source):
+    """PC alternative: apply the linear part of the peak energy shift on the receiving side."""
+    orbit = '        const double angle=s.angle_rad-centre, speed=s.rate_rad_s;'
+    torque = '        const double work_direction='
+    if source.count(orbit) != 1 or source.count(torque) != 1:
+        raise ValueError('Cannot identify the energy controller in this firmware revision')
+    return source.replace(orbit, '''        const double unsteered_centre=-3.*kRad*ramp;
+        const double course_shift=centre-unsteered_centre;
+        const double angle=s.angle_rad-unsteered_centre, speed=s.rate_rad_s;''').replace(torque, '''        // Linear term in 0.5*K*(amplitude + side*course_shift)^2, in mJ.
+        if (side_*s.angle_rad>0. && side_*speed>0.) {
+            d.work_mj+=1000.*kOrbitStiffness*amplitude*course_shift*side_;
+        }
+'''+torque)
+
+
+def build(directory, baseline, course_work=False):
     directory.mkdir()
     if baseline:
         for filename in ('step_energy_policy.h', 'whole_body_motion.h'):
             source = subprocess.check_output(['git', '-c', f'safe.directory={ROOT.as_posix()}', '-C', str(ROOT),
                                               'show', f'{INSTALLED}:src/walking/{filename}'])
             (directory / filename).write_bytes(source)
+    elif course_work:
+        name = 'step_energy_policy.h'
+        source = (ROOT / 'src' / 'walking' / name).read_text(encoding='utf8')
+        (directory / name).write_text(course_work_header(source), encoding='utf8')
     return firmware_closed_loop.build_library(directory, compare_step3=False)
 
 
@@ -105,12 +124,15 @@ def main():
     parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--reverse', action='store_true', help='test the opposite launch sign as well')
     parser.add_argument('--cad', type=Path, default=SIM.gait.plant.SOURCE)
+    parser.add_argument('--course-work', action='store_true',
+                        help='compare current firmware against steering by receiving-side swing work on PC')
     args = parser.parse_args()
     if args.count < 1 or args.workers < 1:
         parser.error('count and workers must be positive')
     signs = (1, -1) if args.reverse else (1,)
     with tempfile.TemporaryDirectory() as tmpdir:
-        libs = {name: build(Path(tmpdir) / name, name == 'installed') for name in ('installed', 'candidate')}
+        versions = ('current', 'course_work') if args.course_work else ('installed', 'candidate')
+        libs = {name: build(Path(tmpdir) / name, name == 'installed', name == 'course_work') for name in versions}
         jobs = [(v, lib, terrain, case, args.cad) for field in (True, False)
                 for terrain, case in paired_cases(args.seeds, args.count, field, signs) for v, lib in libs.items()]
         with ProcessPoolExecutor(args.workers) as pool:
@@ -124,7 +146,8 @@ def main():
                     straight=sum(r['straight'] for r in subset), stop=dict(Counter(r['stop'] for r in subset)),
                     median_pairs=float(np.median([sum(r['pairs']) for r in subset])),
                     median_travel_mm=round(float(np.median([r['travel_mm'] for r in subset])), 1))
-    args.output.write_text(json.dumps(dict(installed_commit=INSTALLED, seeds=args.seeds, count=args.count,
+    reference = dict(baseline='working_tree') if args.course_work else dict(installed_commit=INSTALLED)
+    args.output.write_text(json.dumps(dict(**reference, seeds=args.seeds, count=args.count,
                               result=groups, trials=rows), indent=2, allow_nan=False), encoding='utf8')
     print(json.dumps(groups, indent=2))
 
