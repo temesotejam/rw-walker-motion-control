@@ -65,9 +65,12 @@ def forward_increment(before, after):
 
 
 class ForwardSpeed:
-    def __init__(self):
+    def __init__(self, *, minimum_coverage=1.):
+        if not 0. < minimum_coverage <= 1.:
+            raise ValueError('Speed window coverage must be in (0, 1]')
         self.previous = None
         self.intervals = deque()
+        self.minimum_coverage = minimum_coverage
 
     def observe(self, pose):
         if not math.isfinite(pose.time) or (self.previous is not None and pose.time <= self.previous.time):
@@ -77,9 +80,9 @@ class ForwardSpeed:
             self.intervals.clear()
             return None
         increment = forward_increment(self.previous, pose) if self.previous is not None else None
-        if increment is None:
+        if increment is None and self.minimum_coverage == 1.:
             self.intervals.clear()
-        else:
+        elif increment is not None:
             self.intervals.append((self.previous.time, pose.time, increment[0]))
         self.previous = pose
         while self.intervals and self.intervals[0][1] <= pose.time-WINDOW_S:
@@ -87,11 +90,19 @@ class ForwardSpeed:
         return increment
 
     def speed(self, now, width=WINDOW_S):
-        """Trailing average available at now; gaps, future captures or stale data return None."""
+        """Average over observed time in the trailing window, subject to coverage and freshness."""
         if not self.intervals or not 0. < width <= WINDOW_S:
             return None
         end = self.previous.time
-        if not 0. <= now-end <= MAX_POSE_AGE_S or self.intervals[0][0] > end-width+1.e-8:
+        if not 0. <= now-end <= MAX_POSE_AGE_S or self.intervals[-1][1] != end:
             return None
-        distance = sum(dx*max(0., b-max(a, end-width))/(b-a) for a, b, dx in self.intervals)
-        return distance / width
+        coverage = 0.
+        distance = 0.
+        for a, b, dx in self.intervals:
+            observed = max(0., b-max(a, end-width))
+            coverage += observed
+            distance += dx*observed/(b-a)
+        if coverage+1.e-8 < self.minimum_coverage*width:
+            return None
+        # With full coverage, preserve the fixed-width definition used by the firmware.
+        return distance / (width if self.minimum_coverage == 1. else coverage)

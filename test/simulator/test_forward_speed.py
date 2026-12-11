@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'analysis/simulator'))
@@ -117,6 +118,26 @@ int main(){
         self.assertIsNone(obs.speed(.93))
         obs.observe(replace(self.pose, time=.95, pitch=math.nan))
         self.assertIsNone(obs.speed(.95, .20))
+
+    def test_partial_coverage_retains_observed_time_without_integrating_the_gap(self):
+        tolerant = ForwardSpeed(minimum_coverage=.75)
+        strict = ForwardSpeed()
+
+        def steady_motion(before, after):
+            elapsed = after.time-before.time
+            return (20.*elapsed,) if elapsed <= .075 else None
+
+        with patch('forward_speed.forward_increment', side_effect=steady_motion):
+            for t in (0., .05, .10, .15, .20, .25, .40):
+                for observer in (tolerant, strict):
+                    observer.observe(replace(self.pose,time=t))
+            self.assertIsNone(tolerant.speed(.40, width=.30))
+            for t in (.45, .50, .55, .60):
+                for observer in (tolerant, strict):
+                    observer.observe(replace(self.pose,time=t))
+        self.assertAlmostEqual(tolerant.speed(.60), 20.)
+        self.assertIsNone(strict.speed(.60))
+        self.assertIsNone(tolerant.speed(.72))
 
     def test_mujoco_can_tip_without_imposing_a_forward_leg_stop(self):
         source = sim.gait.plant.SOURCE
