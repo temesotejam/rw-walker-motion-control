@@ -21,6 +21,20 @@ if AVAILABLE:
 
 @unittest.skipUnless(AVAILABLE, 'simulator dependencies required')
 class ContactReplayTests(unittest.TestCase):
+    def test_quiet_support_counts_one_visit_and_uses_only_past_samples(self):
+        from support_release_work import anchors
+        t = np.arange(160)*.005
+        angle = np.full(len(t),7.9)
+        rate = np.zeros_like(t)
+        rate[70:90] = -30.
+        angle[70:90] -= np.arange(20)*.15
+        angle[90:] -= 3.
+        points = anchors(t,angle,rate,0.)
+        self.assertEqual([kind for _,kind in points],['turn','dwell','turn','dwell'])
+        for length in (10,50,80,100):
+            self.assertEqual(anchors(t[:length],angle[:length],rate[:length],0.),
+                             [(i,k) for i,k in points if i<length])
+
     @unittest.skipUnless(all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
                          'video reconstruction dependencies required')
     def test_energy_shift_only_on_return_and_with_correct_polarity(self):
