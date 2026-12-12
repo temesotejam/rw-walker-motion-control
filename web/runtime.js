@@ -110,11 +110,11 @@ function footTargetWalking(s = latest) {
   return stepEnergyWalking(s) || /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1))$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c))$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyProfile(s) {
   if (s?.walking_profile) return s.walking_profile;
-  if (/step6-(start1|timing[12]|footcal1|course1)$/.test(s?.diagnostic_build_id)) return 'step_energy_rocker_work_v5';
+  if (/step6-(start1|timing[12]|footcal1|course1|mount45c)$/.test(s?.diagnostic_build_id)) return 'step_energy_rocker_work_v5';
   if (s?.diagnostic_build_id?.endsWith('step5-start1')) return 'step_energy_support_work_v4';
   if (s?.diagnostic_build_id?.endsWith('step4-start1')) return 'step_energy_whole_body_v3';
   return s?.diagnostic_build_id?.endsWith('step3-start1') ? 'step_energy_transfer_v2' : 'step_energy_frozen_v1';

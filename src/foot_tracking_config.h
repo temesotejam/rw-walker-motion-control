@@ -69,43 +69,18 @@ static constexpr float kWhiteWeakWeightRatio = 0.1f;
 static constexpr float kWhiteWeakXStepPx = kWhiteMaxTrackStepXPx * 0.25f;
 static constexpr float kWhiteWeakYStepPx = kWhiteMaxTrackStepYPx * 0.5f;
 
-// Current calibration: five fixed-leg poses with repeat endpoint, 2026-11-01.
-// See foot_calibration_table.h. The scalar gains below are endpoint averages
-// for metadata compatibility only; the estimator uses the nonlinear table.
-// Historical fixtures preserve the old mapping for old logs.
-// Definition:
-//   foot_angle_deg = angle of the rigid foot/leg link relative to the body.
-//   Upright initial posture = 0 deg.
-//   Positive direction = the direction observed when marker X moves left.
-//
-// Seven hand-held snapshots are provisional MEKF references, with no
-// independent held-out angular validation. Actual zero is still measured
-// independently for each foot on every boot; nominal zeros center that gate.
-static constexpr float kFootAngleAZeroXPx = 203.081900000f;
-static constexpr float kFootAngleBZeroXPx = 201.656900000f;
-static constexpr float kFootAngleADegPerPx = 0.152154693f;
-static constexpr float kFootAngleBDegPerPx = 0.149505208f;
-static constexpr float kFootCalibrationBodySpanDeg = 20.626501000f;
-static constexpr float kFootCalibrationAUprightX = 203.081900000f;
-static constexpr float kFootCalibrationATiltedX = 67.519200000f;
-static constexpr float kFootCalibrationBUprightX = 201.656900000f;
-static constexpr float kFootCalibrationBTiltedX = 63.691800000f;
-
-// Current measured envelope is diagnostic only. Keep original historical bounds
-// separately for provenance; extrapolated estimates are never clipped/rejected.
-static constexpr float kFootAngleAOriginalMinCalXPx = 42.0f;
-static constexpr float kFootAngleAOriginalMaxCalXPx = 173.0f;
-static constexpr float kFootAngleBOriginalMinCalXPx = 43.5f;
-static constexpr float kFootAngleBOriginalMaxCalXPx = 177.5f;
-static constexpr float kFootObservedAMinXPx = 67.5192f;
-static constexpr float kFootObservedAMaxXPx = 203.0819f;
-static constexpr float kFootObservedBMinXPx = 63.6918f;
-static constexpr float kFootObservedBMaxXPx = 201.6569f;
-static constexpr float kFootObservedMarginPx = 0.0f;
-static constexpr float kFootAngleAMinCalXPx = 67.519200000f;
-static constexpr float kFootAngleAMaxCalXPx = 203.081900000f;
-static constexpr float kFootAngleBMinCalXPx = 63.691800000f;
-static constexpr float kFootAngleBMaxCalXPx = 201.656900000f;
+// 2026-12-12: 45 degree mount, exchanged feet below the ankles.
+// Provisional common scale from CAD and four VGA photos. 6 deg ~= 45 logical
+// pixels. Each live zero is measured at boot. Marker X decreases forward.
+static constexpr float kFootAngleAZeroXPx = 295.f;
+static constexpr float kFootAngleBZeroXPx = 295.f;
+static constexpr float kFootCalibrationBodySpanDeg = 6.f;
+static constexpr float kFootAngleADegPerPx = 6.f / 45.f;
+static constexpr float kFootAngleBDegPerPx = kFootAngleADegPerPx;
+static constexpr float kFootAngleAMinCalXPx = kFootAngleAZeroXPx - 45.f;
+static constexpr float kFootAngleAMaxCalXPx = kFootAngleAZeroXPx;
+static constexpr float kFootAngleBMinCalXPx = kFootAngleBZeroXPx - 45.f;
+static constexpr float kFootAngleBMaxCalXPx = kFootAngleBZeroXPx;
 
 // IMU diagnostics retained to validate body motion independently.
 static constexpr float kBodyTiltComplementaryTauS = 0.50f;
@@ -114,7 +89,7 @@ static constexpr float kTiltStaticAccelNormToleranceG = 0.05f;
 
 // Automatic upright zeroing.
 //
-// On the current AtomS3R-CAM mount, gravity points approximately along IMU -Z
+// After rotating into the previous IMU frame, gravity points approximately along IMU -Z
 // when the body is upright. Upright recognition is intentionally based only
 // on IMU gravity direction + stability; marker X is never used to decide
 // whether the body is upright.

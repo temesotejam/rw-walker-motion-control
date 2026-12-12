@@ -249,7 +249,7 @@ float ExperimentRunner::uprightPitchErrorDeg(const ImuReading& r) const {
 }
 bool ExperimentRunner::isUprightStableSample(const ImuReading& r) const {
   const float norm = UprightPoseGuide::accelNormG(r);
-  return isfinite(norm) && norm >= .85f && norm <= 1.15f && r.az_g < 0 &&
+  return isfinite(norm) && norm >= .85f && norm <= 1.15f && mount45::uprightSide(r.ay_g, r.az_g) &&
       uprightPitchErrorDeg(r) <= appcfg::kAutoZeroMaxPitchErrorDeg &&
       UprightPoseGuide::gyroNormDps(r) <= UprightPoseGuide::UPRIGHT_MAX_GYRO_NORM_DPS;
 }

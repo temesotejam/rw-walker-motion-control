@@ -12,7 +12,12 @@
 #include <stdarg.h>
 #if WALKING_STEP_ENERGY
 #include "roller485_manager.h"
+#include "mount45.h"
+#include "foot_observer.h"
+#include "run_control_worker.h"
 extern Roller485Manager roller;
+extern RunControlWorker run_control;
+extern FootObserver feet;
 #endif
 
 namespace RuntimeDiag {
@@ -214,6 +219,22 @@ void tick() {
       append("USBDBG,motor,io_ready=%u,requested_ma=%d,applied_ma=%d,measured_ma=%d,current_valid=%u,output=%u\n",
              motor.io_task_ready, motor.requested_current_mA, motor.applied_current_mA,
              motor.actual_current_mA, motor.current_valid, motor.output_raw);
+      // Read immutable snapshots only, never poll the IMU or camera here.
+      const auto st = run_control.snapshot();
+      const auto &att = st.mekf_attitude;
+      const auto &a = att.accel_g;
+      const auto raw = mount45::sensor(-a.x,a.y,-a.z);
+      const auto fixed=[](float x){return isfinite(x) ? int(lroundf(x)) : -99999;};
+      append("USBDBG,mount,deg=%d,ready=%u,imu=%u,stable=%u,us=%u,xyz_mg=%d/%d/%d,lean_cd=%d,roll_cd=%d\n",
+             mount45::degrees,st.ready,st.imu_ok,st.upright_stable,att.sample_us,
+             fixed(1000*raw.x),fixed(1000*raw.y),fixed(1000*raw.z),fixed(100*att.pitch_deg),
+             fixed(100*mekf6::radToDeg(mekf6::unitQuaternionRollRad(att.quaternion))));
+      const auto fs = feet.snapshot();
+      const auto &f = fs.latest;
+      append("USBDBG,foot,seq=%u,frame=%u,zero=%s,n=%u,valid=%u/%u,x100=%d/%d,deg100=%d/%d,range=%u/%u\n",
+             f.sequence,f.frame_valid,footZeroReasonName(fs.zero_reason),fs.zero_samples,
+             f.right_valid,f.left_valid,fixed(100*f.right_x),fixed(100*f.left_x),
+             fixed(100*f.right_deg),fixed(100*f.left_deg),f.right_in_range,f.left_in_range);
     }
 #endif
     append("USBDBG,wifi,recoveries=%u\n", get(wifi_recoveries));

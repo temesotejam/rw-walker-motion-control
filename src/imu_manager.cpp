@@ -1,4 +1,5 @@
 #include "imu_manager.h"
+#include "mount45.h"
 #include "runtime_diagnostics.h"
 #include <math.h>
 #include <M5Unified.h>
@@ -274,7 +275,8 @@ void ImuManager::captureSensor() {
   capture_.accel_fresh = accel_new;
   capture_.gyro_fresh = gyro_new;
   if (accel_new) {
-    capture_.ax_g = d.accel.x; capture_.ay_g = d.accel.y; capture_.az_g = d.accel.z;
+    const auto a = mount45::legacy(d.accel.x, d.accel.y, d.accel.z);
+    capture_.ax_g = a.x; capture_.ay_g = a.y; capture_.az_g = a.z;
     // Derived accel norm/angle are evaluated by the consumer, not the reader.
     capture_.accel_update_dt_us = prev_accel_update_us_ ? sample_us - prev_accel_update_us_ : 1000000UL / Config::BMI270_ACCEL_ODR_HZ;
     prev_accel_update_us_ = sample_us;
@@ -282,7 +284,9 @@ void ImuManager::captureSensor() {
     ++capture_.accel_sequence;
   }
   if (gyro_new) {
-    capture_.gx_dps = d.gyro.x; capture_.gy_dps = d.gyro.y; capture_.gz_dps = d.gyro.z;
+    // Startup bias is learned from these samples in the same frame.
+    const auto w = mount45::legacy(d.gyro.x, d.gyro.y, d.gyro.z);
+    capture_.gx_dps = w.x; capture_.gy_dps = w.y; capture_.gz_dps = w.z;
     capture_.pitch_rate_dps = Config::GYRO_PITCH_RATE_SIGN * capture_.gy_dps;
     capture_.gyro_update_dt_us = prev_gyro_update_us_ ? sample_us - prev_gyro_update_us_ : 1000000UL / Config::BMI270_GYRO_ODR_HZ;
     prev_gyro_update_us_ = sample_us;

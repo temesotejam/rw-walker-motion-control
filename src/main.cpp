@@ -130,7 +130,7 @@ static bool controlStep(void*) {
     stable = millis() - boot_ms >= 10000 && imu.acquisitionHealthy() && r.last_gyro_update_us &&
         static_cast<uint32_t>(micros() - r.last_gyro_update_us) <= 10000 &&
         isfinite(norm) && fabsf(norm - 1.0f) <= appcfg::kAutoZeroAccelNormToleranceG &&
-        r.az_g < 0.0f &&
+        mount45::uprightSide(r.ay_g, r.az_g) &&
         reference_pose_pitch_error_deg <= appcfg::kAutoZeroMaxPitchErrorDeg &&
         pose_metrics.gyro_norm_dps <= appcfg::kAutoZeroMaxGyroDps;
     if (stable != upright_stable) { ++upright_epoch; upright_since_us = stable ? esp_timer_get_time() : 0; }

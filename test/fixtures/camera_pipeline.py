@@ -481,13 +481,14 @@ static Result run(std::vector<Plan> input,bool poison_image,bool archive_full=fa
 }
 static std::vector<Plan> scenario(){
  std::vector<Plan> out(70); // >=2s even at the v22 worker cadence
+ for(auto& p:out)p.original=image(295,295);
  for(int i=0;i<8;++i){Plan p;p.before.running=p.after.running=true;p.before.state_id=p.after.state_id=3;
-  p.original=image(202-i,201-i);if(i==0){p.before.running=false;p.before.state_id=2;}
+  p.original=image(294-i,294-i);if(i==0){p.before.running=false;p.before.state_id=2;}
   out.push_back(p);}
  for(auto invalid:{Invalid::NullFrame,Invalid::Short,Invalid::NullBuffer}){
   Plan p;p.before.running=p.after.running=true;p.before.state_id=p.after.state_id=3;p.invalid=invalid;out.push_back(p);}
  for(int i=0;i<4;++i){Plan p;p.before.running=p.after.running=true;p.before.state_id=p.after.state_id=3;
-  p.original=image(195-i,194-i);out.push_back(p);}
+  p.original=image(287-i,287-i);out.push_back(p);}
  Plan stop;stop.before.state_id=5;stop.stop=true;out.push_back(stop);return out;
 }
 static void fullPipeline(){
@@ -849,18 +850,42 @@ static void lowerOverlapAdmission(){
  std::cout<<"real v26 observer: staged/missing/repeated prefix, frame reset/admission, owned features, all-row copy skip/fallback, no speculative state commits PASS\n";
 #endif
 }
-static void rightLocalCalibration() {
+#include "mount45.h"
+static void mountCalibration() {
     using namespace foot_calibration;
-    float gain=0;
-    assert(fabs(relativeAngle(true,180.61f,214.77f)-5.f)<.0001f);
-    assert(fabs(relativeAngle(true,197.69f,214.77f,&gain)-2.5f)<.0001f);
-    assert(fabs(gain-5.f/34.16f)<.0001f);
-    assert(relativeAngle(true,213.29f,213.29f)==0.f);
-    assert(fabs(relativeAngle(true,179.f,178.f)-(angleAt(right,179.f)-angleAt(right,178.f)))<.0001f);
-    assert(fabs(relativeAngle(true,217.f,218.f)-(angleAt(right,217.f)-angleAt(right,218.f)))<.0001f);
-    assert(relativeAngle(false,182.f,216.f)==angleAt(left,182.f)-angleAt(left,216.f));
+    for(bool a:{false,true}) {
+        float gain=0;
+        const float zero=a?appcfg::kFootAngleAZeroXPx:appcfg::kFootAngleBZeroXPx;
+        assert(fabs(relativeAngle(a,zero-45,zero)-6.f)<.0001f);
+        assert(fabs(relativeAngle(a,zero-22.5f,zero,&gain)-3.f)<.0001f);
+        assert(fabs(gain-6.f/45.f)<.0001f);
+        assert(relativeAngle(a,zero,zero)==0.f);
+        assert(fabs(relativeAngle(a,zero+6,zero)+.8f)<.0001f);
+        assert(foot_control_range::assess(zero-45.f,a).measured);
+        assert(!foot_control_range::assess(202.f,a).accepted);
+    }
+    using namespace mount45;
+    // Both feet aligned and upright on the real 45 degree plate (USB, mg).
+    // A sign error can pass synthetic round trips but puts gravity along Y.
+    const auto upright=legacy(.059f,.700f,-.722f);
+    assert(fabs(upright.y)<.04f && upright.z<-.98f && upright.z>-1.05f);
+    assert(uprightSide(upright.y,upright.z));
+    const auto flat=legacy(.028f,-.732f,-.700f);
+    assert(!uprightSide(flat.y,flat.z));
+    assert(!uprightSide(1.f,-.015f) && !uprightSide(-1.f,-.015f));
+    assert(!uprightSide(0.f,1.f) && !uprightSide(.7f,-.7f));
+    assert(uprightSide(-.2f,-.98f) && uprightSide(.2f,-.98f));
+    const auto gravity=legacy(0,s,-c);
+    assert(fabs(gravity.y)<.00001 && fabs(gravity.z+1)<.00001);
+    const auto spin=legacy(0,30*s,-30*c);
+    assert(fabs(spin.y)<.0001 && fabs(spin.z+30)<.0001);
+    const auto wobble=legacy(0,60*c,60*s);
+    assert(fabs(wobble.y-60)<.0001 && fabs(wobble.z)<.0001);
+    const auto actual=sensor(1.1f,-2.4f,3.8f);
+    const auto v=legacy(actual.x,actual.y,actual.z);
+    assert(fabs(v.x-1.1)<.0001 && fabs(v.y+2.4)<.0001 && fabs(v.z-3.8)<.0001);
 }
-int main(){rightLocalCalibration();fullPipeline();edgeCases();sealedTransferPause();manualOneShot();idleReceipt();overlapAdmission();nativeGeometryAdmission();nativePreviewCadence();lowerOverlapAdmission();}
+int main(){mountCalibration();fullPipeline();edgeCases();sealedTransferPause();manualOneShot();idleReceipt();overlapAdmission();nativeGeometryAdmission();nativePreviewCadence();lowerOverlapAdmission();}
 ''')
 
 

@@ -1,6 +1,7 @@
 #include "compact_json_table.h"
 #include "control_trials/gyro_steering.h"
 #include "psram_logger.h"
+#include "mount45.h"
 #include "periodic_foot_stream.h"
 #include "control_trials/work_probes.h"
 #include "imu_manager.h"
@@ -523,6 +524,8 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   json += "\"firmware_revision\":\"" RUNTIME_VERSION "\",";
 #if defined(FOOT_EARLY_TRIAL) && FOOT_EARLY_TRIAL
   json += "\"diagnostic_build_id\":\"" RUNTIME_DIAGNOSTIC_BUILD_ID "\",";
+  json += "\"imu_mount\":{\"x_deg\":" + String(mount45::degrees) +
+      ",\"imu_and_bias_axes\":\"previous_mount_before_mekf\",\"sensor_reconstruction\":\"Rx(+x_deg)*logged\"},";
   if (!continuous_step) {
 #if defined(SWAY_BALANCE_TRIAL) && SWAY_BALANCE_TRIAL
   json += "\"sway_balance_trial\":{\"policy\":\"target8;fresh_paired_positive_peak_ge6p5_negative_le4p5_gap_ge2;positive_ordinary_proposal_cap_reduced_up_to5ms;floor20ms;existing_guards;no_rescue_or_early_change\",\"physical_response_identified\":false},";

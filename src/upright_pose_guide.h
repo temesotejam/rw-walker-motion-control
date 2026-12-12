@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <math.h>
 
+#include "mount45.h"
 #include "imu_manager.h"
 #include "foot_tracking_config.h"
 
@@ -92,8 +93,8 @@ inline bool isUprightStableSample(const ImuReading& r) {
       a_norm > UPRIGHT_MAX_ACCEL_NORM_G) {
     return false;
   }
-  // Refuse an inverted pose; allow a stable nonzero fore/aft roll offset.
-  if (!(r.az_g < 0.0f) || pitchErrorDeg(r, a_norm) > appcfg::kAutoZeroMaxPitchErrorDeg) return false;
+  // Reject a lying or inverted pose while retaining moderate fore/aft offsets.
+  if (!mount45::uprightSide(r.ay_g, r.az_g) || pitchErrorDeg(r, a_norm) > appcfg::kAutoZeroMaxPitchErrorDeg) return false;
   return gyroNormDps(r) <= UPRIGHT_MAX_GYRO_NORM_DPS;
 }
 

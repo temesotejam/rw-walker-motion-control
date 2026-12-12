@@ -8,45 +8,23 @@
 namespace foot_calibration {
 struct Point { float x; float angle; };
 static constexpr Point right[] = {
-  {67.5192000f, 20.6265010f},
-  {111.0505000f, 14.1099580f},
-  {152.5749000f, 8.3712810f},
-  {182.4695000f, 3.6884650f},
-  {203.0819000f, 0.0000000f},
+    {appcfg::kFootAngleAMinCalXPx,appcfg::kFootCalibrationBodySpanDeg},
+    {appcfg::kFootAngleAMaxCalXPx,0.f}
 };
 static constexpr Point left[] = {
-  {63.6918000f, 20.6265010f},
-  {102.7030000f, 14.1099580f},
-  {144.3562000f, 8.3712810f},
-  {173.8169000f, 3.6884650f},
-  {201.6569000f, 0.0000000f},
+    {appcfg::kFootAngleBMinCalXPx,appcfg::kFootCalibrationBodySpanDeg},
+    {appcfg::kFootAngleBMaxCalXPx,0.f}
 };
-static constexpr size_t count = 5;
-// Keep the original November table for measured-support and admission diagnostics.
-// Within the December right-foot working range the aligned CAD projects five
-// degrees onto 34.16 pixels. Continue the old slopes at both ends, without clipping.
-constexpr float rightLocalLowX = 180.61f, rightLocalHighX = 214.77f;
-constexpr float rightLocalLowDeg = right[2].angle + (rightLocalLowX-right[2].x) *
-    (right[3].angle-right[2].angle)/(right[3].x-right[2].x);
-constexpr float rightEndSlope = (right[4].angle-right[3].angle)/(right[4].x-right[3].x);
-static constexpr Point rightOperating[] = {
-    right[0], right[1], right[2], {rightLocalLowX,rightLocalLowDeg},
-    {rightLocalHighX,rightLocalLowDeg-5.f},
-    {rightLocalHighX+1.f,rightLocalLowDeg-5.f+rightEndSlope}
-};
-constexpr size_t rightOperatingCount = sizeof(rightOperating)/sizeof(rightOperating[0]);
-// Interpolate inside measured support; use the nearest end segment outside.
-inline float angleAt(const Point* p, float x, float* gain = nullptr, size_t n = count) {
-  size_t i = 0;
-  while (i + 2 < n && x > p[i+1].x) ++i;
-  const float slope = (p[i+1].angle-p[i].angle)/(p[i+1].x-p[i].x);
-  if (gain) *gain = -slope;
-  return p[i].angle + slope*(x-p[i].x);
+constexpr size_t count = 2;
+inline float angleAt(const Point* p, float x, float* gain = nullptr) {
+    const float k = p[0].angle/(p[1].x-p[0].x);
+    if (gain) *gain=k;
+    return (p[1].x-x)*k;
 }
 inline float relativeAngle(bool isRight, float x, float zeroX, float* gain=nullptr) {
-    const Point* curve=isRight ? rightOperating : left;
-    const size_t n=isRight ? rightOperatingCount : count;
-    return angleAt(curve,x,gain,n)-angleAt(curve,zeroX,nullptr,n);
+    const float k = isRight ? appcfg::kFootAngleADegPerPx : appcfg::kFootAngleBDegPerPx;
+    if (gain) *gain=k;
+    return (zeroX-x)*k;
 }
 } // namespace foot_calibration
 
