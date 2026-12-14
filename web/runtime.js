@@ -110,15 +110,23 @@ function footTargetWalking(s = latest) {
   return stepEnergyWalking(s) || /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c|grid45[a-m]))$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c|grid45[a-m])|step7-(?:black|gyro)45a)$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyProfile(s) {
+  if (/step7-black45a$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v2';
+  if (/step7-gyro45a$/.test(s?.diagnostic_build_id)) return 'step_energy_rocker_work_v6';
   if (/step6-grid45[a-m]$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v1';
   if (s?.walking_profile) return s.walking_profile;
   if (/step6-(start1|timing[12]|footcal1|course1|mount45c)$/.test(s?.diagnostic_build_id)) return 'step_energy_rocker_work_v5';
   if (s?.diagnostic_build_id?.endsWith('step5-start1')) return 'step_energy_support_work_v4';
   if (s?.diagnostic_build_id?.endsWith('step4-start1')) return 'step_energy_whole_body_v3';
   return s?.diagnostic_build_id?.endsWith('step3-start1') ? 'step_energy_transfer_v2' : 'step_energy_frozen_v1';
+}
+function stepGoalText(s = latest) {
+  const profile = stepEnergyProfile(s);
+  return profile === 'step_energy_frozen_v1' || profile === 'step_energy_transfer_v2'
+    ? '足の前後差の目標8 mm'
+    : '遊脚の振り出し基準3.9 mm（足角から換算）';
 }
 function pitchWalking(s = latest) {
   return s?.diagnostic_build_id === 'walking-support-transfer-v39-walk8-phase6-start1';
@@ -259,7 +267,7 @@ function renderOffline() {
   $('state').textContent = 'Web休止中';
   $('run-target').textContent = requestedTargetDeg === null
     ? '目標角度はWeb復帰後に確認します。'
-    : walking && stepEnergyWalking() ? 'ピッチ歩行 · 足の前後差の目標8 mm'
+    : walking && stepEnergyWalking() ? 'ピッチ歩行 · ' + stepGoalText()
     : walking && pitchWalking() ? 'ピッチ歩行 · 胴体の目標振幅は最大5.5°'
     : walking ? `目標角度：±${requestedTargetDeg}°` : `目標角度：${requestedTargetDeg}°（ZEROクロスで入力時間を計算）`;
   $('run-percent').textContent = requestedInputPercent === null
@@ -392,13 +400,15 @@ function render(s) {
   renderGaitTurn(s.gait_turn);
   if (singleWalkingBuild(s)) {
     $('work-title').textContent = '歩行のエネルギー制御';
-    $('work-description').textContent = stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_grid_v1'
+    $('work-description').textContent = stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_grid_v2'
+      ? '白い紙の幅4 mmの黒帯を両足の中央に通し、帯に沿って置いてください。中央へ戻るときに不足する仕事を補い、撮影時の姿勢から黒帯の向きと位置を求めて進路を補正します。見失った間はジャイロを使います。'
+      : stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_grid_v1'
       ? /grid45m$/.test(s.diagnostic_build_id)
         ? '黒帯追従試験。白い紙の幅4 mmの黒帯を両足の中央に通し、帯に沿って置いてください。見失った間はジャイロで歩行を続けます。'
         : '方眼追従試験。白い実線を両足の中央に合わせ、線に沿って置いてください。線を見失ってもジャイロで歩行を続けます。' +
         (/grid45[kl]$/.test(s.diagnostic_build_id) ? '足角度を優先し、線の位置が不明なときは向きだけを使います。' :
          /grid45j$/.test(s.diagnostic_build_id) ? '歩行はgrid45iと同じ制御です。新しい方眼補正は比較用に記録するだけです。' : '')
-      : stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_rocker_work_v5'
+      : stepEnergyWalking(s) && ['step_energy_rocker_work_v5','step_energy_rocker_work_v6'].includes(stepEnergyProfile(s))
       ? '左右5°の機械ストッパーで両足をそろえて開始します。足の振り出しに必要な仕事を調節し、胴体の揺れが速すぎるときは制動します。'
       : stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_support_work_v4'
       ? '足を前後にそろえて開始します。前振れは機械ストッパーで制限します。胴体の揺れと両足の動きで、次の支持足へ体重を移す仕事を調節します。'
@@ -694,11 +704,14 @@ async function poll() {
   finally { setTimeout(poll, statusPollDelayMs()); }
 }
 function renderWalkingProfile(profile) {
-  if (profile === 'step_energy_rocker_work_v5' || profile === 'step_energy_grid_v1') {
+  const gridEnergy = profile === 'step_energy_grid_v1' || profile === 'step_energy_grid_v2';
+  if (profile === 'step_energy_rocker_work_v5' || profile === 'step_energy_rocker_work_v6' || gridEnergy) {
     $('run-target').textContent = '遊脚の振り出し基準3.9 mm（機上の足角から換算）';
     $('run-model').textContent = '揺れのエネルギー不足に応じて加勢し、運動エネルギーが過大なら角速度に逆らう向きに通電します。';
+    if (profile === 'step_energy_grid_v2' || profile === 'step_energy_rocker_work_v6')
+      $('run-model').textContent = '中央へ戻るときに不足する仕事を補い、外へ傾くときは後傾の予測に応じて加勢を弱めます。振れ過ぎには制動をかけます。';
     $('run-percent').textContent = '左右の折り返しで得た方位の平均を使って揺れの中心を調節します。';
-    if (profile === 'step_energy_grid_v1') $('run-percent').textContent = /grid45m$/.test(latest?.diagnostic_build_id)
+    if (gridEnergy) $('run-percent').textContent = profile === 'step_energy_grid_v2' || /grid45m$/.test(latest?.diagnostic_build_id)
       ? '黒帯の向きと中心位置で目標方位を補正します。追跡が途切れても歩行は続きます。'
       : '方眼追従試験。開始時に選んだ白線の位置で目標方位を補正します。追跡が途切れても歩行は続きます。';
     $('run-adaptation').textContent = '左右それぞれの足で直前の振り出し量と基準との差を、次の一歩の仕事に反映します。';
@@ -810,7 +823,7 @@ async function startOfflineRun(isBatchPackage = false, forcedModel = null, workT
   const reverseStart = workPackage && target === 8 && selectableStartDirection() && $('start-direction').value === 'reverse';
   const startPath = reverseStart ? '/start-energy-control-autonomous/reverse' : '/start-energy-control-autonomous';
   const startDirectionText = workPackage && target === 8 && selectableStartDirection() ? (reverseStart ? '逆始動' : '通常始動') : '';
-  const runSettings = workPackage && target === 8 && stepEnergyWalking() ? '足の前後差の目標8 mm' : `目標${target}°・${inputCurrentMa} mA`;
+  const runSettings = workPackage && target === 8 && stepEnergyWalking() ? stepGoalText() : `目標${target}°・${inputCurrentMa} mA`;
   commandInFlight = true; setOffline(latest?.foot_periodic ? 0 : (batchPackage || workPackage ? 50000 : 30000)); $('message').textContent = `${runLabel}（${runSettings}）の開始要求を送信中…`;
   try {
     await request(`${startPath}?target_deg=${target}&input_peak_percent=${inputPercent}&input_current_mA=${inputCurrentMa}&brake_max_ms=${brakeMaxMs}&peak_adaptation=${adaptationValue}&energy_model=${energyModel}`, {method:'POST', kind:'text'});

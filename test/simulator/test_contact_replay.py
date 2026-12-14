@@ -86,7 +86,7 @@ int main() {
         angle-=speed*kRad*kDt;
         Sensors s{unsigned(tick),tick*5000,angle,-speed*kRad,0.,500.,0.,0.};
         auto d=p.step(s,whole_body::Motion{},tick*5000);
-        if (tick==215 || tick==223 || tick==230) std::printf("%.8f\n",d.output_ma);
+        if (tick==215 || tick==223 || tick==225 || tick==230) std::printf("%.8f\n",d.output_ma);
     }
 }
 '''
@@ -103,8 +103,11 @@ int main() {
             candidate = outputs(Path(tmp)/'candidate',response_policy(header,'response_predict'))
         self.assertTrue(all(x < 0 for x in baseline))
         self.assertAlmostEqual(candidate[0],baseline[0])
-        self.assertAlmostEqual(candidate[1],.5*baseline[1],places=4)
-        self.assertAlmostEqual(candidate[2],baseline[2])
+        # At tick 223 the three-sample mean is 44 deg/s, still below the
+        # surplus threshold. At 225 all three samples are 48 deg/s.
+        self.assertAlmostEqual(candidate[1],baseline[1])
+        self.assertAlmostEqual(candidate[2],.5*baseline[2],places=4)
+        self.assertAlmostEqual(candidate[3],baseline[3])
 
     def test_quiet_support_counts_one_visit_and_uses_only_past_samples(self):
         from support_release_work import anchors

@@ -68,7 +68,7 @@ inline Row encode(const step_energy::Sensors& s, const step_energy::Decision& d,
           float(d.elapsed_s),float(d.foot_goal_mm),float(d.excursion_mm),float(d.target_mj),float(d.energy_mj),
           float(d.loss_mj),float(d.correction_mj),float(d.foot_ahead_mm),
 #if GRID_LINE_TRIAL
-          d.grid_target_rad, // unused yaw_mj slot in v5, tagged by step_energy_grid_v1
+          d.grid_target_rad, // unused yaw_mj slot in v5, tagged by the grid policy ID
 #else
           float(d.yaw_mj),
 #endif

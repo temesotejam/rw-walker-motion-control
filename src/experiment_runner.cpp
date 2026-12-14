@@ -10037,7 +10037,7 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
   if (stepEnergyWalking()) {
     json += ",\"walking_energy\":{\"revision\":\"";
     json += step_energy::kPolicyId;
-    json += "\",\"control_math_revision\":25,"
+    json += "\",\"control_math_revision\":26,"
             "\"target_foot_excursion_mm\":3.9,\"nominal_amplitude_deg\":[4,12],\"full_imbalance_amplitudes_deg\":[7,13],"
             "\"foot_window\":\"IMU_lean_at_exposure_over_2deg_three_frames_both_sides\",\"decision_period_us\":5000,"
             "\"work_axis\":\"5deg_toward_logged_support_after_current_limit_before_rpm_taper\","
@@ -10046,6 +10046,11 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
             "\"pitch_ahead_positive\":\"forward\",\"hip_speed_role\":\"recorded_observer\","
             "\"event_base_mask\":7,\"event_codes\":[\"hold\",\"roll_reversal\",\"unused\",\"unused\",\"missed_transfer\"],"
             "\"recovery_flags\":{\"wheel_reserve\":8,\"return_work\":16,\"return_left\":32},"
+            "\"return_floor_flag\":64,\"return_floor_stage\":\"before_current_and_rpm_limits\","
+            "\"return_window_deg\":8,\"return_kinetic_deg_s\":40,\"turn_reserve_rpm\":200,\"nominal_loss_mj\":0.50,"
+            "\"initial_roll_limit_deg\":4,\"roll_rate_mean_ticks\":3,\"overspeed_source\":\"raw\","
+            "\"outward_energy_deg\":13,\"pitch_reference_arm_mm\":9.816,\"pitch_height_mm\":107.45,"
+            "\"pitch_role\":\"rear_work_margin\",\"timing_probe_active\":false,"
             "\"current_limit_mA\":800,\"rpm_taper_start\":455,\"rpm_taper_end\":550}";
     return;
   }

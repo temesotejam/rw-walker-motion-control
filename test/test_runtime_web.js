@@ -375,6 +375,17 @@ vm.runInContext(code,context);
     assert.strictEqual(element('work-description').textContent.includes('比較用に記録'),suffix==='grid45j');
     assert.match(element('run-percent').textContent,/追跡が途切れても歩行は続きます/);
   }
+  gate.diagnostic_build_id='walking-support-transfer-v39-walk8-step7-black45a';
+  vm.runInContext('adoptStatus(gate);render(gate);renderWalkingProfile(stepEnergyProfile(gate))',context);
+  assert.strictEqual(vm.runInContext('stepEnergyProfile(gate)',context), 'step_energy_grid_v2');
+  assert.match(vm.runInContext('stepGoalText()',context),/3\.9 mm/);
+  assert.match(element('run-model').textContent,/中央へ戻る.*後傾.*制動/);
+  assert.match(vm.runInContext("stepGoalText({diagnostic_build_id:'walking-support-transfer-v39-walk8-step3-start1'})",context),/目標8 mm/);
+  assert.strictEqual(element('walking-start-direction').hidden,false);
+  assert.match(element('work-description').textContent,/幅4 mmの黒帯.*中央へ戻る.*撮影時の姿勢.*進路を補正/);
+  assert.match(element('run-percent').textContent,/黒帯の向きと中心位置/);
+  assert.match(element('run-percent').textContent,/追跡が途切れても歩行は続きます/);
+  assert.match(element('run-brake').textContent,/580 mA/);
   gate.diagnostic_build_id='walking-support-transfer-v39-walk8-phase6-start1';
   vm.runInContext('adoptStatus(gate);render(gate)',context);
   assert.strictEqual(element('walking-start-direction').hidden,false);

@@ -243,10 +243,11 @@ void tick() {
       append("USBDBG,board,id=%u,imu_xy_swap=0,auto_would_swap=%u\n",unsigned(board),
              unsigned(board==m5::board_t::board_M5AtomS3R || board==m5::board_t::board_M5AtomS3RCam ||
                       board==m5::board_t::board_M5AtomS3RExt));
-      append("USBDBG,grid,frames=%u,found=%u,feet=%u,copy_sum=%u,time_sum=%u,ready_sum=%u,y100=%d,period100=%d,mask=%u,frame_us=%u,staged=%u,long_gaps=%u,max_gap_us=%u,stale=%u\n",
+      append("USBDBG,grid,frames=%u,found=%u,feet=%u,copy_sum=%u,time_sum=%u,ready_sum=%u,y100=%d,period100=%d,mask=%u,frame_us=%u,staged=%u,long_gaps=%u,max_gap_us=%u,stale=%u,slope10000=%d,band_frame_us=%u\n",
              fs.grid_frames,fs.grid_found,fs.grid_feet,fs.grid_copy_sum,fs.grid_time_sum,fs.grid_ready_sum,
              fixed(100*fs.grid.view.y),fixed(100*fs.grid.view.period),unsigned(fs.grid.view.mask),
-             uint32_t(f.frame_us),fs.grid_staged,fs.grid_long_gaps,fs.grid_max_gap_us,fs.grid_stale_gaps);
+             uint32_t(f.frame_us),fs.grid_staged,fs.grid_long_gaps,fs.grid_max_gap_us,fs.grid_stale_gaps,
+             fixed(10000*fs.grid.view.slope),uint32_t(fs.grid.frame_us));
 #endif
     }
 #endif

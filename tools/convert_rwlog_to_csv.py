@@ -52,7 +52,10 @@ WHOLE_BODY_POLICY = 'step_energy_whole_body_v3'
 SUPPORT_WORK_POLICY = 'step_energy_support_work_v4'
 ROCKER_WORK_POLICY = 'step_energy_rocker_work_v5'
 GRID_POLICY = 'step_energy_grid_v1'
-WHOLE_BODY_POLICIES = (WHOLE_BODY_POLICY, SUPPORT_WORK_POLICY, ROCKER_WORK_POLICY, GRID_POLICY)
+GRID_WORK_POLICY = 'step_energy_grid_v2'
+GYRO_WORK_POLICY = 'step_energy_rocker_work_v6'
+GRID_POLICIES = (GRID_POLICY, GRID_WORK_POLICY)
+WHOLE_BODY_POLICIES = (WHOLE_BODY_POLICY, SUPPORT_WORK_POLICY, ROCKER_WORK_POLICY, GYRO_WORK_POLICY, *GRID_POLICIES)
 STEP_ENERGY_POLICIES = (STEP_ENERGY_POLICY, STEP_ENERGY_TRANSFER, *WHOLE_BODY_POLICIES)
 STEP_ENERGY_DECISION = struct.Struct('<6d14fIIiIIIIIhhHbb')
 WHOLE_BODY_DECISION = struct.Struct(STEP_ENERGY_DECISION.format+'4f')
@@ -80,7 +83,10 @@ STEP_ENERGY_WRITE_FIELDS = ('sequence', 'boot_us', 'current_ma', 'ok', 'kind')
 
 def step_energy_layout(block):
     if isinstance(block,dict):
-        if block.get('policy')==GRID_POLICY and block.get('revision') in (2,3):
+        if block.get('policy') in GRID_POLICIES:
+            allowed = (2,3) if block['policy']==GRID_POLICY else (3,)
+            if block.get('revision') not in allowed:
+                return None
             grid_fields=tuple('grid_target_rad' if f=='yaw_mj' else f for f in WHOLE_BODY_FIELDS)
             if block['revision']==3:
                 return GRID_SHADOW_DECISION, grid_fields+GRID_SHADOW_FIELDS

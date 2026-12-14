@@ -91,13 +91,17 @@ class Observer {
 
 public:
 #if GRID_LINE_TRIAL
-    float yawRightAt(int32_t us, float* roll=nullptr) const {
+    // The floor needs the absolute forward pitch at exposure. Body energy
+    // and foot motion keep their existing launch-relative pitch reference.
+    float yawRightAt(int32_t us, float* roll=nullptr, float* pitchForward=nullptr) const {
         if (roll) *roll=NAN;
+        if (pitchForward) *pitchForward=NAN;
         for (unsigned i=1; i<=count_; ++i) {
             const auto& p=history_[(next_+historySize-i)%historySize];
             if (p.us>us) continue;
             if (us-p.us>10000) return NAN;
             if (roll) *roll=p.roll;
+            if (pitchForward) *pitchForward=p.pitch+pitchZero_;
             return -p.yaw_left;
         }
         return NAN;

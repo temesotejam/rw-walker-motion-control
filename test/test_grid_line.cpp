@@ -205,7 +205,7 @@ void walkingPriority() {
         const auto actual=detector.measure(estimate);
         if (actual.valid()) {
             ++seen;
-            wrong+=std::fabs(grid_study::floorDirection(actual,tilt*rad)-psi*rad)>3*rad;
+            wrong+=std::fabs(grid_study::projectFloor(actual,tilt*rad,0.f).direction-psi*rad)>3*rad;
         }
         sample(p*1.25f,psi*rad,tilt*rad,p*.75f,true,false,true);
         detector.capture(raw,-2);
@@ -473,6 +473,53 @@ void compareGuidance() {
     assert(total==3276 && identified>500 && bearing>1400 && !wrong);
 }
 
+// Independent check: start with two points in the world. Move them into
+// the camera coordinate system and only then form an image observation.
+void floorPose() {
+    using namespace grid_study;
+    using View=grid_line::View;
+    int seen=0;
+    float worst=0, withoutPitch=0;
+    for (int rd : {-12,-6,0,6,12}) for (int pd : {-6,-3,0,3,6})
+    for (int yd : {-10,-5,0,5,10}) for (float X : {-10.f,0.f,10.f}) {
+        const double r=rd*rad, p=pd*rad, h=yd*rad;
+        struct Pixel { double x,y; };
+        auto image=[&](double forward) {
+            double x=X*std::cos(h)-forward*std::sin(h);
+            double y=X*std::sin(h)+forward*std::cos(h);
+            double z=x*std::sin(r)-82.90911;
+            double right=x*std::cos(r)+1.9;
+            double front=y*std::cos(p)-z*std::sin(p)+16.5;
+            double up=y*std::sin(p)+z*std::cos(p)-(89.-82.90911);
+            return Pixel{159.5-425.*(front+up)/(front-up),
+                         119.5-425.*std::sqrt(2.)*right/(front-up)};
+        };
+        const auto a=image(55.), b=image(115.);
+        const auto m=(b.y-a.y)/(b.x-a.x);
+        View v{float(a.y+m*(128.-a.x)),float(m),13.f,View::Black};
+        if (v.y<13.f || v.y>226.f) continue;
+        const auto line=projectFloor(v,r,p);
+        assert(std::isfinite(line.direction) && std::fabs(line.direction-h)<1.e-5);
+        auto error=[&](FloorLine l) {
+            return float(std::fabs(l.right*std::cos(h)+l.forward*std::sin(h)-X));
+        };
+        worst=std::fmax(worst,error(line));
+        withoutPitch=std::fmax(withoutPitch,error(projectFloor(v,r,0)));
+        ++seen;
+    }
+    assert(seen>=300 && worst<.0001f && withoutPitch>1.f);
+    std::printf("Ideal floor: %d views, max mm without/with pitch %.3f/%.6f\n",seen,withoutPitch,worst);
+    // The youngest pose before exposure wins, even at a non-zero start pitch.
+    whole_body::Observer history;
+    history.reset(.04f,0,0);
+    history.attitude(5000,.1f,0,-.08f,-.03f);
+    history.attitude(10000,-.2f,0,.02f,.07f);
+    float r,p;
+    assert(history.yawRightAt(9100,&r,&p)==.08f && r==.1f && std::fabs(p+.03f)<1.e-6);
+    assert(std::isnan(history.yawRightAt(20001,&r,&p)) && std::isnan(p) && std::isnan(r));
+    grid_study::Guide guide;
+    assert(guide.observe(30000,{113.f,0.f,13.f,View::Black},0,0,NAN)==NoAttitude);
+}
 void energy() {
     whole_body::Observer history;
     history.reset(0,0,0);
@@ -501,7 +548,7 @@ void energy() {
 }
 }
 int main() {
-    blackBandStudy();
+    blackBandStudy(); floorPose();
     tracking(); staging(); walkingPriority(); sparse(); expiry(); recovery(); projectedGaps(); energy();
     compareGuidance(); randomGuidance();
     std::puts("grid and staged rows checks passed");

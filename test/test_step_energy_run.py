@@ -289,7 +289,8 @@ void foot_balance_and_surplus_work() {
         auto target = [](double deg) { return 500.*kOrbitStiffness*(deg*kRad)*(deg*kRad); };
         auto strong=advance(200,sign*.12,0.,true);
         assert(strong.swing_side==sign && near(strong.target_mj,target(7.)));
-        auto weak=advance(201,sign*.12,-sign*.3,false);
+        assert(advance(201,sign*.12,-sign*.3,false).swing_side==sign);
+        auto weak=advance(202,sign*.12,-sign*.3,false);
         assert(weak.swing_side==-sign && near(weak.target_mj,target(13.)));
         auto stale=advance(216,sign*.12,0.,false);
         assert(stale.valid && near(stale.target_mj,target(12.)));
@@ -308,6 +309,89 @@ void foot_balance_and_surplus_work() {
             assert(limited.valid && limited.rpm_limited && limited.requested_ma*speed<0. && limited.output_ma==0.);
             s.encoder_rpm=0.;
         }
+    }
+}
+void return_work_and_lean_reference() {
+    using namespace step_energy;
+    for (int sign : {-1,1}) {
+        // With zero lean and enough rear margin the energy is purely kinetic
+        // above 40 deg/s. Use the actual three slots, never three stale values.
+        Policy filtered; filtered.reset(sign);
+        auto rate=[&](unsigned tick,double dps) {
+            Sensors s{tick,int32_t(tick*5000),0.,sign*dps*kRad,0.,0.,0.,0.};
+            return filtered.step(s,{NAN,0.f},tick*5000);
+        };
+        auto kinetic=[](double dps){return 500.*kInertia*kRad*kRad*dps*dps;};
+        assert(rate(0,0.).valid);
+        assert(near(rate(180,64.).energy_mj,kinetic(64.)));
+        assert(near(rate(181,41.).energy_mj,kinetic(41.)));
+        assert(near(rate(182,60.).energy_mj,kinetic(55.)));
+        assert(!rate(182,-70.).valid);
+        // A sudden fast reversal must brake immediately despite the average.
+        auto brake=rate(183,-90.);
+        assert(brake.output_ma*sign>0. && !(brake.event&ReturnFloor));
+        assert(near(rate(185,44.).energy_mj,kinetic(44.)));
+        assert(near(rate(186,47.).energy_mj,kinetic(47.)));
+        assert(near(rate(187,59.).energy_mj,kinetic(50.)));
+        // At equal lean, speed and wheel state, a rearward body prediction
+        // cuts the outward allowance. At zero pitch the budget permits work.
+        auto outward=[&](double next) {
+            Policy p; p.reset(sign);
+            assert(p.step({0,0,0.,0.,0.,0.,0.,0.},{NAN,0.f},0).valid);
+            Sensors s{180,900000,sign*7.*kRad,sign*48.*kRad,0.,0.,0.,0.};
+            return p.step(s,{NAN,float(next)},900000);
+        };
+        const auto flat=outward(0.), lean_back=outward(-.060);
+        assert(flat.output_ma*sign>0. && lean_back.output_ma*sign<0.);
+        assert(!(lean_back.event&ReturnFloor) && lean_back.work_mj>0.);
+        const double fraction=(9.816+107.45*double(-.060f))/9.816;
+        const double room_mj=500.*kOrbitStiffness*kRad*kRad*(169.*fraction-49.)-kinetic(48.);
+        assert(near(sign*lean_back.raw_ma,room_mj*.001*kMaxMa/(kWorkAngle*kMaxTorqueNm)));
+        // At rest the requested start direction must survive mounting bias.
+        // A stale observation must not set the working reference.
+        for (int tenth=-60; tenth<=60; ++tenth) {
+            Policy p; p.reset(sign);
+            Sensors s{0,-1,-sign*.09,0.,0.,0.,0.,0.};
+            assert(!p.step(s,{},0).valid);
+            s.tick=51; s.capture_us=250000; s.angle_rad=.1*tenth*kRad;
+            const auto a=p.step(s,{NAN,0.f},255000);
+            assert(a.valid && a.output_ma*sign>0. && std::abs(a.output_ma)<=580.);
+            assert(!(a.event&ReturnFloor));
+        }
+        // A 30 deg/s inward movement still needs work. No timing probe
+        // or reserve current is allowed to masquerade as this correction.
+        auto inward=[&](double angle,double rate,double rpm,float pitch,unsigned tick) {
+            Policy p; p.reset(sign);
+            assert(p.step({0,0,0.,0.,0.,0.,0.,0.},{NAN,0.f},0).valid);
+            Sensors s{tick,int32_t(tick*5000),-sign*angle*kRad,sign*rate*kRad,0.,sign*rpm,0.,0.};
+            return p.step(s,{NAN,pitch},tick*5000);
+        };
+        const auto a=inward(6.,30.,-516.,0.f,180);
+        const auto turn=inward(6.,0.,-201.,0.f,180);
+        assert((turn.event&ReturnFloor) && sign*turn.output_ma>0. && turn.work_mj>0.);
+        for (const auto& no : {inward(6.,0.,-200.,0.f,180), inward(6.,0.,-201.,0.f,179),
+                               inward(6.,-8.,-201.,0.f,180), inward(6.,0.,-201.,-.11f,180)})
+            assert(no.valid && !(no.event&ReturnFloor));
+        assert(a.valid && a.work_mj>0. && (a.event&ReturnFloor));
+        assert(a.output_ma*sign>0. && !(a.event&(WheelReserve|ReturnWork)));
+        const double gap=500.*kInertia*kRad*kRad*(40.*40.-30.*30.);
+        const double budget=1000.*2.8e-5*kPi/30.*30.*kRad*(550.+516.);
+        const double lower=std::fmin(a.work_mj,bound(budget,gap,gap+a.loss_mj));
+        assert(near(sign*a.raw_ma,lower*.001*kMaxMa/(kWorkAngle*kMaxTorqueNm)));
+        // At 7.5 degrees the existing command in one direction is already
+        // stronger. It must survive the lower bound, without a false event.
+        const auto early=inward(7.5,30.,-516.,0.f,180);
+        assert(sign*early.raw_ma>=sign*a.raw_ma && bool(early.event&ReturnFloor)==(sign>0));
+        for (const auto& x : {inward(8.1,30.,-516.,0.f,180),inward(7.5,30.,-516.,0.f,179),
+                             inward(7.5,30.,-516.,NAN,180),inward(7.5,30.,-516.,-.11f,180),
+                             inward(7.5,-30.,-516.,0.f,180),inward(-1.,30.,-516.,0.f,180)})
+            assert(x.valid && !(x.event&ReturnFloor));
+        const auto limited=inward(7.5,30.,550.,0.f,180);
+        assert(limited.rpm_limited && limited.requested_ma*sign>0. && limited.output_ma==0.);
+        const auto fast=inward(7.5,85.,0.,0.f,180);
+        assert(fast.output_ma*sign<0. && !(fast.event&ReturnFloor));
+        const auto excess=inward(7.5,76.,0.,0.f,180);
+        assert(excess.output_ma*sign<0.);
     }
 }
 void stationary_support_recovery() {
@@ -397,7 +481,7 @@ void observed_turns() {
     assert(r.gait_turn_run_.sides==std::vector<int>({1,-1,1,-1,1,-1}));
     for(unsigned i=0;i<6;++i) assert(r.gait_turn_run_.times[i]>=250+i*500 && r.gait_turn_run_.times[i]<=255+i*500);
 }
-int main() { startup_and_camera(); guards_and_stop(); delayed_first_observation(); measured_sagittal_axis(); duration_and_reverse(); foot_balance_and_surplus_work(); stationary_support_recovery(); observed_turns(); std::cout<<"runner checks passed\n"; }
+int main() { startup_and_camera(); guards_and_stop(); delayed_first_observation(); measured_sagittal_axis(); duration_and_reverse(); foot_balance_and_surplus_work(); return_work_and_lean_reference(); stationary_support_recovery(); observed_turns(); std::cout<<"runner checks passed\n"; }
 '''
 
 

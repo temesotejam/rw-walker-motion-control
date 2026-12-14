@@ -21,15 +21,27 @@ struct Record {
     Result result=NoUpdate;
 };
 static_assert(sizeof(Record)==24,"grid comparison layout");
-// Direction of a measured line in the floor plane. Differentiate the
-// pinhole floor intersection along image tangent (1,slope) at x=128.
-// The search hint is not used here. Assumes flat mat, 45 deg, f=425 px.
-inline float floorDirection(const grid_line::View& v,float roll) {
-    constexpr float c=.70710678f, u=(128.f-159.5f)/425.f;
-    const float y=(v.y-119.5f)/425.f;
-    const float nx=c*(y-(1.f+u)*v.slope);
-    const float ny=std::cos(roll)-std::sin(roll)*c*(y+(1.f-u)*v.slope);
-    return std::atan2(nx,ny);
+// Camera centre in mm at upright: (-1.9 right, -16.5 forward, 89 up).
+// The camera tilts about the leg axle. A forward body pitch turns the
+// optical axis down, reducing its 45 degree angle from vertical.
+// Use one exposure pose for both the line tangent and its floor point.
+struct FloorLine { float direction, right, forward; };
+inline FloorLine projectFloor(const grid_line::View& v,float roll,float pitch) {
+    constexpr float k=.70710678f, u=(128.f-159.5f)/425.f;
+    constexpr float axle=82.90911f, dz=89.f-axle;
+    const float a=std::sin(roll), b=std::cos(roll);
+    const float sp=std::sin(pitch), cp=std::cos(pitch);
+    const float c=k*(cp+sp), s=k*(cp-sp), y=(v.y-119.5f)/425.f;
+    const float down=c+u*s, ahead=s-u*c;
+    const float height=axle+16.5f*sp+dz*cp;
+    const float denom=b*down-a*y;
+    if (!(denom>0.f)) return {NAN,NAN,NAN};
+    const float t=(height*b+1.9f*a)/denom;
+    if (!(t>=75.f && t<=220.f)) return {NAN,NAN,NAN};
+    // Differentiate the ray-plane intersection along (1, slope) at x=128.
+    return {std::atan2(s*y-down*v.slope,b-a*(c*y+ahead*v.slope)),
+            -1.9f*b+height*a-t*(b*y+a*down),
+            t*ahead-16.5f*cp+dz*sp};
 }
 class Guide {
 public:
@@ -54,16 +66,19 @@ public:
     float row() const { return row_; }
     void invalidate() { matches_=directions_=0; }
 
-    Result observe(int32_t us, const grid_line::View& v, float yaw, float roll) {
+    Result observe(int32_t us, const grid_line::View& v, float yaw, float roll, float pitch=0.f) {
         if (us<0 || us<=seen_) return OutOfOrder;
         seen_=us;
         if (!v.valid() || !std::isfinite(v.y) || !std::isfinite(v.slope)) {
             invalidate(); return InvalidView;
         }
-        if (!std::isfinite(yaw) || !std::isfinite(roll)) { invalidate(); return NoAttitude; }
-
+        if (!std::isfinite(yaw) || !std::isfinite(roll) || !std::isfinite(pitch)) {
+            invalidate(); return NoAttitude;
+        }
+        const auto line=projectFloor(v,roll,pitch);
+        if (!std::isfinite(line.direction)) { invalidate(); return InvalidView; }
         // The first three consistent views set the initial line direction.
-        const float residual=yaw-floorDirection(v,roll);
+        const float residual=yaw-line.direction;
         const bool black=v.mask==grid_line::View::Black;
         // A unique band can be confirmed across one missed exposure. An
         // old steering command still expires at 110 ms in mode().
@@ -83,16 +98,9 @@ public:
             if (directions_<2) ++directions_;
         }
         if (black) {
-            // A unique stripe can be found again without tracking a grid
-            // index. Project its centre at x=128 onto the flat floor (mm).
-            constexpr float c=.70710678f, u=(128.f-159.5f)/425.f;
-            const float y=(v.y-119.5f)/425.f, a=std::sin(roll), b=std::cos(roll);
-            const float t=(89*b+1.9f*a)/(b*c*(1+u)-a*y);
-            if (!std::isfinite(t) || t<75 || t>220) { invalidate(); return InvalidView; }
-            const float right=-1.9f*b+89*a+t*(-b*y-a*c*(1+u));
-            const float forward=t*c*(1-u)-16.5f;
+            // A unique band can be found again without a grid index.
             const float psi=yaw-bias_;
-            const float offset=std::cos(psi)*right+std::sin(psi)*forward;
+            const float offset=std::cos(psi)*line.right+std::sin(psi)*line.forward;
             if (last_<0 || us-last_>continuity) matches_=0;
             if (matches_ && std::fabs(offset-ratio_)>10.f) {invalidate();return Inconsistent;}
             ratio_=offset;
@@ -165,9 +173,9 @@ public:
             return;
         }
         const int32_t stamp=int32_t(grid.frame_us-epoch);
-        float roll=NAN;
-        const float yaw=history.yawRightAt(stamp,&roll);
-        out.result=guide_.observe(stamp,grid.view,yaw,roll);
+        float roll=NAN, pitch=NAN;
+        const float yaw=history.yawRightAt(stamp,&roll,&pitch);
+        out.result=guide_.observe(stamp,grid.view,yaw,roll,pitch);
         if (out.result==Match) out.matched_y_px=guide_.row();
     }
 

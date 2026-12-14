@@ -26,11 +26,12 @@ def write_decision_log(path, block, decisions, writes, build_id='PC fixture'):
     """Construct a v56 transport independently of the decoder's extension struct constants."""
     whole = block['policy'] in ('step_energy_whole_body_v3','step_energy_support_work_v4','step_energy_rocker_work_v5')
     row_bytes = 160 if whole else 144
-    if block['policy']=='step_energy_grid_v1':
+    if block['policy'] in ('step_energy_grid_v1','step_energy_grid_v2'):
         row_bytes=184 if block['revision']==3 else 160
     metadata = json.dumps({'diagnostic_build_id':build_id,'step_energy_audit':block,
                            'walking_energy':{'revision':block['policy'],
-                                             'control_math_revision':{'step_energy_rocker_work_v5':25,'step_energy_support_work_v4':24,'step_energy_whole_body_v3':23,
+                                             'control_math_revision':{'step_energy_grid_v2':26,'step_energy_grid_v1':25,
+                                                                      'step_energy_rocker_work_v5':25,'step_energy_support_work_v4':24,'step_energy_whole_body_v3':23,
                                                                       'step_energy_transfer_v2':22}.get(block['policy'],21),
                                              'target_step_proxy_mm':8,'roll_energy_reference_deg':7.3}}).encode()
     sample = bytes(struct.calcsize(converter.SAMPLE_FORMAT_V56))
@@ -50,12 +51,13 @@ def write_decision_log(path, block, decisions, writes, build_id='PC fixture'):
     path.write_bytes(data+struct.pack('<I',zlib.crc32(data)))
 
 
-def build_wire_probe(folder, *, installed_step5=False):
+def build_wire_probe(folder, *, installed_step5=False, current_grid=False):
     root = Path(__file__).resolve().parents[2]
-    if installed_step5:
-        # This regression describes the firmware that recorded the December 9 fall.
-        # Keep its historical inputs and expected commands independently reproducible.
-        commit = 'f53e9f8197d4208d15007b93ee5440a755ba4c71'
+    if not current_grid:
+        # Build the historical policies against which the Python model was
+        # tested. Do not label the new return floor as an old timing probe.
+        commit = ('f53e9f8197d4208d15007b93ee5440a755ba4c71' if installed_step5
+                  else 'e52aa917dd0cbf419acc58e528791830d310907a')
         (folder/'walking').mkdir()
         for path in ('step_energy_log.h', 'walking/step_energy_policy.h', 'walking/whole_body_motion.h'):
             data = subprocess.check_output(['git', '-c', f'safe.directory={root.as_posix()}', '-C', str(root),
@@ -93,13 +95,39 @@ int main(int argc,char** argv) {
     return out && std::cin.eof()?0:4;
 }''',encoding='utf8')
     binary = folder/'wire.exe'
-    subprocess.run(['g++','-std=c++17','-O2','-I',str(Path(__file__).resolve().parents[2]/'src'),
+    subprocess.run(['g++','-std=c++17','-O2',f'-DGRID_LINE_TRIAL={int(current_grid)}','-I',str(root/'src'),
                     str(source),'-o',str(binary)],check=True)
     return binary
 
 
 @unittest.skipUnless(has_physics, 'install optional simulator dependencies')
 class WalkRunDiagnosticsTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
+    def test_grid_v2_live_wire_return_and_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            binary=build_wire_probe(folder,current_grid=True)
+            payload=folder/'rows.bin'
+            for sign in (1,-1):
+                lines=[f'{sign} 0 0','0 0 0 0 0 0 0 0 1 1 0 0 0']
+                for tick,rpm in ((180,-516),(181,550),(182,-516)):
+                    t=tick*5000
+                    lines.append(f'{tick} {t} {-sign*np.pi/30} {sign*np.pi/6} 0 {sign*rpm} 0 0 2 2 0 0 {t}')
+                subprocess.run([str(binary),str(payload)],input='\n'.join(lines)+'\n',text=True,check=True)
+                self.assertEqual(payload.stat().st_size,4*184)
+                block=dict(revision=3,policy='step_energy_grid_v2',available=True,start_sign=sign,period_us=5000,
+                           initial_left_rad=0.,initial_right_rad=0.,epoch_boot_us=321000,seal_boot_us=1321000,
+                           count=4,dropped=0,capacity=6000,write_count=0,write_dropped=0,write_capacity=6064)
+                source=folder/'trial.rwlog'
+                write_decision_log(source,block,payload.read_bytes(),[])
+                with redirect_stdout(io.StringIO()):
+                    converter.convert(source,folder)
+                result=diag.step_observation(folder,{'step_energy_audit':block},dict(readback=diag.series({},1)),321000)
+                rows=[dict(zip(result['decision_columns'],row)) for row in result['decisions']]
+                self.assertEqual([r['submitted_ma']*sign for r in rows],[580,532,0,532])
+                self.assertEqual(result['return_work_floor']['submitted_inward'],2)
+                self.assertFalse(result['grid_shadow']['applied'])
+
     def test_grid_comparison_is_separate_from_actual_current(self):
         block = dict(revision=3,policy='step_energy_grid_v1',available=True,start_sign=1,period_us=5000,
                      initial_left_rad=0.,initial_right_rad=0.,epoch_boot_us=321000,seal_boot_us=420000,
@@ -110,7 +138,10 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
         shadow=struct.pack('<IiffhHBBbB',44,0,.01,float('nan'),77,31,1,7,0,9)
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp)
-            for rev,extension in ((2,b''),(3,shadow)):
+            for policy,rev,extension in (('step_energy_grid_v1',2,b''),('step_energy_grid_v1',3,shadow),
+                                         ('step_energy_grid_v2',3,shadow)):
+                block['policy']=policy
+                struct.pack_into('<bb',row,142,1,64)
                 block['revision']=rev
                 source=folder/'fixture.rwlog'
                 write_decision_log(source,block,bytes(row)+extension,[])
@@ -120,6 +151,11 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
                 recorded=dict(zip(result['decision_columns'],result['decisions'][0]))
                 self.assertEqual(recorded['submitted_ma'],91)
                 self.assertIsNone(recorded['sensor_replay_ma'])
+                if policy=='step_energy_grid_v2':
+                    self.assertEqual(result['return_work_floor']['changed_raw'],1)
+                    self.assertEqual(result['return_work_floor']['submitted_inward'],1)
+                else:
+                    self.assertNotIn('return_work_floor',result)
                 if rev==2:
                     self.assertNotIn('grid_shadow',result)
                     continue
@@ -233,7 +269,7 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
             self.assertGreater(total_marked,0)
 
     @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
-    def test_actual_firmware_record_layout_and_decisions(self):
+    def test_rocker_v5_firmware_record_layout_and_decisions(self):
         tests = '1 0.01012345678912345 -.012\n0 0 .0003 .2 0 0 .01012345678912345 -.012 0 0 0 0 217\n4 5137 .033 .8 .001 521.22 .019 -.017 2 2 13 .02 20410\n'
         block = dict(revision=2,policy='step_energy_rocker_work_v5',available=True,start_sign=1,period_us=5000,
                      initial_left_rad=.01012345678912345,initial_right_rad=-.012,epoch_boot_us=321000,seal_boot_us=420000,

@@ -165,11 +165,11 @@ def check_grid_comparison():
     struct.pack_into('<H',live,140,0xcc00)
     ext = struct.pack('<IiffhHBBbB',51,99000,.012,133.25,0,38,2,7,1,11)
     blank = struct.pack('<IiffhHBBbB',0,-1,float('nan'),float('nan'),0,3,0,0,0,0)
-    def unpack(folder, revision, data):
+    def unpack(folder, revision, data, policy='step_energy_grid_v1'):
         h = dict(format_version=56,event_count=2,summary_count=0,summary_row_size=12,
                  event_row_size=len(data)//2,crc_offset=len(data),samples_offset=0,
                  summaries_offset=0,events_offset=0,sample_count=0,log_sample_size=172)
-        b = dict(policy='step_energy_grid_v1',revision=revision,available=True,count=2,capacity=6000,
+        b = dict(policy=policy,revision=revision,available=True,count=2,capacity=6000,
                  dropped=0,write_count=0,write_capacity=6064,write_dropped=0,epoch_boot_us=1,seal_boot_us=2)
         converter.write_step_energy(data,h,{'step_energy_audit':b},folder)
         with (folder/'step_energy_decisions.csv').open() as f:
@@ -179,6 +179,8 @@ def check_grid_comparison():
         old,_=unpack(folder,2,live+bytes(160))
         assert old['submitted_ma']=='-73' and 'shadow_mode' not in old
         first,last=unpack(folder,3,live+ext+bytes(160)+blank)
+        assert unpack(folder,3,live+ext+bytes(160)+blank,'step_energy_grid_v2')==[first,last]
+        assert converter.step_energy_layout(dict(revision=2,policy='step_energy_grid_v2')) is None
         assert first['shadow_mode']=='stripe' and first['grid_match']=='match' and first['shadow_used']=='1'
         assert first['shadow_current_ma']=='0' and first['shadow_delta_ma']=='73'
         assert first['grid_rx_us']=='99000' and first['grid_rx_sequence']=='51' and first['shadow_cost_us']=='38'
