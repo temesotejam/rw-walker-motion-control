@@ -350,12 +350,24 @@ void WhiteMarker1DTracker::evaluate(const foot_image_rows::GrayRowView& gray, in
     // Keep the sliding sum above up to date even for an unusable height.
     const bool upper = _id == appcfg::kMarkerAId;
     const int y = nominalCenterY() + dy;
-    const int check_y = y - (upper ? 44 : 36);
-    // Stay above the foot gap for A and below the gap for B.
-    if (check_y < (upper ? 6 : 132)) return;
+    if (y < (upper ? 50 : 168)) return;
     const uint8_t* middle = gray.row(y);
-    const uint8_t* background = gray.row(check_y);
+    // A has a wide black surround. Above B there is only a narrow black
+    // rim, then the floor. A single check 36 rows above B sampled the
+    // paper or the guide line and could veto a plainly visible marker.
+    // Use the rim opposite the original lower reference, in this column.
+    // At y=168..192 all these rows exist in the packed lower prefix.
+    const uint8_t* background = gray.row(upper ? y - 44 : refs[1] + dy);
     if (!middle || !background) return;
+    constexpr int rimOffsets[] = {16, 18, 20, 24, 28, 32};
+    constexpr int rimCount = sizeof(rimOffsets) / sizeof(rimOffsets[0]);
+    const uint8_t* rim[rimCount];
+    if (!upper) {
+        for (int i = 0; i < rimCount; ++i) {
+            rim[i] = gray.row(y - rimOffsets[i]);
+            if (!rim[i]) return;
+        }
+    }
 #endif
     int rolling = 0;
 #if defined(FOOT_CAPTURE_V23) && FOOT_CAPTURE_V23
@@ -368,7 +380,16 @@ void WhiteMarker1DTracker::evaluate(const foot_image_rows::GrayRowView& gray, in
 #if GRID_LINE_TRIAL
         // Require at least half the local contrast at the second reference.
         // Clip before the centroid, so a band cannot pull it off the marker.
-        const int check = 2 * kScale * (int(middle[x]) - background[x]);
+        int dark = background[x];
+        if (!upper) {
+            // The centre itself must be brighter on both sides. Otherwise
+            // a bright strip of paper just above a bare foot can pass the
+            // five-row average even when the centre is on black plastic.
+            int inner = rim[0][x];
+            for (int i = 1; i < rimCount; ++i) inner = min(inner, int(rim[i][x]));
+            dark = max(dark, inner);
+        }
+        const int check = 2 * kScale * (int(middle[x]) - dark);
         smooth[x] = min(smooth[x], check);
 #endif
 #if defined(FOOT_CAPTURE_V23) && FOOT_CAPTURE_V23

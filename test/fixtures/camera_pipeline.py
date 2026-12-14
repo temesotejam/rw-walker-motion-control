@@ -941,6 +941,36 @@ static void mountCalibration() {
             if (shown&2) assert(std::abs(z.left_x-259)<1.);
         }
     }
+    // The inner lip of the lower foot is narrow. In a real 45-degree
+    // preview the white paper extended down to row 157 and the marker
+    // began at 164. Moving the guide out of the gap must not hide it.
+    for (int rise : {-4,0,4}) for (int cx : {254,290}) {
+        for (int guide : {0,138,150,186,214}) for (bool sticker : {false,true}) {
+            Plan p;
+            for (int y=120;y<238;++y) for (int x=0;x<320;++x) {
+                const bool foot=x>=cx-19 && y>=158+rise;
+                const bool patch=sticker && std::abs(x-cx)<=15 && std::abs(y-180-rise)<=16;
+                const bool tape=guide && std::abs(6*(y-guide)+(x-270))<=36;
+                p.original[320*foot_image_rows::rawYForLogical(y)+x]=foot?(patch?132:20):(tape?25:165);
+            }
+            auto staged=run({p},true);
+            p.early=p.lower=false;
+            auto full=run({p},false);
+            const auto& z=staged.history[0].snapshot.latest;
+            detectionEqual(z,full.history[0].snapshot.latest,false);
+            assert(std::isfinite(z.left_x)==sticker);
+            if(sticker) assert(std::abs(z.left_x-cx)<1.);
+        }
+    }
+    // No sticker. The guide, bright paper, then a grey foot can place
+    // two bright rows in the template while its centre is on the foot.
+    Plan bare;
+    for (int y=120;y<238;++y) for (int x=0;x<320;++x) {
+        const bool sole=(x>=258 && y>=168);
+        const bool band=(y>=142 && y<=154);
+        bare.original[320*foot_image_rows::rawYForLogical(y)+x]=sole?60:(band?15:220);
+    }
+    assert(!std::isfinite(run({bare},true).history[0].snapshot.latest.left_x));
     // Two real bright patches on the same foot remain ambiguous.
     Plan twin; twin.original=image(275,275);
     for (int y=150;y<=170;++y) for (int x=218;x<=238;++x)

@@ -110,10 +110,10 @@ function footTargetWalking(s = latest) {
   return stepEnergyWalking(s) || /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c|grid45[a-m])|step7-(?:black|gyro)45a|step8-(?:cadence|gyro)45a)$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c|grid45[a-m])|step7-(?:black|gyro)45a|step8-(?:cadence45[ab]|gyro45a))$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyProfile(s) {
-  if (/step8-cadence45a$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v3';
+  if (/step8-cadence45[ab]$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v3';
   if (/step8-gyro45a$/.test(s?.diagnostic_build_id)) return 'step_energy_rocker_work_v7';
   if (/step7-black45a$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v2';
   if (/step7-gyro45a$/.test(s?.diagnostic_build_id)) return 'step_energy_rocker_work_v6';
@@ -716,7 +716,7 @@ function renderWalkingProfile(profile) {
     $('run-target').textContent = stepGoalText({walking_profile:profile});
     $('run-model').textContent = '静止姿勢を基準に小さく揺れ始め、左右の揺れに必要なエネルギーを徐々に増やします。';
     $('run-percent').textContent = profile === 'step_energy_grid_v3'
-      ? '黒帯の向きと中心位置で進路を補正します。黒帯が見えない間はジャイロを使います。'
+      ? '黒帯の向きと中心位置で進路を補正します。黒帯が見えない間はジャイロを使います。両足を検出した最後の画像が250 msより古くなると通電を止めます。'
       : '左右の折り返しでの方位の平均を使い、揺れの中心を調節します。';
     $('run-adaptation').textContent = '左右の足の振り出し量から、次に加える仕事を調節します。表示値は床上の歩幅とは異なります。';
     $('run-brake').textContent = '始動時は最大340 mA。通常上限は800 mA。455～550 rpmで同方向の指令を絞ります。';

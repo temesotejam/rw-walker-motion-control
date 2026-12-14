@@ -29,7 +29,7 @@ static constexpr int kWhiteReferenceBRows[kWhiteReferenceRowCount] =
 static constexpr int kWhiteMarkerBCenterY = 160;
 
 #if GRID_LINE_TRIAL
-static constexpr char kWhiteDetectorRevision[] = "sparse_rows_45_two_references_v4";
+static constexpr char kWhiteDetectorRevision[] = "sparse_rows_45_foot_rim_v5";
 #else
 static constexpr char kWhiteDetectorRevision[] = "sparse_rows_identity_v3";
 #endif

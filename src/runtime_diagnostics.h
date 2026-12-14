@@ -47,7 +47,7 @@
 #if WALKING_RETURN_HISTORY && WALKING_RIGHT_ARRIVAL && WALKING_SMALL_STEP_AB && SUPPORT_TRANSFER_STALL_V3 && SUPPORT_TRANSFER_ARC_FEEDBACK
 #if WALKING_STEP_ENERGY
 #if GRID_LINE_TRIAL
-#define RUNTIME_DIAGNOSTIC_BUILD_ID "walking-support-transfer-v39-walk8-step8-cadence45a"
+#define RUNTIME_DIAGNOSTIC_BUILD_ID "walking-support-transfer-v39-walk8-step8-cadence45b"
 #else
 #define RUNTIME_DIAGNOSTIC_BUILD_ID "walking-support-transfer-v39-walk8-step8-gyro45a"
 #endif
