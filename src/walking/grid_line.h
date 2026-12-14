@@ -24,6 +24,10 @@ struct Observation {
 // Normally alternate frames at ~48 Hz. Leave margin for delivery and
 // processing inside the guide's 110 ms age limit if an image is dropped.
 constexpr uint32_t kGridIntervalUs=36000;
+constexpr int32_t kFreshUs=110000;
+// Below a nominal half swing (425 ms). Only the stripe identity survives
+// a short gap. Its steering command always expires at kFreshUs.
+constexpr int32_t kIdentityUs=400000;
 
 // These are the only samples needed from a 320-pixel row, for either path.
 template<int Origin, int Length>
@@ -214,16 +218,24 @@ public:
         if (end==230) state_.store(Ready,std::memory_order_release);
     }
     bool pending() const { return state_.load(std::memory_order_acquire)==Ready; }
-    bool take(uint64_t stamp,Detector& detector,uint32_t& copy_us) {
+    // One observer, no waiting. Only the staged columns are claimed.
+    bool claim(uint64_t stamp) {
         unsigned ready=Ready;
         if (!state_.compare_exchange_strong(ready,Reading)) return false;
-        const bool match=stamp==stamp_;
-        if (match) {
-            detector.capture(samples_);
-            copy_us=copy_us_;
-        }
-        state_.store(match?Empty:Ready,std::memory_order_release);
-        return match;
+        if (stamp==stamp_) return true;
+        state_.store(Ready,std::memory_order_release);
+        return false;
+    }
+    void discard() { state_.store(Empty,std::memory_order_release); }
+    void consume(Detector& detector,uint32_t& copy_us) {
+        detector.capture(samples_);
+        copy_us=copy_us_;
+        discard();
+    }
+    bool take(uint64_t stamp,Detector& detector,uint32_t& copy_us) {
+        if (!claim(stamp)) return false;
+        consume(detector,copy_us);
+        return true;
     }
 };
 
@@ -240,8 +252,10 @@ public:
     void observe(int32_t us,const View& v,float yaw) {
         if (us<0 || us<=seen_ || lost_) return;
         seen_=us;
-        if ((last_>=0 && us-last_>150000) || (last_<0 && us>500000)) { lost_=true; return; }
-        if (!v.valid() || !std::isfinite(yaw)) { good_=0; return; }
+        const int32_t gap=last_<0 ? 0 : us-last_;
+        if (gap>kIdentityUs || (last_<0 && us>500000)) { lost_=true; return; }
+        if (gap>kFreshUs) invalidate();
+        if (!v.valid() || !std::isfinite(v.y) || !std::isfinite(yaw)) { invalidate(); return; }
         // Project the camera-time gyro change over ~65 mm to associate the
         // same stripe, even when a different grid line is now nearest.
         const float centre=113.f;
@@ -252,19 +266,22 @@ public:
             const float error=std::fabs(y-prediction);
             if (error<distance) { distance=error; selected=y; }
         }
-        if (distance>v.period*(last_<0?.51f:.38f) || std::fabs(selected-centre)>103) {
-            good_=0; return;
+        // Reject midpoints at start. Across a gap accept only a quarter
+        // pitch around the gyro prediction and require three fresh matches.
+        const float gate=last_<0 ? .45f : (gap>kFreshUs ? .25f : .38f);
+        if (distance>v.period*gate || std::fabs(selected-centre)>103) {
+            invalidate(); return;
         }
         // 10 mm main squares. Pursuit point at the intersection of the
         // forward row and the selected stripe. Add the camera-time heading
         // once, so the normal gyro loop also covers the delivery delay.
         const float aim=yaw+limit((centre-selected)/(6.5f*v.period),.45f);
-        target_=last_<0?aim:target_+.22f*(aim-target_);
+        target_=good_==0?aim:target_+.22f*(aim-target_);
         last_=us; heading_=yaw; row_=selected; size_=v.period;
         if (good_<3) ++good_;
     }
     void invalidate() { good_=0; }
-    bool fresh(int32_t now) const { return locked() && now>=last_ && now-last_<=110000; }
+    bool fresh(int32_t now) const { return locked() && now>=last_ && now-last_<=kFreshUs; }
     float reference(int32_t now) const { return fresh(now) ? limit(target_,.26f) : 0.f; }
     bool locked() const { return good_>=3 && !lost_; }
     float row() const { return row_; }

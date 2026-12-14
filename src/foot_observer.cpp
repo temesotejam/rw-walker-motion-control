@@ -347,6 +347,12 @@ void FootObserver::loop() {
       f.timestamp_valid = f.frame_us > 0 && f.frame_us <= f.delivered_us &&
           f.delivered_us - f.frame_us < 500000;
     }
+#if GRID_LINE_TRIAL
+    // No pixel copy, line fit or waiting before foot publication. The HAL
+    // can continue with the next frame while preserving this set of columns.
+    const bool grid_held=f.frame_valid && f.timestamp_valid &&
+        camera_row_overlap::grid.claim(f.frame_us);
+#endif
     RuntimeDiag::phase(RuntimeDiag::Lane::Camera, RuntimeDiag::Phase::CameraProcess);
     const uint32_t processing_start = micros();
 #if defined(FOOT_LOW_LATENCY_V20) && FOOT_LOW_LATENCY_V20
@@ -577,11 +583,16 @@ void FootObserver::loop() {
     // the shared PSRAM fallback: neither foot will read its row cache again.
     static_assert(sizeof(grid_line::Detector)<=kRowScratchBytes &&
                   alignof(grid_line::Detector)==1,"grid fits camera scratch");
-    if (f.frame_valid && f.timestamp_valid && camera_row_overlap::grid.pending()) {
-      const uint32_t start=micros();
-      auto* detector=new (row_storage_) grid_line::Detector();
-      uint32_t copy_us=0;
-      if (camera_row_overlap::grid.take(f.frame_us,*detector,copy_us)) {
+    if (grid_held) {
+      // Skip the fit if the feet are already late. Reserve 35 ms before
+      // the steering deadline for processing and scheduling.
+      if (!f.frame_valid || f.ready_us-f.frame_us>75000) {
+        camera_row_overlap::grid.discard();
+      } else {
+        const uint32_t start=micros();
+        auto* detector=new (row_storage_) grid_line::Detector();
+        uint32_t copy_us=0;
+        camera_row_overlap::grid.consume(*detector,copy_us);
         const auto view=detector->measure();
         const uint32_t cost=copy_us+uint32_t(micros()-start);
         const uint64_t grid_now=esp_timer_get_time();
@@ -590,8 +601,8 @@ void FootObserver::loop() {
         if (grid.frame_us && grid.run_id==f.run_id && f.frame_us>grid.frame_us) {
           const uint32_t gap=uint32_t(f.frame_us-grid.frame_us);
           if (gap>status_.grid_max_gap_us) status_.grid_max_gap_us=gap;
-          status_.grid_long_gaps+=gap>110000;
-          status_.grid_stale_gaps+=grid_now-grid.frame_us>110000;
+          status_.grid_long_gaps+=gap>grid_line::kFreshUs;
+          status_.grid_stale_gaps+=grid_now-grid.frame_us>grid_line::kFreshUs;
         }
         grid.view=view; grid.frame_us=f.frame_us; grid.sequence=f.sequence;
         grid.run_id=f.run_id; grid.processing_us=cost;
@@ -604,6 +615,7 @@ void FootObserver::loop() {
           auto& row=frames_[status_.count-1];
           if (row.sequence==f.sequence && row.frame_us==f.frame_us) {
             row.grid=view; row.grid_us=cost;
+            row.grid_ready_age_us=uint32_t(grid_now-f.frame_us);
           }
         }
         portEXIT_CRITICAL(&mux_);
@@ -833,6 +845,7 @@ void FootObserver::appendMetadata(PsramString& json) const {
     row += ",\"grid_y_px\":" + String(f.grid.y,2) + ",\"grid_slope\":" + String(f.grid.slope,4);
     row += ",\"grid_period_px\":" + String(f.grid.period,2) + ",\"grid_mask\":" + String(unsigned(f.grid.mask));
     row += ",\"grid_us\":" + String(f.grid_us);
+    row += ",\"grid_ready_age_us\":" + String(f.grid_ready_age_us);
 #endif
     row += ",\"zero_reason\":\"" + String(footZeroReasonName(f.zero_reason)) + "\"}";
     if (!row.ok() || !table.appendObject(row)) { json.fail("foot_row"); return; }

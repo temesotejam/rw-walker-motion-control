@@ -58,7 +58,7 @@ int main() {
             f.sequence=1+i; f.frame_us=300000000ull+i*20000;
             f.delivered_us=f.frame_us+22000; f.ready_us=f.control_observed_us=f.frame_us+27000;
             f.left_x=f.right_x=292.25; f.left_deg=f.right_deg=4.5f;
-            if (i%2==0) { f.grid.period=32.5f; f.grid_us=3000; }
+            if (i%2==0) { f.grid.period=32.5f; f.grid_us=3000; f.grid_ready_age_us=31000; }
         }
         out.clear();
         std::string prefix(96349,' '); out.append(prefix.data(),prefix.size());
@@ -97,6 +97,7 @@ int main() {
             assert len(values)==len(tab['fields'])
             record = dict(zip(tab['fields'], values))
             assert record['sequence']==i+1 and record['grid_us']==(0 if i%2 else 3000)
+            assert record['grid_ready_age_us']==(0 if i%2 else 31000)
         print('PASS zero spare PSRAM', n, 'frames', len(line), 'bytes')
 
 

@@ -30,7 +30,7 @@
 struct FootFrame {
 #if GRID_LINE_TRIAL
   grid_line::View grid;
-  uint32_t grid_us=0;
+  uint32_t grid_us=0, grid_ready_age_us=0; // processing cost and exposure-to-result latency
 #endif
   uint64_t frame_us = 0, delivered_us = 0;
   uint64_t control_observed_us = 0; // zero: unavailable

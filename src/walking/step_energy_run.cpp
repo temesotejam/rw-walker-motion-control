@@ -104,7 +104,7 @@ void ExperimentRunner::updateStepEnergyWalking(const RollerTelemetry& feedback) 
   const auto& grid=step_grid_;
   if (grid.run_id==status_.run_id && grid.sequence!=step_grid_sequence_) {
     step_grid_sequence_=grid.sequence;
-    if (grid.frame_us>=step_energy_epoch_us_ && grid.frame_us<=now && now-grid.frame_us<=110000) {
+    if (grid.frame_us>=step_energy_epoch_us_ && grid.frame_us<=now && now-grid.frame_us<=grid_line::kFreshUs) {
       const int32_t stamp=static_cast<int32_t>(grid.frame_us-step_energy_epoch_us_);
       step_grid_guide_.observe(stamp,grid.view,step_body_motion_.yawRightAt(stamp));
     } else step_grid_guide_.invalidate();

@@ -234,7 +234,7 @@ struct Plan {
  Invalid invalid=Invalid::None;uint32_t wait_us=2000;bool stop=false;
  bool early=true;int64_t early_stamp_delta=0;Image early_image;
 #if GRID_LINE_TRIAL
- bool offer_grid=true;
+ bool offer_grid=true,late_grid=false;
 #endif
 #if defined(FOOT_NATIVE_STREAM_V26) && FOOT_NATIVE_STREAM_V26
  bool fragment_row_heap=false;
@@ -332,6 +332,7 @@ extern "C" void* rw_camera_take_overlap(uint32_t timeout){
  if(p.invalid==Invalid::FutureTimestamp)full_stamp=host_clock+p.wait_us+5000;
  if(p.invalid==Invalid::OldTimestamp)full_stamp=host_clock+p.wait_us-600000;
 #if GRID_LINE_TRIAL
+ if(p.late_grid)full_stamp-=30000;
  if(p.early && p.offer_grid && p.original.size()>=foot_image_rows::kRawFrameBytes)
   camera_row_overlap::grid.offerScheduled(p.original.data(),foot_image_rows::kRawFrameHeight,
       foot_image_rows::kRawYOrigin,full_stamp+p.early_stamp_delta,[](){return uint32_t(0);});
@@ -471,6 +472,7 @@ static Result run(std::vector<Plan> input,bool poison_image,bool archive_full=fa
    auto& archived=observer.frames_[status.count-1];
    assert(archived.sequence==status.grid.sequence && archived.frame_us==status.grid.frame_us);
    assert(archived.grid_us==status.grid.processing_us && archived.grid_us>0);
+   assert(archived.grid_ready_age_us>=archived.ready_us-archived.frame_us);
   }
 #endif
   if(status.count && status.recording){
@@ -890,6 +892,14 @@ static void mountCalibration() {
         assert(snap.grid.frame_us==snap.latest.frame_us-(i%2)*21000);
         assert(snap.latest.ready_us==justFeet.history[i].snapshot.latest.ready_us);
     }
+    // An 80 ms old delivery remains a foot observation. Skip its grid and
+    // release the slot for the next timely image.
+    std::vector<Plan> late(2);
+    late[0].force_delivered_us=1300000; late[0].late_grid=true;
+    late[1].force_delivered_us=1340000;
+    const auto result=run(late,true);
+    assert(result.history[0].snapshot.latest.frame_valid && result.history[0].snapshot.grid_staged==0);
+    assert(result.history[1].snapshot.grid.sequence==2 && result.history[1].snapshot.grid_staged==1);
 #endif
     using namespace foot_calibration;
     for(bool a:{false,true}) {

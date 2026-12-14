@@ -105,6 +105,24 @@ void staging() {
     const auto got=detector.measure();
     assert(expected.y==got.y && expected.slope==got.slope &&
            expected.period==got.period && expected.mask==got.mask);
+
+    // A long foot recognition may span the next two DMA completions.
+    // Only the columns of the delivered frame are held, never its raw buffer.
+    const auto first=sample(1,0,0,0,false,false,true);
+    slot.offerScheduled(raw,236,-2,200000,clock);
+    assert(slot.claim(200000));
+    sample(-3,0,0,0,false,false,true);
+    slot.offerScheduled(raw,236,-2,220000,clock);
+    slot.offerScheduled(raw,236,-2,240000,clock);
+    assert(!slot.pending());
+    slot.consume(detector,elapsed);
+    assert(detector.measure().y==first.y);
+    slot.offerScheduled(raw,236,-2,260000,clock);
+    assert(slot.claim(260000));
+    slot.discard();
+    assert(!slot.pending());
+    slot.offerScheduled(raw,236,-2,300000,clock);
+    assert(slot.take(300000,detector,elapsed));
 }
 
 void sparse() {
@@ -162,11 +180,82 @@ void expiry() {
     assert(!g.locked() && g.reference(90000)==0);
     for(int i=1;i<=3;++i) g.observe(90000+30000*i,v,0);
     assert(g.locked());
-    for(int i=0;i<6;++i) g.observe(350000+30000*i,v,0);
+    for(int i=0;i<6;++i) g.observe(580001+30000*i,v,0);
     assert(!g.locked()); // no silent reassignment after an ambiguous gap
     g=grid_line::Guide{};
     for(int i=0;i<6;++i) g.observe(600000+30000*i,v,0);
     assert(!g.locked()); // no late acquisition
+}
+
+void recovery() {
+    using namespace grid_line;
+    const View start{113,0,32,62};
+    Guide g;
+    for (int us : {0,40000,80000}) g.observe(us,start,0);
+    assert(g.fresh(190000) && !g.fresh(190001));
+    // Gyro prediction moved the original stripe a full period. The line
+    // now at the centre is its neighbour and must not be substituted.
+    for (int us : {284000,324000,364000}) {
+        g.observe(us,start,1.f/6.5f);
+        assert(g.fresh(us)==(us==364000));
+        assert(g.row()==145.f && std::fabs(g.reference(us))<1e-5f);
+    }
+    View absent=start;
+    absent.mask &= ~(1u<<4);
+    for (int us : {405000,445000,485000}) {
+        g.observe(us,absent,1.f/6.5f);
+        assert(!g.locked());
+    }
+    g.observe(550000,start,NAN);
+    assert(!g.fresh(550000));
+    // No acquisition on a midpoint even if it persists.
+    Guide ambiguous;
+    for(int i=0;i<8;++i) ambiguous.observe(i*40000,{129,0,32,62},0);
+    assert(!ambiguous.locked());
+    // At the initial observed 204 ms gap, do not permanently latch loss.
+    Guide startup;
+    startup.observe(16000,{118,0,32,62},0);
+    startup.observe(220000,{152,0,32,62},0);
+    startup.observe(260000,{120,0,32,62},0);
+    startup.observe(260000,{120,0,32,62},0);
+    assert(!startup.locked());
+    startup.observe(301000,{120,0,32,62},0);
+    assert(startup.fresh(301000) && startup.reference(301000)<0);
+    // A >1/4 pitch innovation after loss cannot pull the anchor along.
+    for (int us : {510000,550000,590000}) startup.observe(us,{130,0,32,62},0);
+    assert(!startup.locked() && startup.row()==120);
+    for(int i=0;i<3;++i) startup.observe(701001+40000*i,{120,0,32,62},0);
+    assert(!startup.locked());
+}
+
+void projectedGaps() {
+    // Known original stripe on a plane. Move the camera enough to bring
+    // its neighbour closer to centre, keeping lateral drift below 2 mm.
+    unsigned recovered=0, bad=0;
+    float worst=0.f;
+    for(int gap : {160000,204000,300000,390000})
+    for(int yaw : {-12,-8,-4,0,4,8,12})
+    for(int roll : {-10,0,10})
+    for(int offset : {-2,0,2}) {
+        grid_line::Guide g;
+        for(int j=0;j<3;++j) g.observe(j*40000,sample(0,0,0,0),0);
+        assert(g.locked());
+        for (int j=0;j<4;++j) {
+            const auto v=sample(offset,yaw*rad,roll*rad,3.f+.4f*j);
+            const int t=80000+gap+40000*j;
+            g.observe(t,v,yaw*rad);
+            if(j<2)assert(!g.fresh(t+40000));
+            if(j==3 && g.fresh(t+40000)) {
+                ++recovered;
+                const float expected=offset-70*std::tan(yaw*rad);
+                const float error=std::fabs(10*(113-g.row())/v.period-expected);
+                if(error>=5)++bad;
+                worst=std::fmax(worst,error);
+            }
+        }
+    }
+    std::printf("planar camera gaps: %u/252 recovered, %u errors >=5 mm, max %.2f mm\n",recovered,bad,worst);
+    assert(recovered>120 && !bad);
 }
 
 void energy() {
@@ -197,7 +286,7 @@ void energy() {
 }
 }
 int main() {
-    tracking(); staging(); sparse(); expiry(); energy();
+    tracking(); staging(); sparse(); expiry(); recovery(); projectedGaps(); energy();
     std::puts("grid and staged rows checks passed");
     return 0;
 }
