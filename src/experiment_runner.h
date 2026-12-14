@@ -1,6 +1,6 @@
 #pragma once
 #if GRID_LINE_TRIAL
-#include "walking/grid_line.h"
+#include "walking/grid_shadow.h"
 #endif
 #if WALKING_STEP_ENERGY
 #include "walking/step_energy_policy.h"
@@ -111,7 +111,11 @@ public:
 #endif
   }
 #if GRID_LINE_TRIAL
-  void observeGrid(const grid_line::Observation& grid) { step_grid_=grid; }
+  void observeGrid(const grid_line::Observation& grid, uint64_t received_us) {
+    if (grid.sequence!=step_grid_.sequence || grid.run_id!=step_grid_.run_id)
+      step_grid_received_us_=received_us;
+    step_grid_=grid;
+  }
 #endif
 #endif
   void observeFootFrame(uint16_t run_id,uint32_t frame_ms,bool left_valid,bool right_valid,float left_deg,float right_deg,float left_px,float right_px,
@@ -285,6 +289,8 @@ private:
 #if GRID_LINE_TRIAL
   grid_line::Observation step_grid_;
   grid_line::Guide step_grid_guide_;
+  grid_study::Comparison step_grid_shadow_;
+  uint64_t step_grid_received_us_=0;
   uint32_t step_grid_sequence_=0;
 #endif
   uint64_t step_energy_epoch_us_ = 0;

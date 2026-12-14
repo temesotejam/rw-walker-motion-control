@@ -6,6 +6,17 @@
 
 <a id="research-overview"></a>
 
+### 12月14日　grid45j　方眼補正案を実機で比較記録する版（ビルド済み、未書き込み）
+
+- 専用ブランチ `sensor/mount45-20261212`。本体の最終確認版は `grid45i`。候補の処理を `analysis/measurement/grid_heading_study.h` から `src/walking/grid_shadow.h` へ移した。i の方眼・ジャイロ・エネルギー制御が実際の電流を決定する。送信に成功してから、独立した方眼追跡状態と同じエネルギー則の別インスタンスに、同じ測定値を入力する。候補は運転開始時にリセットし、保護中は制御入力を計算しない。送信失敗時は比較を省いて既存の停止経路へ進む。カメラの再処理、別タスク、モータへの追加送信はない。
+- `step_energy_grid_v1` の RWLOG v56、`step_energy_audit.revision=3`。制御1件の先頭160 Bを維持し24 Bを追記。6,000件で144,000 B増。既存の5 MiB領域内に割り当て、センサー試料を23,639件保持できる。v2以前は従来の表で読む。現行の `tools/convert_rwlog_to_csv.py` を使用する。
+- `step_energy_decisions.csv` の `grid_rx_sequence` は制御が新しく消費した方眼画像だけの番号。`foot_angles.csv` の同一走行・同一 sequence と結合する。`grid_rx_us` は制御側がその結果を初めて取得した時刻（制御開始基準）。撮影からの時間は grid_rx_us − (frame_us − epoch_boot_us)。判断までの追加待ちは decision_us − grid_rx_us。制御周期の間に上書きされた画像には受取記録がない。
+- `grid_match` は新規画像の判定。match で選んだ画像位置が `grid_matched_y_px`。ambiguous は隣線も成立、timeout は対応期限切れ、lost は横位置の追跡終了後。方向だけは回復できる。`shadow_mode` は gyro / bearing / stripe の利用可能状態。`shadow_reference_rad` は候補の補正目標。実際に候補の計算に入った周期は `shadow_used=1`。機体が使った目標は引き続き `grid_target_rad`。
+- `shadow_current_ma` は候補の電流指令値。未計算・無効は空欄、0 mAは有効なゼロ指令。`shadow_delta_ma` は候補から実送信要求 submitted_ma を引いた値。実測電流と区別する。`shadow_event` は候補の制御イベント、`shadow_flags` の各ビットは1=計算、2=有効、4=方眼採用、8=トルク制限、16=回転数制限。`shadow_cost_us` は比較部分の処理時間、上限65,535 µs。解析の `grid_shadow` 集計は実機出力への適用を false とする。旧Pythonの別制御モデルを方眼版に当てていた再生は外した。
+- PC試験では、14時33分復元分と15時33分の記録済み方眼目標・センサー値を用いて元の指令12,000件すべて一致。方眼受取は従来どおり近似。冒頭12秒で候補の使用周期（横位置／方向のみ）は57／229と106／913。前段のPC試験と有効周期ごとの使用区分・電流差が一致。2本の模擬v3ログでCRC、6,000行ずつのCSV変換、書込表、8,192 B中断後のブラウザ再開と全バイト一致を確認。旧版v2の判断CSVも一致。模擬ログは `.pio/grid45j_verify/` に隔離。実際の軌道や実機負荷の改善は未検証。
+- ほかに制御・停止・送信回数、カメラと余剰PSRAMなしの保存、満杯と遅延書込、Web表示、単体取得8件、変換互換性、走行診断9件、方眼の固定3,276条件・乱数3,600条件を確認。ビルドは専用作業場所で `PLATFORMIO_BUILD_FLAGS=-DGRID_LINE_TRIAL=1`、`PLATFORMIO_BUILD_DIR=.pio/build-grid45j`、PlatformIO `atoms3cam-foot-periodic40`。firmware.bin は2,193,984 B、SHA256 `2CC91B071260DC23B70E1019CF098E808A3A1DB035164EBEF8223173D16C2DC7`。
+- 次はUSB単独・モータ無駆動で書き込み、起動、カメラを確認してから通常の1走。受取・対象線・向きのみの区分、電流差、計算時間と5 ms枠の欠落、足更新間隔と転送を確認する。
+
 ### 12月14日　方眼の方向と横位置を別に扱うPC試験
 
 - 45°機の専用ブランチ。実機は `grid45i` のまま。PC用の候補は `analysis/measurement/grid_heading_study.h`、模擬床の試験は `test/test_grid_line.cpp`。実行例は `g++ -std=c++17 -O2 -Isrc test/test_grid_line.cpp -o grid-test.exe` の後に `.\grid-test.exe`。本体の実行ファイルには含まれない。足の画像処理、電流上限、エネルギー式は変更していない。

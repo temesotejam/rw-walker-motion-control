@@ -26,6 +26,8 @@ def write_decision_log(path, block, decisions, writes, build_id='PC fixture'):
     """Construct a v56 transport independently of the decoder's extension struct constants."""
     whole = block['policy'] in ('step_energy_whole_body_v3','step_energy_support_work_v4','step_energy_rocker_work_v5')
     row_bytes = 160 if whole else 144
+    if block['policy']=='step_energy_grid_v1':
+        row_bytes=184 if block['revision']==3 else 160
     metadata = json.dumps({'diagnostic_build_id':build_id,'step_energy_audit':block,
                            'walking_energy':{'revision':block['policy'],
                                              'control_math_revision':{'step_energy_rocker_work_v5':25,'step_energy_support_work_v4':24,'step_energy_whole_body_v3':23,
@@ -98,6 +100,36 @@ int main(int argc,char** argv) {
 
 @unittest.skipUnless(has_physics, 'install optional simulator dependencies')
 class WalkRunDiagnosticsTests(unittest.TestCase):
+    def test_grid_comparison_is_separate_from_actual_current(self):
+        block = dict(revision=3,policy='step_energy_grid_v1',available=True,start_sign=1,period_us=5000,
+                     initial_left_rad=0.,initial_right_rad=0.,epoch_boot_us=321000,seal_boot_us=420000,
+                     count=1,dropped=0,capacity=6000,write_count=0,write_dropped=0,write_capacity=6064)
+        row = bytearray(160)
+        struct.pack_into('<f',row,80,float('nan'))  # live grid target absent
+        struct.pack_into('<hhH',row,136,91,15,0xcc00)
+        shadow=struct.pack('<IiffhHBBbB',44,0,.01,float('nan'),77,31,1,7,0,9)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            for rev,extension in ((2,b''),(3,shadow)):
+                block['revision']=rev
+                source=folder/'fixture.rwlog'
+                write_decision_log(source,block,bytes(row)+extension,[])
+                with redirect_stdout(io.StringIO()):
+                    converter.convert(source,folder)
+                result=diag.step_observation(folder,{'step_energy_audit':block},dict(readback=diag.series({},1)),321000)
+                recorded=dict(zip(result['decision_columns'],result['decisions'][0]))
+                self.assertEqual(recorded['submitted_ma'],91)
+                self.assertIsNone(recorded['sensor_replay_ma'])
+                if rev==2:
+                    self.assertNotIn('grid_shadow',result)
+                    continue
+                self.assertEqual(recorded['grid_match'],'ambiguous')
+                self.assertEqual(recorded['shadow_delta_ma'],-14)
+                self.assertFalse(result['grid_shadow']['applied'])
+                self.assertEqual(result['grid_shadow']['bearing_only'],1)
+                self.assertEqual(result['grid_shadow']['received'],1)
+                self.assertEqual(result['grid_shadow']['live_used'],0)
+
     @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
     def test_missed_crossing_retains_support_and_foot_peak_does_not_cut_work(self):
         with tempfile.TemporaryDirectory() as tmp:

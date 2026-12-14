@@ -3,8 +3,16 @@
 #include <cstdint>
 #include <cstring>
 #include "walking/step_energy_policy.h"
+#if GRID_LINE_TRIAL
+#include "walking/grid_shadow.h"
+#endif
 
 namespace step_energy_log {
+#if GRID_LINE_TRIAL
+constexpr unsigned kRevision=3;
+#else
+constexpr unsigned kRevision=2;
+#endif
 constexpr uint16_t kRows = 6000;  // 30 seconds at 5 ms, one decision per slot.
 constexpr uint16_t kWrites = kRows + 64;  // Includes worker zeros and END_SYNC.
 
@@ -14,9 +22,12 @@ struct Io {
   int16_t submitted_ma=0, applied_ma=0;
   uint16_t guard_mask=0;
   bool evaluated=false, submit_called=false, submit_ok=false;
+#if GRID_LINE_TRIAL
+  grid_study::Record shadow;
+#endif
 };
 
-// RWLOG v56 event rows, layout revision 2. Input doubles preserve every bit
+// RWLOG v56 event rows, revision 2 prefix. Input doubles preserve every bit
 // used by the policy. Term snapshots are float32; the signed queued mA is exact.
 struct Row {
   double angle_rad, rate_rad_s, yaw_right_rad, encoder_rpm, left_rad, right_rad;
@@ -29,8 +40,16 @@ struct Row {
   uint16_t bits;
   int8_t swing_side, event;
   float hip_mm_s, pitch_ahead_rad, work_cap_mj, commanded_stroke_work_mj;
+#if GRID_LINE_TRIAL
+  grid_study::Record shadow;
+#endif
 };
-static_assert(sizeof(Row)==160 && offsetof(Row, tick)==104 && offsetof(Row, bits)==140 && offsetof(Row, hip_mm_s)==144,
+#if GRID_LINE_TRIAL
+static_assert(offsetof(Row, shadow)==160 && sizeof(Row)==184,"RWLOG grid comparison layout");
+#else
+static_assert(sizeof(Row)==160,"RWLOG original whole-body layout");
+#endif
+static_assert(offsetof(Row, tick)==104 && offsetof(Row, bits)==140 && offsetof(Row, hip_mm_s)==144,
               "RWLOG whole-body decision layout");
 
 enum WriteKind : uint8_t { CurrentWrite=1, InitializeZero=2, ExpiredBeforeWrite=3, LeaseZero=4,
@@ -57,7 +76,11 @@ inline Row encode(const step_energy::Sensors& s, const step_energy::Decision& d,
           float(d.raw_ma),float(d.requested_ma),float(d.rpm_room),float(d.output_ma),
           s.tick,io.decision_us,s.capture_us,io.left_sequence,io.right_sequence,io.request_sequence,
           io.applied_sequence,io.applied_boot_us,io.submitted_ma,io.applied_ma,bits,d.swing_side,d.event,
-          d.body.hip_mm_s,d.body.pitch_ahead_rad,float(d.work_cap_mj),float(d.commanded_stroke_work_mj)};
+          d.body.hip_mm_s,d.body.pitch_ahead_rad,float(d.work_cap_mj),float(d.commanded_stroke_work_mj),
+#if GRID_LINE_TRIAL
+          io.shadow,
+#endif
+          };
 }
 
 // Borrow the unused tail of the existing sample allocation. No heap growth,

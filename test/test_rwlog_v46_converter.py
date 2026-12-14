@@ -157,6 +157,41 @@ def check_periodic_foot_receipts() -> None:
     assert next(converter.periodic_foot_rows(conflicted, 1))['left_receipt_status'] == 'ambiguous_source'
 
 
+def check_grid_comparison():
+    # Independent wire format. -73 mA live, zero in the observer, then an
+    # inhibited tick where the comparison is absent, not a zero command.
+    live = bytearray(160)
+    struct.pack_into('<h',live,136,-73)
+    struct.pack_into('<H',live,140,0xcc00)
+    ext = struct.pack('<IiffhHBBbB',51,99000,.012,133.25,0,38,2,7,1,11)
+    blank = struct.pack('<IiffhHBBbB',0,-1,float('nan'),float('nan'),0,3,0,0,0,0)
+    def unpack(folder, revision, data):
+        h = dict(format_version=56,event_count=2,summary_count=0,summary_row_size=12,
+                 event_row_size=len(data)//2,crc_offset=len(data),samples_offset=0,
+                 summaries_offset=0,events_offset=0,sample_count=0,log_sample_size=172)
+        b = dict(policy='step_energy_grid_v1',revision=revision,available=True,count=2,capacity=6000,
+                 dropped=0,write_count=0,write_capacity=6064,write_dropped=0,epoch_boot_us=1,seal_boot_us=2)
+        converter.write_step_energy(data,h,{'step_energy_audit':b},folder)
+        with (folder/'step_energy_decisions.csv').open() as f:
+            return list(csv.DictReader(f))
+    with tempfile.TemporaryDirectory() as tmp:
+        folder=Path(tmp)
+        old,_=unpack(folder,2,live+bytes(160))
+        assert old['submitted_ma']=='-73' and 'shadow_mode' not in old
+        first,last=unpack(folder,3,live+ext+bytes(160)+blank)
+        assert first['shadow_mode']=='stripe' and first['grid_match']=='match' and first['shadow_used']=='1'
+        assert first['shadow_current_ma']=='0' and first['shadow_delta_ma']=='73'
+        assert first['grid_rx_us']=='99000' and first['grid_rx_sequence']=='51' and first['shadow_cost_us']=='38'
+        assert first['grid_matched_y_px']=='133.25' and first['submitted_ma']=='-73'
+        assert last['grid_rx_us']==last['shadow_current_ma']==last['shadow_delta_ma']==''
+        try:
+            unpack(folder,3,live+bytes(160))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('wrong decision row size accepted')
+
+
 if __name__ == "__main__":
     check(44)
     check(45)
@@ -170,4 +205,5 @@ if __name__ == "__main__":
     check_compact_angles(53)
     check_compact_angles(54)
     check_periodic_foot_receipts()
+    check_grid_comparison()
     print("RWLOG v44-v54 compatibility including MEKF roll and pitch passed")

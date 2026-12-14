@@ -26,7 +26,7 @@ import whole_body_energy as whole_body
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
-from convert_rwlog_to_csv import (convert, periodic_foot_rows, STEP_ENERGY_POLICIES, STEP_ENERGY_TRANSFER, WHOLE_BODY_POLICIES, SUPPORT_WORK_POLICY, ROCKER_WORK_POLICY, step_energy_layout,
+from convert_rwlog_to_csv import (convert, periodic_foot_rows, STEP_ENERGY_POLICIES, STEP_ENERGY_TRANSFER, WHOLE_BODY_POLICIES, SUPPORT_WORK_POLICY, ROCKER_WORK_POLICY, GRID_POLICY, step_energy_layout,
                                   STEP_ENERGY_FLAG_NAMES, STEP_ENERGY_WRITE_FIELDS)
 
 DT = plant.SAMPLE
@@ -413,6 +413,10 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
         result['pc_step_energy_internal_state'] = 'unsupported decision archive revision or policy'
         return result
     fields = layout[1]
+    grid = block['policy']==GRID_POLICY
+    shadow = grid and block['revision']==3
+    if shadow:
+        fields += ('shadow_evaluated','shadow_valid','shadow_used','shadow_delta_ma')
     is_whole = block['policy'] in WHOLE_BODY_POLICIES
     result.update(policy=block['policy'], configuration=block)
     if block.get('available') is False:
@@ -452,7 +456,9 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
     settings = step_model.TRANSFER_V2 if block['policy'] == STEP_ENERGY_TRANSFER else step_model.FROZEN
     replay = algebra_start = None
     timing_probe = (meta.get('diagnostic_build_id') or '').endswith(('step6-timing1','step6-timing2','step6-footcal1','step6-course1'))
-    if start in (-1,1) and block.get('period_us')==5000:
+    # The older Python STEP4 model cannot reproduce the grid policy. Keep
+    # actual and counterfactual decisions distinct; use C++ for grid replay.
+    if not grid and start in (-1,1) and block.get('period_us')==5000:
         if block['policy'] == ROCKER_WORK_POLICY:
             replay = whole_body.RockerWork(start, sink.append, timing_probe=timing_probe,
                                           uncapped_course=(meta.get('diagnostic_build_id') or '').endswith('step6-course1'))
@@ -468,7 +474,7 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
             algebra_start.set_aligned_feet(block['initial_left_rad'],block['initial_right_rad'])
     inspected = []
     sensors_errors, algebra_errors = [], []
-    term_errors = {field:[] for field in fields[6:20]+(fields[-2:] if is_whole else ())}
+    term_errors = {} if grid else {field:[] for field in fields[6:20]+(fields[-2:] if is_whole else ())}
     discrete_errors = dict.fromkeys(('swing_side','event' if is_whole else 'input_side','torque_limited','rpm_limited'),0)
     validity_disagreements = 0
     accept_counts = {}
@@ -528,7 +534,7 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
             else:
                 predicted = None
             sink.clear()
-        if valid and evaluated:
+        if valid and evaluated and not grid:
             work = value('target_mj')-value('energy_mj')+sum(value(k) for k in ('loss_mj','correction_mj','yaw_mj'))
             if block['policy'] == ROCKER_WORK_POLICY:
                 work = value('swing_side')*value('commanded_stroke_work_mj')
@@ -593,7 +599,8 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
             status = 'not_submitted'
         accept_counts[status] = accept_counts.get(status,0)+1
         # Preserve exact double sensor inputs even when clipping masks their errors in the output.
-        stored = [(int(r[name]) if 20<=i<33 else float(r[name])) if r.get(name) not in ('',None) else None
+        stored = [(r[name] if name in ('shadow_mode','grid_match') else
+                   int(r[name]) if 20<=i<33 else float(r[name])) if r.get(name) not in ('',None) else None
                   for i,name in enumerate(fields)]
         lag = 1000.*(wrote-decision) if wrote is not None else None
         derived = [predicted,algebra,lag,measured_ma,read_lag]
@@ -616,6 +623,20 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
     active = [r for r in decisions if int(r['valid']) and not int(r['fore_aft_guard'])]
     def samples(field):
         return np.array([float(r[field]) for r in active])
+    if shadow:
+        compared = [r for r in decisions if int(r['shadow_valid']) and int(r['submit_ok'])]
+        used = [r for r in compared if int(r['shadow_used'])]
+        costs = [int(r['shadow_cost_us']) for r in decisions if int(r['submit_ok'])]
+        result['grid_shadow'] = dict(
+            applied=False, compared=len(compared),
+            live_used=sum(bool(r['grid_target_rad']) for r in decisions),
+            bearing_only=sum(r['shadow_mode']=='bearing' for r in used),
+            stripe=sum(r['shadow_mode']=='stripe' for r in used),
+            changed=sum(int(r['shadow_delta_ma'])!=0 for r in compared),
+            max_abs_delta_ma=max((abs(int(r['shadow_delta_ma'])) for r in compared),default=None),
+            cost_p95_us=q(costs,95), cost_max_us=max(costs,default=None),
+            received=sum(bool(r['grid_rx_us']) for r in decisions),
+            ambiguous=sum(r['grid_match']=='ambiguous' for r in decisions))
     if block['policy'] == ROCKER_WORK_POLICY:
         events = np.array([int(row['event']) for row in active], dtype=int)
         result['stationary_recovery'] = {

@@ -56,6 +56,12 @@ WHOLE_BODY_POLICIES = (WHOLE_BODY_POLICY, SUPPORT_WORK_POLICY, ROCKER_WORK_POLIC
 STEP_ENERGY_POLICIES = (STEP_ENERGY_POLICY, STEP_ENERGY_TRANSFER, *WHOLE_BODY_POLICIES)
 STEP_ENERGY_DECISION = struct.Struct('<6d14fIIiIIIIIhhHbb')
 WHOLE_BODY_DECISION = struct.Struct(STEP_ENERGY_DECISION.format+'4f')
+GRID_SHADOW_DECISION = struct.Struct(WHOLE_BODY_DECISION.format+'IiffhHBBbB')
+GRID_SHADOW_FIELDS = ('grid_rx_sequence','grid_rx_us','shadow_reference_rad','grid_matched_y_px',
+                      'shadow_current_ma','shadow_cost_us','shadow_mode','shadow_flags','shadow_event','grid_match')
+GRID_SHADOW_MODES = ('gyro','bearing','stripe')
+GRID_MATCHES = ('','late','invalid_view','no_attitude','out_of_order','no_anchor','inconsistent',
+                'lost','timeout','ambiguous','no_match','match')
 STEP_ENERGY_FIELDS = (
     'angle_rad', 'rate_rad_s', 'yaw_right_rad', 'encoder_rpm', 'left_rad', 'right_rad',
     'phase_rad', 'phase_rate_rad_s', 'step_mm', 'target_mj', 'energy_mj', 'loss_mj',
@@ -74,8 +80,11 @@ STEP_ENERGY_WRITE_FIELDS = ('sequence', 'boot_us', 'current_ma', 'ok', 'kind')
 
 def step_energy_layout(block):
     if isinstance(block,dict):
-        if block.get('revision')==2 and block.get('policy')==GRID_POLICY:
-            return WHOLE_BODY_DECISION, tuple('grid_target_rad' if f=='yaw_mj' else f for f in WHOLE_BODY_FIELDS)
+        if block.get('policy')==GRID_POLICY and block.get('revision') in (2,3):
+            grid_fields=tuple('grid_target_rad' if f=='yaw_mj' else f for f in WHOLE_BODY_FIELDS)
+            if block['revision']==3:
+                return GRID_SHADOW_DECISION, grid_fields+GRID_SHADOW_FIELDS
+            return WHOLE_BODY_DECISION, grid_fields
         if block.get('revision')==2 and block.get('policy') in WHOLE_BODY_POLICIES:
             return WHOLE_BODY_DECISION, WHOLE_BODY_FIELDS
         if block.get('revision')==1 and block.get('policy') in (STEP_ENERGY_POLICY,STEP_ENERGY_TRANSFER):
@@ -105,12 +114,25 @@ def write_step_energy(data, header, metadata, out_dir):
         raise ValueError('StepEnergy archive count, capacity, offsets or record size mismatch')
     with (out_dir/'step_energy_decisions.csv').open('w', encoding='utf8',newline='') as stream:
         writer = csv.writer(stream)
-        writer.writerow(fields+STEP_ENERGY_FLAG_NAMES)
+        shadow=record is GRID_SHADOW_DECISION
+        extra=('shadow_evaluated','shadow_valid','shadow_used','shadow_delta_ma') if shadow else ()
+        writer.writerow(fields+STEP_ENERGY_FLAG_NAMES+extra)
         for item in record.iter_unpack(memoryview(data)[header['events_offset']:header['crc_offset']]):
             bits = item[30]
             # Unavailable/inactive sensor values can be NaN; keep them visibly missing in CSV.
             row = [value if math.isfinite(value) else '' for value in item]
-            writer.writerow(row + [(bits>>n)&1 for n in range(len(STEP_ENERGY_FLAG_NAMES))])
+            flags=[(bits>>n)&1 for n in range(len(STEP_ENERGY_FLAG_NAMES))]
+            if shadow:
+                seq,rx,ref,matched,ma,cost,mode,state,event,result=item[-10:]
+                if mode>=len(GRID_SHADOW_MODES) or result>=len(GRID_MATCHES) or state & ~31:
+                    raise ValueError('Unknown grid comparison mode, result or flags')
+                valid=bool(state&2)
+                # A zero simulated current is a decision. An inhibited slot is blank.
+                row[-10:]=[seq if result else '',rx if rx>=0 else '',row[-8],row[-7],
+                           ma if valid else '',cost,GRID_SHADOW_MODES[mode] if state or result else '',
+                           state,event if valid else '',GRID_MATCHES[result]]
+                flags.extend([state&1,int(valid),(state>>2)&1,ma-item[28] if valid else ''])
+            writer.writerow(row + flags)
     with (out_dir/'step_energy_writes.csv').open('w', encoding='utf8',newline='') as stream:
         writer = csv.writer(stream)
         writer.writerow(STEP_ENERGY_WRITE_FIELDS)

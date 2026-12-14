@@ -20,12 +20,16 @@ void ExperimentRunner::beginStepEnergyWalking() {
 #if GRID_LINE_TRIAL
   step_grid_guide_=grid_line::Guide{};
   step_grid_={};
+  step_grid_received_us_=0;
   step_grid_sequence_=0;
 #endif
   const auto& aligned = gait_turn_run_.alignedStart();
   const double left = aligned.valid() ? aligned.left() * step_energy::kRad : NAN;
   const double right = aligned.valid() ? aligned.right() * step_energy::kRad : NAN;
   if (aligned.valid()) step_energy_policy_.setAlignedFeet(left, right);
+#if GRID_LINE_TRIAL
+  step_grid_shadow_.begin(sign,left,right);
+#endif
   const auto& attitude = status_.mekf_attitude;
   step_body_motion_.reset(attitude.valid ? -mekf6::unitQuaternionRollRad(attitude.quaternion) : NAN, left, right);
   step_foot_capture_us_ = -1;
@@ -102,7 +106,8 @@ void ExperimentRunner::updateStepEnergyWalking(const RollerTelemetry& feedback) 
   if (step_foot_capture_us_>=0) step_body_motion_.feet(step_foot_capture_us_,step_left_rad_,step_right_rad_);
 #if GRID_LINE_TRIAL
   const auto& grid=step_grid_;
-  if (grid.run_id==status_.run_id && grid.sequence!=step_grid_sequence_) {
+  const bool new_grid=grid.run_id==status_.run_id && grid.sequence!=step_grid_sequence_;
+  if (new_grid) {
     step_grid_sequence_=grid.sequence;
     if (grid.frame_us>=step_energy_epoch_us_ && grid.frame_us<=now && now-grid.frame_us<=grid_line::kFreshUs) {
       const int32_t stamp=static_cast<int32_t>(grid.frame_us-step_energy_epoch_us_);
@@ -131,6 +136,18 @@ void ExperimentRunner::updateStepEnergyWalking(const RollerTelemetry& feedback) 
   io.submit_ok = roller_->setStepEnergyCurrentMa(io.submitted_ma, &io.request_sequence);
   if (!io.submit_ok) guard |= SendFailed;
   io.guard_mask = guard;
+#if GRID_LINE_TRIAL
+  // The live request and guard outcome are final. Skip the comparison on a
+  // failed submission, so it cannot delay the emergency stop.
+  if (io.submit_ok) {
+    const auto started=esp_timer_get_time();
+    if (new_grid)
+      step_grid_shadow_.observe(io.shadow,grid,step_grid_received_us_,step_energy_epoch_us_,now,step_body_motion_);
+    step_grid_shadow_.evaluate(io.shadow,sensors,decision.body,time_us,io.evaluated);
+    const auto cost=esp_timer_get_time()-started;
+    io.shadow.cost_us=cost>65535 ? 65535 : uint16_t(cost);
+  }
+#endif
   logger_->recordStepEnergy(sensors, decision, io);
   if (!io.submit_ok) {
     requestEmergencyStop("step_energy_current_queue_failed");

@@ -366,11 +366,12 @@ vm.runInContext(code,context);
     assert.match(element('work-description').textContent,/左右5°/);
     assert.match(element('run-model').textContent,/角速度に逆らう/);
   }
-  for (const suffix of ['grid45a','grid45b','grid45c','grid45d','grid45e','grid45f','grid45g','grid45h','grid45i']) {
+  for (const suffix of ['grid45a','grid45b','grid45c','grid45d','grid45e','grid45f','grid45g','grid45h','grid45i','grid45j']) {
     gate.diagnostic_build_id='walking-support-transfer-v39-walk8-step6-'+suffix;
     vm.runInContext('adoptStatus(gate);render(gate);renderWalkingProfile(stepEnergyProfile(gate))',context);
     assert.strictEqual(element('walking-start-direction').hidden,false);
     assert.match(element('work-description').textContent,/白い実線/);
+    assert.strictEqual(element('work-description').textContent.includes('比較用に記録'),suffix==='grid45j');
     assert.match(element('run-percent').textContent,/追跡が途切れても歩行は続きます/);
   }
   gate.diagnostic_build_id='walking-support-transfer-v39-walk8-phase6-start1';

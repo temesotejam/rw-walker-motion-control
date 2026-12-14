@@ -13,6 +13,7 @@ int main() {
   assert(!a.begin(memory.data(),10000,0,epoch,1,0.,0.));
   assert(!a.begin(memory.data(),memory.size(),memory.size()-Archive::kBytes+1,epoch,1,0.,0.));
   assert(a.begin(memory.data(),memory.size(),1720000,epoch,1,0.,0.));
+  assert(a.sample_bytes>=21000*172); // 42 s including both sync windows at 500 Hz
   assert(!a.begin(memory.data(),memory.size(),0,epoch,1,0.,0.));
   step_energy::Policy law;
   law.reset(1);
@@ -21,6 +22,12 @@ int main() {
     Io io{}; io.evaluated=true; io.decision_us=tick*5000+247;
     io.submit_called=true; io.submit_ok=true; io.guard_mask=256; io.request_sequence=tick+1;
     auto decision=law.step(s,whole_body::Motion{},io.decision_us);
+#if GRID_LINE_TRIAL
+    io.shadow.sequence=tick+4;
+    io.shadow.receipt_us=io.decision_us-100;
+    io.shadow.ma=-127;
+    io.shadow.flags=grid_study::Evaluated|grid_study::Valid;
+#endif
     a.add(encode(s,decision,io));
     a.addWrite(epoch+io.decision_us,{tick+1,epoch+io.decision_us+52,7,1,CurrentWrite});
   }
@@ -35,6 +42,9 @@ int main() {
   Row first,last; std::memcpy(&first,a.rows,sizeof(first)); std::memcpy(&last,a.rows+(kRows-1)*sizeof(last),sizeof(last));
   assert(first.tick==0 && last.tick==5999 && last.decision_us==29995247 && last.capture_us==29965000);
   assert(last.left_rad==.11 && last.yaw_right_rad==.01 && last.request_sequence==6000);
+#if GRID_LINE_TRIAL
+  assert(last.shadow.sequence==6003 && last.shadow.ma==-127 && last.shadow.receipt_us==29995147);
+#endif
   assert((last.bits&0xc5ff)==(256u | (1u<<10) | (1u<<14) | (1u<<15)));
   Write stop; std::memcpy(&stop,a.writes+6000*sizeof(stop),sizeof(stop)); assert(stop.ok && stop.kind==LeaseZero);
 

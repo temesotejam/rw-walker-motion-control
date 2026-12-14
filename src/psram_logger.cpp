@@ -554,7 +554,9 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
 #endif
   if (continuous_step) {
 #if GRID_LINE_TRIAL
-    json+="\"steering\":{\"enabled\":true,\"heading_enabled\":true,\"feedback_enabled\":true,\"profile\":\"grid45i\","
+    json+="\"steering\":{\"enabled\":true,\"heading_enabled\":true,\"feedback_enabled\":true,\"profile\":\"grid45j\","
+          "\"live_guide\":\"grid45i\",\"shadow_guide\":\"bearing_stripe_v1\",\"shadow_applied\":false,"
+          "\"grid_receipt\":\"first_control_snapshot_since_epoch_us\","
           "\"grid_delivery\":\"after_foot_publication\",\"grid_us_zero\":\"no_completed_observation\","
           "\"grid_ready_age_us\":\"frame_to_grid_result_before_publication\","
           "\"grid_fresh_us\":110000,\"grid_identity_us\":400000,\"grid_confirmations\":3,"
@@ -648,11 +650,11 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
       snprintf(right,sizeof(right),"%.17g",step_archive_.initial_right);
     }
     char audit[512];
-    snprintf(audit,sizeof(audit),"\"step_energy_audit\":{\"revision\":2,\"policy\":\"%s\",\"available\":%s,"
+    snprintf(audit,sizeof(audit),"\"step_energy_audit\":{\"revision\":%u,\"policy\":\"%s\",\"available\":%s,"
         "\"epoch_boot_us\":%lu,\"seal_boot_us\":%lu,\"start_sign\":%d,\"period_us\":5000,\"lease_us\":50000,"
         "\"initial_left_rad\":%s,\"initial_right_rad\":%s,\"count\":%lu,\"capacity\":%u,\"dropped\":%lu,"
         "\"write_count\":%lu,\"write_capacity\":%u,\"write_dropped\":%lu},",
-        step_energy::kPolicyId,step_archive_.rows?"true":"false",(unsigned long)step_archive_.epoch,
+        step_energy_log::kRevision,step_energy::kPolicyId,step_archive_.rows?"true":"false",(unsigned long)step_archive_.epoch,
         (unsigned long)step_archive_.sealed_us,step_archive_.start_sign,left,right,(unsigned long)step_archive_.count,
         unsigned(step_energy_log::kRows),(unsigned long)step_archive_.dropped,(unsigned long)step_archive_.write_count,
         unsigned(step_energy_log::kWrites),(unsigned long)step_archive_.write_dropped);

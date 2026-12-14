@@ -273,7 +273,7 @@ static bool controlStep(void*) {
     }
 #if GRID_LINE_TRIAL
     // Grid results can arrive after the control task has seen both feet.
-    runner.observeGrid(fs.grid);
+    runner.observeGrid(fs.grid,foot_observed_us);
 #endif
 #endif
 #if defined(FOOT_SUPPORT_ASSIST) && FOOT_SUPPORT_ASSIST

@@ -1,7 +1,7 @@
 // Exercise the firmware's sparse detector, gyro association and energy policy.
 #define GRID_LINE_TRIAL 1
 #include "walking/grid_line.h"
-#include "../analysis/measurement/grid_heading_study.h"
+#include "walking/grid_shadow.h"
 #include "step_energy_log.h"
 #include <cassert>
 #include <cstdio>
@@ -310,7 +310,7 @@ void randomGuidance() {
     assert(total>=3500 && tracked[1]>900 && direction>1500 && wrong[1]<wrong[0]);
 }
 
-// Separate PC-only candidate, never included from src/.
+// This observer has no path to the driver.
 void compareGuidance() {
     using Study = grid_study::Guide;
     using grid_line::View;

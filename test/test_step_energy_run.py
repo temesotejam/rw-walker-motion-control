@@ -98,6 +98,8 @@ struct ExperimentRunner {
 #if GRID_LINE_TRIAL
     grid_line::Observation step_grid_;
     grid_line::Guide step_grid_guide_;
+    grid_study::Comparison step_grid_shadow_;
+    uint64_t step_grid_received_us_=0;
     uint32_t step_grid_sequence_=0;
 #endif
     whole_body::Observer step_body_motion_;
@@ -210,6 +212,10 @@ void guards_and_stop() {
     assert(has(bad,64|(1u<<10)) && !has(bad,1u<<11) && bad.submitted_ma==0); r.real_roller.fb.speed_rpm=0;
     assert(t.run(50000).submitted_ma!=0);
     r.real_roller.accept=false; auto failed=t.run(55000); assert(has(failed,128|(1u<<14)) && !has(failed,1u<<15));
+#if GRID_LINE_TRIAL
+    assert(wheel.shadow.flags==0 && guard.shadow.flags==0 && failed.shadow.flags==0);
+    assert(bad.shadow.flags==grid_study::Evaluated);
+#endif
     assert(r.status_.state==ExperimentState::ESTOP && r.status_.last_error=="step_energy_current_queue_failed");
     assert(r.real_roller.current==0 && !r.status_.pulse_active && !r.energy_control_autonomous_pulse_authorized_ && r.real_logger.done);
     auto count=r.real_logger.rows.size(); r.real_roller.accept=true; t.run(65000); assert(r.real_logger.rows.size()==count);
@@ -336,7 +342,7 @@ void stationary_support_recovery() {
 void observed_turns() {
     Trial t; auto& r=t.r; t.arm();
 #if GRID_LINE_TRIAL
-    unsigned used=0;
+    unsigned used=0, different=0;
 #endif
     for(unsigned tick=0;tick<410;++tick) {
         const double phase=tick*.005*2*step_energy::kPi;
@@ -353,9 +359,21 @@ void observed_turns() {
             r.step_grid_.view={103.f,0.f,32.f,uint8_t(tick<300 ? 0x1c : 0)};
             r.step_grid_.run_id=frame.run_id;
             r.step_grid_.frame_us=frame.image_us;
+            r.step_grid_received_us_=t.origin+5000*tick;
             r.step_grid_.sequence=frame.sequence;
         }
         const auto& row=t.run(5000*tick);
+        const auto& sh=row.shadow;
+        assert(r.real_roller.seq==tick+1 && r.real_roller.current==row.submitted_ma);
+        if(tick%15==1){
+            assert(sh.sequence==r.step_grid_.sequence && sh.receipt_us==int(tick)*5000);
+            assert(sh.result==(tick<300?grid_study::Match:grid_study::InvalidView));
+        }else assert(!sh.sequence && sh.receipt_us==-1 && sh.result==grid_study::NoUpdate);
+        if(sh.flags&grid_study::Used){
+            assert(sh.mode==grid_study::Guide::Stripe && tick<301 && std::isfinite(sh.reference_rad));
+            different+=sh.ma!=row.submitted_ma;
+        }
+        if(tick>=301)assert(sh.mode==grid_study::Guide::Gyro && std::isnan(sh.reference_rad));
         // The v56 grid policy stores grid_target_rad in this legacy slot.
         if(tick>=301 || tick<31) assert(std::isnan(row.yaw_mj));
         if(std::isfinite(row.yaw_mj)) {
@@ -368,7 +386,7 @@ void observed_turns() {
 #endif
     }
 #if GRID_LINE_TRIAL
-    assert(used>80);
+    assert(used>80 && different>10);
 #endif
     assert(r.gait_turn_run_.sides==std::vector<int>({1,-1,1,-1}));
     for(unsigned i=0;i<4;++i) assert(r.gait_turn_run_.times[i]>=250+i*500 && r.gait_turn_run_.times[i]<=255+i*500);
