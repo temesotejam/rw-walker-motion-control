@@ -110,10 +110,10 @@ function footTargetWalking(s = latest) {
   return stepEnergyWalking(s) || /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c|grid45[a-m])|step7-(?:black|gyro)45a|step8-(?:cadence45[ab]|gyro45a))$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c|grid45[a-m])|step7-(?:black|gyro)45a|step8-(?:cadence45[abc]|gyro45a))$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyProfile(s) {
-  if (/step8-cadence45[ab]$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v3';
+  if (/step8-cadence45[abc]$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v3';
   if (/step8-gyro45a$/.test(s?.diagnostic_build_id)) return 'step_energy_rocker_work_v7';
   if (/step7-black45a$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v2';
   if (/step7-gyro45a$/.test(s?.diagnostic_build_id)) return 'step_energy_rocker_work_v6';
@@ -124,7 +124,11 @@ function stepEnergyProfile(s) {
   if (s?.diagnostic_build_id?.endsWith('step4-start1')) return 'step_energy_whole_body_v3';
   return s?.diagnostic_build_id?.endsWith('step3-start1') ? 'step_energy_transfer_v2' : 'step_energy_frozen_v1';
 }
+function fixedSmallSway(s = latest) {
+  return s?.diagnostic_build_id?.endsWith('step8-cadence45c') === true;
+}
 function stepGoalText(s = latest) {
+  if (fixedSmallSway(s)) return '遊脚の振り出し基準1.25 mm（足角から換算）';
   const profile = stepEnergyProfile(s);
   if (profile === 'step_energy_grid_v3' || profile === 'step_energy_rocker_work_v7')
     return '遊脚の振り出し基準を0から2.5 mmまで徐々に変更（足角から換算）';
@@ -404,7 +408,9 @@ function render(s) {
   renderGaitTurn(s.gait_turn);
   if (singleWalkingBuild(s)) {
     $('work-title').textContent = '歩行のエネルギー制御';
-    $('work-description').textContent = stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_grid_v3'
+    $('work-description').textContent = fixedSmallSway(s)
+      ? '両足をそろえ、白い紙の幅4 mmの黒帯を両足の中央に通してください。胴体の揺れは1.7°相当のエネルギーを目標に保ちます。黒帯が見えない間はジャイロで向きを補正します。'
+      : stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_grid_v3'
       ? '両足をそろえ、白い紙の幅4 mmの黒帯を両足の中央に通してください。胴体の揺れを1.7°相当から始め、約2.4秒かけて歩行に移ります。黒帯を見失うとジャイロで向きを補正します。'
       : stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_rocker_work_v7'
       ? '両足をそろえて、胴体の揺れを1.7°相当から始めます。進路はジャイロで補正します。'
@@ -713,13 +719,18 @@ async function poll() {
 }
 function renderWalkingProfile(profile) {
   if (profile === 'step_energy_grid_v3' || profile === 'step_energy_rocker_work_v7') {
-    $('run-target').textContent = stepGoalText({walking_profile:profile});
-    $('run-model').textContent = '静止姿勢を基準に小さく揺れ始め、左右の揺れに必要なエネルギーを徐々に増やします。';
+    const small = profile === 'step_energy_grid_v3' && fixedSmallSway();
+    $('run-target').textContent = small ? stepGoalText() : stepGoalText({walking_profile:profile});
+    $('run-model').textContent = small
+      ? '静止姿勢を基準に、揺れの目標を1.7°相当で一定に保ちます。実際の角度は床や荷重の移り方で変わります。'
+      : '静止姿勢を基準に小さく揺れ始め、左右の揺れに必要なエネルギーを徐々に増やします。';
     $('run-percent').textContent = profile === 'step_energy_grid_v3'
       ? '黒帯の向きと中心位置で進路を補正します。黒帯が見えない間はジャイロを使います。両足を検出した最後の画像が250 msより古くなると通電を止めます。'
       : '左右の折り返しでの方位の平均を使い、揺れの中心を調節します。';
     $('run-adaptation').textContent = '左右の足の振り出し量から、次に加える仕事を調節します。表示値は床上の歩幅とは異なります。';
-    $('run-brake').textContent = '始動時は最大340 mA。通常上限は800 mA。455～550 rpmで同方向の指令を絞ります。';
+    $('run-brake').textContent = small
+      ? '最大260 mA。通常の指令変化は5 msごとに最大30 mA。制動、回転数制限と停止を優先します。'
+      : '始動時は最大340 mA。通常上限は800 mA。455～550 rpmで同方向の指令を絞ります。';
     return;
   }
   const gridEnergy = profile === 'step_energy_grid_v1' || profile === 'step_energy_grid_v2';

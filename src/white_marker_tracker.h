@@ -38,6 +38,10 @@ class WhiteMarker1DTracker {
     };
 public:
     explicit WhiteMarker1DTracker(int marker_id);
+#if GRID_LINE_TRIAL
+    // Set only after the independent upright calibration has locked.
+    void lockZero(float x) { zero_x_=x; }
+#endif
 
     WhiteMarkerObservation process(const uint8_t* gray);
     WhiteMarkerObservation process(const foot_image_rows::GrayRowView& gray);
@@ -105,6 +109,9 @@ private:
                   int* shared_contrast=nullptr, bool slide=false) const;
 
     int _id;
+#if GRID_LINE_TRIAL
+    float zero_x_=-1.f;
+#endif
     uint32_t _success_count = 0;
     uint32_t _fail_count = 0;
     bool _tracked = false;

@@ -29,7 +29,7 @@ static constexpr int kWhiteReferenceBRows[kWhiteReferenceRowCount] =
 static constexpr int kWhiteMarkerBCenterY = 160;
 
 #if GRID_LINE_TRIAL
-static constexpr char kWhiteDetectorRevision[] = "sparse_rows_45_foot_rim_v5";
+static constexpr char kWhiteDetectorRevision[] = "sparse_rows_45_foot_shape_v6";
 #else
 static constexpr char kWhiteDetectorRevision[] = "sparse_rows_identity_v3";
 #endif
@@ -90,6 +90,11 @@ static constexpr float kFootAngleAMinCalXPx = kFootAngleAZeroXPx - 45.f;
 static constexpr float kFootAngleAMaxCalXPx = kFootAngleAZeroXPx;
 static constexpr float kFootAngleBMinCalXPx = kFootAngleBZeroXPx - 45.f;
 static constexpr float kFootAngleBMaxCalXPx = kFootAngleBZeroXPx;
+#if GRID_LINE_TRIAL
+// Identity check, never clip an angle. The 5 degree stop corresponds to
+// 37.5 px. Allow a 6 degree calibrated span plus another 2 degrees.
+static constexpr float kMarkerTravelPx = (kFootCalibrationBodySpanDeg + 2.f) / kFootAngleADegPerPx;
+#endif
 
 // IMU diagnostics retained to validate body motion independently.
 static constexpr float kBodyTiltComplementaryTauS = 0.50f;

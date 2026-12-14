@@ -82,6 +82,11 @@ WhiteMarkerObservation WhiteMarker1DTracker::process(const foot_image_rows::Gray
                 if (c.contrast > candidates[global].contrast ||
                     (c.contrast == candidates[global].contrast && c.weight > candidates[global].weight)) global = i;
                 const float dx = fabsf(c.x - _last_x), dy = fabsf(c.y - _last_y);
+#if GRID_LINE_TRIAL
+                // A floor edge must not replace the track, even on the
+                // first frame after the 500 ms tracking memory expires.
+                if (zero_x_>=0.f && fabsf(c.x-zero_x_)>appcfg::kMarkerTravelPx) continue;
+#endif
                 if (recent && (dx > appcfg::kWhiteMaxTrackStepXPx || dy > appcfg::kWhiteMaxTrackStepYPx)) continue;
                 // Proximity is a modest preference; it cannot turn a weak
                 // nearby reflection into a stronger current-image detection.
@@ -255,6 +260,11 @@ WhiteMarkerObservation WhiteMarker1DTracker::processPreparedAt(const PreparedFea
                 if (c.contrast > candidates[global].contrast ||
                     (c.contrast == candidates[global].contrast && c.weight > candidates[global].weight)) global = i;
                 const float dx = fabsf(c.x - _last_x), dy = fabsf(c.y - _last_y);
+#if GRID_LINE_TRIAL
+                // A floor edge must not replace the track, even on the
+                // first frame after the 500 ms tracking memory expires.
+                if (zero_x_>=0.f && fabsf(c.x-zero_x_)>appcfg::kMarkerTravelPx) continue;
+#endif
                 if (recent && (dx > appcfg::kWhiteMaxTrackStepXPx || dy > appcfg::kWhiteMaxTrackStepYPx)) continue;
                 // Proximity is a modest preference; it cannot turn a weak
                 // nearby reflection into a stronger current-image detection.
@@ -443,6 +453,26 @@ void WhiteMarker1DTracker::evaluate(const foot_image_rows::GrayRowView& gray, in
         c.x = static_cast<float>(weighted_x) / weight; c.y = nominalCenterY() + dy;
         c.contrast = static_cast<float>(peak_value) / kScale; c.weight = static_cast<float>(weight) / kScale;
         c.peak = peak+foot_image_rows::kFirstX; c.width = width; c.min_y = c.max_y = static_cast<int>(c.y);
+#if GRID_LINE_TRIAL
+        if (upper) {
+            // A diagonal paper edge is also bright below two dark references.
+            // Look for the interior of the square and its leading dark rim
+            // using only rows already present in this DMA prefix.
+            const auto* top = gray.row(y-8);
+            const auto* bottom = gray.row(y+8);
+            const auto* above = gray.row(y-24);
+            if (!top || !bottom || !above) { weak.reason=MarkerDetectionReason::BadShape; continue; }
+            const int mid = int(c.x+.5f)-foot_image_rows::kFirstX;
+            const int l=max(0,mid-8), r=min(kWidth-1,mid+8);
+            const int inside=min(min(top[l],top[r]),min(bottom[l],bottom[r]));
+            int edge=255;
+            for (int j=14;j<=26;++j) edge=min(edge,int(bottom[max(0,mid-j)]));
+            const int surround=max(edge,int(max(above[l],above[r])));
+            if (2*(inside-surround) < appcfg::kWhitePeakMinContrast) {
+                weak.reason=MarkerDetectionReason::BadShape; continue;
+            }
+        }
+#endif
         // Adjacent height templates observing the same horizontal island are
         // one candidate, not competitors. Retain its strongest full-row view.
         int merge = -1;

@@ -10037,24 +10037,21 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
   if (stepEnergyWalking()) {
     json += ",\"walking_energy\":{\"revision\":\"";
     json += step_energy::kPolicyId;
-    json += "\",\"control_math_revision\":27,"
-            "\"target_foot_excursion_mm\":2.5,\"nominal_amplitude_deg\":[1.7,9.5],\"full_imbalance_amplitudes_deg\":[7.5,10.5],"
-            "\"launch_hold_s\":0.35,\"launch_ramp_s\":2,\"stiffness_half_period_s\":0.38,\"work_arc_deg\":[1.5,5],"
-            "\"launch_limit_mA\":340,\"launch_extra_roll_reference_deg\":2,\"foot_correction_bounds_mj\":[-0.45,0.55],"
-            "\"foot_window\":\"IMU_lean_at_exposure_over_2deg_three_frames_both_sides\",\"decision_period_us\":5000,"
-            "\"work_axis\":\"5deg_toward_logged_support_after_current_limit_before_rpm_taper\","
-            "\"energy_mj\":\"kinetic_plus_roll_potential_half_before_shifted_centre_or_kinetic_during_recovery\",\"crossing_speed_bounds_dps\":[53,75],"
-            "\"heading_source\":\"average_at_opposing_peaks\",\"foot_ahead_source\":\"measured_aligned_swing_foot\","
+    json += "\",\"control_math_revision\":28,"
+            "\"target_foot_excursion_mm\":1.25,\"nominal_amplitude_deg\":[1.7,1.7],"
+            "\"launch_hold_s\":0,\"launch_ramp_s\":0,\"stiffness_half_period_s\":0.32,\"work_arc_deg\":[1.7,1.7],"
+            "\"launch_limit_mA\":260,\"slew_mA_per_5ms\":30,\"foot_correction_bounds_mj\":[-0.12,0.12],"
+            "\"foot_window\":\"three_fresh_exposures_per_command_side\",\"decision_period_us\":5000,"
+            "\"work_axis\":\"1.7deg_toward_requested_support_before_rpm_taper\","
+            "\"energy_mj\":\"kinetic_plus_outgoing_potential\",\"assist_scale\":0.55,\"prediction_ms\":55,"
+            "\"heading_source\":\"opposing_side_mean\",\"heading_gain\":0.045,\"foot_ahead_source\":\"measured_aligned_swing_foot\","
             "\"pitch_ahead_positive\":\"forward\",\"hip_speed_role\":\"recorded_observer\","
-            "\"event_base_mask\":7,\"event_codes\":[\"hold\",\"roll_reversal\",\"unused\",\"unused\",\"missed_transfer\"],"
-            "\"recovery_flags\":{\"wheel_reserve\":8,\"return_work\":16,\"return_left\":32},"
-            "\"return_floor_flag\":64,\"return_floor_stage\":\"before_current_and_rpm_limits\","
-            "\"return_floor\":\"positive_work_within_speed_margin_toward_rest_lean\",\"centre_release_deg_s\":40,"
-            "\"nominal_loss_mj\":0.40,\"launch_loss_mj\":0.06,"
+            "\"event_base_mask\":7,\"event_codes\":[\"hold\",\"roll_reversal\",\"unused\",\"unused\",\"phase_timeout\"],"
+            "\"standstill_boost\":false,\"phase_timeout_ms\":300,\"brake_deg_s\":45,\"positive_work_fade_deg_s\":42,"
+            "\"nominal_loss_mj\":0.075,\"launch_loss_mj\":0.075,\"foot_gain_mj_per_mm\":0.006,\"foot_memory\":0.85,"
             "\"initial_roll_limit_deg\":4,\"roll_rate_mean_ticks\":3,\"overspeed_source\":\"raw\","
-            "\"outward_energy_amplitude_ratio\":1.12,\"pitch_reference_arm_mm\":9.816,\"pitch_height_mm\":107.45,"
-            "\"pitch_role\":\"rear_work_margin\",\"timing_probe_active\":false,"
-            "\"current_limit_mA\":800,\"rpm_taper_start\":455,\"rpm_taper_end\":550}";
+            "\"pitch_role\":\"observer_and_separate_fore_aft_guard\",\"timing_probe_active\":false,"
+            "\"current_limit_mA\":260,\"rpm_taper_start\":455,\"rpm_taper_end\":550}";
     return;
   }
 #endif

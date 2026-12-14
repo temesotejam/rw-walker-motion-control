@@ -971,6 +971,31 @@ static void mountCalibration() {
         bare.original[320*foot_image_rows::rawYForLogical(y)+x]=sole?60:(band?15:220);
     }
     assert(!std::isfinite(run({bare},true).history[0].snapshot.latest.left_x));
+    // 45b accepted a single x=191 observation from a tracking window
+    // centred on x=258, then treated the actual returning leg as a jump.
+    WhiteMarker1DTracker anchored(1);
+    anchored.lockZero(293.f);
+    auto observePatch=[&](int cx) {
+        std::vector<uint8_t> pixels(320*240,30);
+        for (int y=166;y<=196;++y) for (int x=cx-14;x<=cx+14;++x)
+            pixels[y*320+x]=206;
+        return anchored.process(pixels.data());
+    };
+    assert(observePatch(258).valid);
+    assert(observePatch(191).reason==MarkerDetectionReason::TrackJump);
+    assert(observePatch(292).valid);
+    assert(observePatch(245).valid); // still valid beyond the nominal 5 degree stop
+    for (bool sticker : {false,true}) {
+        Plan p;
+        for (int y=2;y<=112;++y) for (int x=0;x<320;++x) {
+            const bool mat=y<76-(x-230);
+            const bool patch=sticker && std::abs(x-290)<=15 && std::abs(y-90)<=16;
+            p.original[320*foot_image_rows::rawYForLogical(y)+x]=x>=270?(patch?202:20):(mat?32:218);
+        }
+        const auto z=run({p},true).history[0].snapshot.latest;
+        assert(std::isfinite(z.right_x)==sticker);
+        if (sticker) assert(std::abs(z.right_x-290)<1.);
+    }
     // Two real bright patches on the same foot remain ambiguous.
     Plan twin; twin.original=image(275,275);
     for (int y=150;y<=170;++y) for (int x=218;x<=238;++x)

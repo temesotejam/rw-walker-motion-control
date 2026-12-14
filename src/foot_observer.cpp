@@ -450,6 +450,9 @@ void FootObserver::loop() {
         run.upright_epoch == run_before.upright_epoch && !run.running &&
         f.timestamp_valid && f.frame_us >= run.upright_since_us,
         a.valid && b.valid, a.center_x_px, b.center_x_px);
+#if GRID_LINE_TRIAL
+    if (zero_.ready) { right_.lockZero(zero_.a_zero); left_.lockZero(zero_.b_zero); }
+#endif
     const auto ar = estimateFootAngle(a, zero_.a_zero, zero_.ready && f.timestamp_valid);
     const auto bl = estimateFootAngle(b, zero_.b_zero, zero_.ready && f.timestamp_valid);
     f.zero_ready = zero_.ready; f.right_valid = ar.valid; f.left_valid = bl.valid;
