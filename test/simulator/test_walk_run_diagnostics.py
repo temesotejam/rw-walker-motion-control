@@ -26,11 +26,11 @@ def write_decision_log(path, block, decisions, writes, build_id='PC fixture'):
     """Construct a v56 transport independently of the decoder's extension struct constants."""
     whole = block['policy'] in ('step_energy_whole_body_v3','step_energy_support_work_v4','step_energy_rocker_work_v5')
     row_bytes = 160 if whole else 144
-    if block['policy'] in ('step_energy_grid_v1','step_energy_grid_v2'):
+    if block['policy'] in ('step_energy_grid_v1','step_energy_grid_v2','step_energy_grid_v3'):
         row_bytes=184 if block['revision']==3 else 160
     metadata = json.dumps({'diagnostic_build_id':build_id,'step_energy_audit':block,
                            'walking_energy':{'revision':block['policy'],
-                                             'control_math_revision':{'step_energy_grid_v2':26,'step_energy_grid_v1':25,
+                                             'control_math_revision':{'step_energy_grid_v3':27,'step_energy_grid_v2':26,'step_energy_grid_v1':25,
                                                                       'step_energy_rocker_work_v5':25,'step_energy_support_work_v4':24,'step_energy_whole_body_v3':23,
                                                                       'step_energy_transfer_v2':22}.get(block['policy'],21),
                                              'target_step_proxy_mm':8,'roll_energy_reference_deg':7.3}}).encode()
@@ -103,20 +103,20 @@ int main(int argc,char** argv) {
 @unittest.skipUnless(has_physics, 'install optional simulator dependencies')
 class WalkRunDiagnosticsTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
-    def test_grid_v2_live_wire_return_and_limit(self):
+    def test_grid_v3_live_wire_return_and_limit(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp)
             binary=build_wire_probe(folder,current_grid=True)
             payload=folder/'rows.bin'
             for sign in (1,-1):
                 lines=[f'{sign} 0 0','0 0 0 0 0 0 0 0 1 1 0 0 0']
-                for tick,rpm in ((180,-516),(181,550),(182,-516)):
+                for tick,rpm in ((470,-516),(471,550),(472,-516)):
                     t=tick*5000
                     lines.append(f'{tick} {t} {-sign*np.pi/30} {sign*np.pi/6} 0 {sign*rpm} 0 0 2 2 0 0 {t}')
                 subprocess.run([str(binary),str(payload)],input='\n'.join(lines)+'\n',text=True,check=True)
                 self.assertEqual(payload.stat().st_size,4*184)
-                block=dict(revision=3,policy='step_energy_grid_v2',available=True,start_sign=sign,period_us=5000,
-                           initial_left_rad=0.,initial_right_rad=0.,epoch_boot_us=321000,seal_boot_us=1321000,
+                block=dict(revision=3,policy='step_energy_grid_v3',available=True,start_sign=sign,period_us=5000,
+                           initial_left_rad=0.,initial_right_rad=0.,epoch_boot_us=321000,seal_boot_us=2721000,
                            count=4,dropped=0,capacity=6000,write_count=0,write_dropped=0,write_capacity=6064)
                 source=folder/'trial.rwlog'
                 write_decision_log(source,block,payload.read_bytes(),[])
@@ -124,7 +124,7 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
                     converter.convert(source,folder)
                 result=diag.step_observation(folder,{'step_energy_audit':block},dict(readback=diag.series({},1)),321000)
                 rows=[dict(zip(result['decision_columns'],row)) for row in result['decisions']]
-                self.assertEqual([r['submitted_ma']*sign for r in rows],[580,532,0,532])
+                self.assertEqual([r['submitted_ma']*sign for r in rows],[340,800,0,800])
                 self.assertEqual(result['return_work_floor']['submitted_inward'],2)
                 self.assertFalse(result['grid_shadow']['applied'])
 
@@ -139,7 +139,7 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp)
             for policy,rev,extension in (('step_energy_grid_v1',2,b''),('step_energy_grid_v1',3,shadow),
-                                         ('step_energy_grid_v2',3,shadow)):
+                                         ('step_energy_grid_v2',3,shadow),('step_energy_grid_v3',3,shadow)):
                 block['policy']=policy
                 struct.pack_into('<bb',row,142,1,64)
                 block['revision']=rev
@@ -151,7 +151,7 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
                 recorded=dict(zip(result['decision_columns'],result['decisions'][0]))
                 self.assertEqual(recorded['submitted_ma'],91)
                 self.assertIsNone(recorded['sensor_replay_ma'])
-                if policy=='step_energy_grid_v2':
+                if policy in ('step_energy_grid_v2','step_energy_grid_v3'):
                     self.assertEqual(result['return_work_floor']['changed_raw'],1)
                     self.assertEqual(result['return_work_floor']['submitted_inward'],1)
                 else:

@@ -28,7 +28,11 @@ static constexpr int kWhiteReferenceBRows[kWhiteReferenceRowCount] =
     {182, 186, 190};
 static constexpr int kWhiteMarkerBCenterY = 160;
 
+#if GRID_LINE_TRIAL
+static constexpr char kWhiteDetectorRevision[] = "sparse_rows_45_two_references_v4";
+#else
 static constexpr char kWhiteDetectorRevision[] = "sparse_rows_identity_v3";
+#endif
 static constexpr int kWhiteSearchRadiusYPx = 32;
 static constexpr int kWhiteSearchStepYPx = 4;
 static constexpr int kWhiteMaxTemplates =
@@ -53,7 +57,12 @@ static constexpr float kWhitePeakMinContrast = 55.0f;
 static constexpr float kWhiteCentroidBaseline = 35.0f;
 static constexpr float kWhiteMinWeightSum = 150.0f;
 static constexpr int kWhiteCentroidHalfWindowPx = 35;
+#if GRID_LINE_TRIAL
+// All eight 45 degree calibration frames have markers at least 29 px wide.
+static constexpr int kWhiteMinWidthPx = 12;
+#else
 static constexpr int kWhiteMinWidthPx = 4;
+#endif
 static constexpr int kWhiteMaxWidthPx = 72;
 static constexpr int kWhiteMaxCandidates = 24;
 static constexpr float kWhiteAmbiguousRatio = 0.82f;

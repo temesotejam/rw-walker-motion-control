@@ -343,6 +343,20 @@ void WhiteMarker1DTracker::evaluate(const foot_image_rows::GrayRowView& gray, in
     }
 #endif
     }
+#if GRID_LINE_TRIAL
+    // A dark stripe under the reference rows alone can make white paper
+    // look like a marker. Check a second background in the same column.
+    // All rows below are already in the current lane's sparse DMA prefix.
+    // Keep the sliding sum above up to date even for an unusable height.
+    const bool upper = _id == appcfg::kMarkerAId;
+    const int y = nominalCenterY() + dy;
+    const int check_y = y - (upper ? 44 : 36);
+    // Stay above the foot gap for A and below the gap for B.
+    if (check_y < (upper ? 6 : 132)) return;
+    const uint8_t* middle = gray.row(y);
+    const uint8_t* background = gray.row(check_y);
+    if (!middle || !background) return;
+#endif
     int rolling = 0;
 #if defined(FOOT_CAPTURE_V23) && FOOT_CAPTURE_V23
     int strongest = 0;
@@ -351,6 +365,12 @@ void WhiteMarker1DTracker::evaluate(const foot_image_rows::GrayRowView& gray, in
     for (int x = kRadius; x < kWidth - kRadius; ++x) {
         if (x > kRadius) rolling += contrast[x + kRadius] - contrast[x - kRadius - 1];
         smooth[x] = rolling / kWindow;
+#if GRID_LINE_TRIAL
+        // Require at least half the local contrast at the second reference.
+        // Clip before the centroid, so a band cannot pull it off the marker.
+        const int check = 2 * kScale * (int(middle[x]) - background[x]);
+        smooth[x] = min(smooth[x], check);
+#endif
 #if defined(FOOT_CAPTURE_V23) && FOOT_CAPTURE_V23
         if(smooth[x]>strongest)strongest=smooth[x];
 #else

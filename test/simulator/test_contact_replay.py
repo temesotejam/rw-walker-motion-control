@@ -43,7 +43,9 @@ int main() {
             Sensors s{tick,int(tick*5000),side*roll*kRad,side*rate*kRad,0.,side*rpm,0.,0.};
             return policy.step(s,whole_body::Motion{},tick*5000);
         };
-        for (int i=0;i<75;++i) step(7.,0.,0.);
+        // The small launch is intentional. Test the reserve after the ramp.
+        const int launch=int(std::lround((kHoldS+kRiseS)/kDt));
+        for (int i=0;i<launch+75;++i) step(7.,0.,0.);
         const auto prep=step(7.,0.,0.);
         assert(prep.event & WheelReserve);
         assert(side*prep.output_ma==320.);
@@ -80,12 +82,14 @@ int main() {
     p.reset(1);
     p.setAlignedFeet(0.,0.);
     double angle=9.*kRad;
-    for (int tick=0; tick<=230; ++tick) {
+    const int launch=int(std::lround((kHoldS+kRiseS)/kDt));
+    for (int tick=-launch; tick<=230; ++tick) {
         double speed=tick<200 ? 0. : std::fmin(48.,2.*(tick-200));
         if (tick==230) speed=5.;
         angle-=speed*kRad*kDt;
-        Sensors s{unsigned(tick),tick*5000,angle,-speed*kRad,0.,500.,0.,0.};
-        auto d=p.step(s,whole_body::Motion{},tick*5000);
+        const unsigned slot=unsigned(tick+launch);
+        Sensors s{slot,int(slot*5000),angle,-speed*kRad,0.,500.,0.,0.};
+        auto d=p.step(s,whole_body::Motion{},slot*5000);
         if (tick==215 || tick==223 || tick==225 || tick==230) std::printf("%.8f\n",d.output_ma);
     }
 }

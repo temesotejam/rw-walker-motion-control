@@ -181,6 +181,9 @@ def check_grid_comparison():
         first,last=unpack(folder,3,live+ext+bytes(160)+blank)
         assert unpack(folder,3,live+ext+bytes(160)+blank,'step_energy_grid_v2')==[first,last]
         assert converter.step_energy_layout(dict(revision=2,policy='step_energy_grid_v2')) is None
+        assert unpack(folder,3,live+ext+bytes(160)+blank,'step_energy_grid_v3')==[first,last]
+        assert converter.step_energy_layout(dict(revision=2,policy='step_energy_grid_v3')) is None
+        assert converter.step_energy_layout(dict(revision=2,policy='step_energy_rocker_work_v7'))[0].size==160
         assert first['shadow_mode']=='stripe' and first['grid_match']=='match' and first['shadow_used']=='1'
         assert first['shadow_current_ma']=='0' and first['shadow_delta_ma']=='73'
         assert first['grid_rx_us']=='99000' and first['grid_rx_sequence']=='51' and first['shadow_cost_us']=='38'

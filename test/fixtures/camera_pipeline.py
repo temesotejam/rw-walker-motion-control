@@ -920,6 +920,33 @@ static void mountCalibration() {
         const auto& z=result.history[0].snapshot.latest;
         assert(!z.right_valid && !z.left_valid && !z.right_weight && !z.left_weight);
     }
+    // Sweep the tape through the marker reference bands. Seeing the floor
+    // through a missing foot must never create a valid replacement angle.
+    for (int centre : {48,60,72,184,196,208,220}) {
+        for (int slope : {-3,2}) for (int shown : {0,1,2,3}) {
+            Plan p;
+            for (int y=2;y<238;++y) for (int x=0;x<320;++x) {
+                const bool upper=y<132;
+                const int lane=upper?1:2, cx=upper?286:259, cy=upper?86:180;
+                const bool mark=(shown&lane) && std::abs(y-cy)<=16 && std::abs(x-cx)<=15;
+                const bool foot=(shown&lane) && x>=cx-19;
+                const bool tape=std::abs(5*(y-centre)-slope*(x-210))<=30;
+                p.original[320*foot_image_rows::rawYForLogical(y)+x]=foot?(mark?190:48):(tape?30:185);
+            }
+            auto result=run({p},true);
+            const auto& z=result.history[0].snapshot.latest;
+            assert(std::isfinite(z.right_x)==bool(shown&1));
+            assert(std::isfinite(z.left_x)==bool(shown&2));
+            if (shown&1) assert(std::abs(z.right_x-286)<1.);
+            if (shown&2) assert(std::abs(z.left_x-259)<1.);
+        }
+    }
+    // Two real bright patches on the same foot remain ambiguous.
+    Plan twin; twin.original=image(275,275);
+    for (int y=150;y<=170;++y) for (int x=218;x<=238;++x)
+        twin.original[320*foot_image_rows::rawYForLogical(y)+x]=230;
+    auto duplicate=run({twin},true);
+    assert(duplicate.history[0].snapshot.latest.left_reason==MarkerDetectionReason::Ambiguous);
     std::vector<Plan> scheduled(12);
     for(unsigned i=0;i<scheduled.size();++i) scheduled[i].force_delivered_us=1100000+i*21000;
     auto plain=scheduled;

@@ -6,17 +6,19 @@
 
 namespace step_energy {
 #if GRID_LINE_TRIAL
-constexpr char kPolicyId[] = "step_energy_grid_v2";
+constexpr char kPolicyId[] = "step_energy_grid_v3";
 #else
-constexpr char kPolicyId[] = "step_energy_rocker_work_v6";
+constexpr char kPolicyId[] = "step_energy_rocker_work_v7";
 #endif
 constexpr double kPi=3.14159265358979323846, kRad=kPi/180., kDt=.005;
 constexpr double kInertia=1./(1000.*.24919524904456966), kStiffness=kInertia*113.73155224703181;
-constexpr double kFootGoal=3.9, kHalfCyclePeriod=.425;
+constexpr double kFootGoal=2.5, kHalfCyclePeriod=.38;
+constexpr double kLaunchDeg=1.7, kCruiseDeg=9.5;
+constexpr double kHoldS=.35, kRiseS=2.;
 constexpr double kWorkAngle=5.*kRad, kMaxTorqueNm=.016, kMaxMa=800., kLimitRpm=550., kTaperRpm=95.;
 constexpr double kSoleArmMm=80.8;
 constexpr double kOrbitStiffness=kInertia*(kPi/kHalfCyclePeriod)*(kPi/kHalfCyclePeriod);
-constexpr double kInitialTargetMj=500.*kOrbitStiffness*(4.*kRad)*(4.*kRad);
+constexpr double kInitialTargetMj=500.*kOrbitStiffness*(kLaunchDeg*kRad)*(kLaunchDeg*kRad);
 
 struct Sensors {
     uint32_t tick;
@@ -63,7 +65,7 @@ class Policy {
     int32_t capture_=-1;
     double zero_[2]{}, feet_[2]{}, foot_work_[2]{}, heading_at_peak_[2]{};
     unsigned peaks_seen_=0;
-    double initial_roll_=0.;
+    double initial_roll_=0., launch_offset_=0.;
     double previous_rate_=0., older_rate_=0.;
     uint8_t previous_count_=0;
     double foot_min_=0., excursion_mm_=0.;
@@ -191,13 +193,21 @@ public:
         if (!aligned_) setAlignedFeet(s.left_rad,s.right_rad);
         if (!started_) {
             launch_tick_=turn_tick_=s.tick;
-            // One bounded reference from rest for both gravity and roll energy.
+            // Keep the first small movement relative to rest, even near the
+            // alignment limit. Fade the extra two degrees during launch.
             // The camera, the support events and all guards keep their own axes.
             initial_roll_=bound(s.angle_rad,-4.*kRad,4.*kRad);
+            launch_offset_=bound(s.angle_rad-initial_roll_,-2.*kRad,2.*kRad);
         }
         if (capture_<s.capture_us) observeSwing(s,now_us);
 
-        const double ramp=bound((s.tick-launch_tick_)*kDt/.90,0.,1.);
+        // Grow the energy target from the first usable observation. The
+        // period sets the roll stiffness, never a deadline to switch feet.
+        const double ramp=bound(((s.tick-launch_tick_)*kDt-kHoldS)/kRiseS,0.,1.);
+        const double reference=initial_roll_+(1.-ramp)*launch_offset_;
+        const double nominal=kLaunchDeg+ramp*(kCruiseDeg-kLaunchDeg);
+        const double work_arc=(1.5+3.5*ramp)*kRad;
+        const double goal=kFootGoal*ramp;
         double course=peaks_seen_==3 ? .5*(heading_at_peak_[0]+heading_at_peak_[1]) : 0.;
 #if GRID_LINE_TRIAL
         // Half a cycle ahead, from the mean same-side yaw change over
@@ -223,7 +233,7 @@ public:
         const double reserve=bound((remaining-recovery_share)/(1.-margin/arm-recovery_share),0.,1.);
         // Release the previous -3 degree bias as the kinetic and pitch margins recover.
         const double bias=-3.*kRad*(1.-std::fmin(reserve,kinetic/crossing_mj));
-        const double centre=initial_roll_+ramp*(bias+.14*course);
+        const double centre=reference+ramp*(bias+.14*course);
         const double angle=s.angle_rad-centre;
         int foot=side_>0 ? 0 : 1;
         const double elapsed=(s.tick-turn_tick_)*kDt;
@@ -244,7 +254,7 @@ public:
                 heading_at_peak_[foot]=s.yaw_right_rad; peaks_seen_|=1u<<foot;
             }
             if (now_us-uint32_t(capture_)<=75000 && int64_t(capture_)>=int64_t(turn_tick_)*5000) {
-                foot_work_[foot]=bound(.85*foot_work_[foot]+.15*(kFootGoal-excursion_mm_),-.8,1.5);
+                foot_work_[foot]=bound(.85*foot_work_[foot]+.15*ramp*(goal-excursion_mm_),-.45,.55);
             }
             side_=-side_; foot=1-foot; turn_tick_=s.tick;
             foot_min_=feet_[foot]; excursion_mm_=0.; departed_=false;
@@ -257,17 +267,23 @@ public:
             now_us-uint32_t(span_us_[0])<=1500000 && now_us-uint32_t(span_us_[1])<=1500000;
         const double deficit=recent_spans && now_us-uint32_t(capture_)<=75000
             ? bound(std::fmin(2.-span_mm_[1-stronger],span_mm_[stronger]-2.)/1.2,0.,1.) : 0.;
-        const double amplitude=(4.+ramp*(8.+(foot==stronger ? -5. : 1.)*deficit))*kRad;
-        // Shape the roll potential into a quadratic. Feedback is linear in the energy error.
-        d.energy_mj=kinetic+500.*kOrbitStiffness*angle*angle;
+        const double amplitude=(nominal+ramp*(foot==stronger ? -2. : 1.)*deficit)*kRad;
+        const double lean=s.angle_rad-reference;
+        const bool inward=side_*lean<0.;
+        // Only credit half the potential on the approach to the centre.
+        // Some is lost as the feet exchange support. The actual speed
+        // credits the recovered kinetic energy on every control sample.
+        const double rise=std::fmax(0.,side_*angle);
+        d.energy_mj=kinetic+250.*kOrbitStiffness*(angle*angle+rise*rise);
         d.target_mj=500.*kOrbitStiffness*amplitude*amplitude;
-        d.loss_mj=.50; d.correction_mj=foot_work_[foot];
+        d.loss_mj=.06+.34*ramp; d.correction_mj=foot_work_[foot];
         d.work_mj=d.target_mj-d.energy_mj+d.loss_mj+d.correction_mj;
-        const double work_direction=std::abs(speed)>.13 ? std::copysign(1.,speed) : side_;
-        const double torque=gravitySlope(s.angle_rad-initial_roll_)-kOrbitStiffness*angle
-            +work_direction*bound(.001*d.work_mj/kWorkAngle,-kMaxTorqueNm,kMaxTorqueNm);
+        const double torque=gravitySlope(lean)-kOrbitStiffness*angle
+            +side_*bound(.001*d.work_mj/work_arc,-kMaxTorqueNm,kMaxTorqueNm);
         d.raw_ma=torque*kMaxMa/kMaxTorqueNm+.08*s.encoder_rpm;
-        recoverFromStandstill(s,speed,kinetic,d,ramp==1. && remaining>=recovery_share);
+        // A deliberately small launch is not a failed transfer.
+        if (ramp==1.) recoverFromStandstill(s,speed,kinetic,d,remaining>=recovery_share);
+        else last_moving_tick_=s.tick;
 
         // Work limits act in the direction of motion. Braking still has priority.
         const double crossing_speed=(75.-(foot==stronger ? 22.*deficit : 0.))*kRad;
@@ -275,13 +291,12 @@ public:
         double headroom=500.*kInertia*crossing_speed*crossing_speed-
             (overspeed ? 500.*kInertia*s.rate_rad_s*s.rate_rad_s : kinetic);
         // Preserve room to reverse before the wheel is spent. On the way out,
-        // the nominal maximum excursion (12 + 1 deg) provides one energy budget.
+        // allow 12% more roll than the current nominal amplitude.
         // Scale it linearly with the usable rear lever arm. A steering offset
         // cannot increase the budget. Never delay raw overspeed braking.
-        const double lean=s.angle_rad-initial_roll_;
         if (lean*speed>0. && std::abs(speed)>.13 && !return_side_ && !overspeed &&
             std::isfinite(body.pitch_ahead_rad)) {
-            constexpr double limit=13.*kRad;
+            const double limit=1.12*nominal*kRad;
             const double fraction=remaining/(1.-margin/arm);
             const double room_mj=500.*kOrbitStiffness*(limit*limit*fraction-lean*lean)-kinetic;
             headroom=std::fmin(headroom,room_mj);
@@ -291,35 +306,29 @@ public:
             const double motion=std::copysign(1.,overspeed ? s.rate_rad_s : speed);
             d.raw_ma=motion*std::fmin(motion*d.raw_ma,headroom*ma_per_mj);
         }
-        // A return can begin from rest. With at least half of the 400 rpm
-        // reserve, keep the loss allowance at the turning point: instantaneous
-        // power alone tends to zero there. Reject a fast outward sample.
-        const bool charged=side_*s.encoder_rpm < -200. &&
-            side_*speed>=-.13 && side_*s.rate_rad_s>=-.13;
-        const bool returning=side_*speed>.13 && side_*s.rate_rad_s>0.;
-        if (ramp==1. && !return_side_ && (returning || charged) &&
-            side_*s.angle_rad<0. && std::abs(s.angle_rad)<=8.*kRad &&
-            d.work_mj>0. && headroom>=0. && remaining>0.) {
-            // Loss is already included in work_mj. Without a reserve, limit
-            // that portion using the momentum available in the return direction.
-            const double room=std::fmax(0.,kLimitRpm-side_*s.encoder_rpm);
-            const double budget=1000.*2.8e-5*(kPi/30.)*std::abs(speed)*room;
-            const double gap=std::fmin(crossing_mj,500.*kInertia*(75.*kRad)*(75.*kRad)*remaining)-kinetic;
-            const double support=charged ? gap+d.loss_mj : bound(budget,gap,gap+d.loss_mj);
-            const double lower=std::fmin(headroom,std::fmin(d.work_mj,support))*ma_per_mj;
+        // When moving back from a peak, budget the work towards the centre.
+        // Avoid spending the wheel reserve by trying to brake halfway back.
+        if (inward && !return_side_ && remaining>0. && headroom>=0. && side_*speed>=-.13) {
+            const double lower=std::fmin(headroom,std::fmax(0.,d.work_mj))*ma_per_mj;
             if (side_*d.raw_ma<lower) {
                 d.raw_ma=side_*lower;
                 d.event|=ReturnFloor;
             }
         }
-        const double start_limit=580.+220.*ramp;
+        // Coast near the target only while the outward work margin is positive.
+        const double outer=(nominal+ramp)*kRad;
+        if (!inward && !overspeed && !return_side_ && side_*speed>0. && remaining>=recovery_share &&
+            side_*lean<outer && headroom>=0.) {
+            d.raw_ma=side_*std::fmax(0.,side_*d.raw_ma);
+        }
+        const double start_limit=340.+(kMaxMa-340.)*ramp;
         d.torque_limited=std::abs(d.raw_ma)>kMaxMa;
         d.requested_ma=bound(d.raw_ma,-start_limit,start_limit);
         d.rpm_room=std::fmax(0.,kLimitRpm-std::copysign(1.,d.requested_ma)*s.encoder_rpm);
         d.rpm_limited=d.requested_ma!=0. && d.rpm_room<kTaperRpm;
         d.output_ma=d.requested_ma*bound(d.rpm_room/kTaperRpm,0.,1.);
         d.swing_side=side_; d.elapsed_s=(s.tick-turn_tick_)*kDt;
-        d.foot_goal_mm=kFootGoal; d.excursion_mm=excursion_mm_; d.foot_ahead_mm=kSoleArmMm*feet_[foot];
+        d.foot_goal_mm=goal; d.excursion_mm=excursion_mm_; d.foot_ahead_mm=kSoleArmMm*feet_[foot];
         d.work_cap_mj=1000.*kWorkAngle*kMaxTorqueNm;
         d.commanded_stroke_work_mj=side_*d.requested_ma*d.work_cap_mj/kMaxMa;
         last_tick_=s.tick; started_=d.valid=true;

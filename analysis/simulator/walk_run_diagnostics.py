@@ -26,7 +26,7 @@ import whole_body_energy as whole_body
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
-from convert_rwlog_to_csv import (convert, periodic_foot_rows, STEP_ENERGY_POLICIES, STEP_ENERGY_TRANSFER, WHOLE_BODY_POLICIES, SUPPORT_WORK_POLICY, ROCKER_WORK_POLICY, GRID_POLICIES, GRID_WORK_POLICY, GYRO_WORK_POLICY, step_energy_layout,
+from convert_rwlog_to_csv import (convert, periodic_foot_rows, STEP_ENERGY_POLICIES, STEP_ENERGY_TRANSFER, WHOLE_BODY_POLICIES, SUPPORT_WORK_POLICY, ROCKER_WORK_POLICY, GRID_POLICIES, GRID_WORK_POLICY, GYRO_WORK_POLICY, CADENCE_POLICY, GYRO_CADENCE_POLICY, step_energy_layout,
                                   STEP_ENERGY_FLAG_NAMES, STEP_ENERGY_WRITE_FIELDS)
 
 DT = plant.SAMPLE
@@ -415,7 +415,7 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
     fields = layout[1]
     grid = block['policy'] in GRID_POLICIES
     # The Python approximation of v5 cannot reconstruct v6 or the grid policies.
-    needs_cpp = grid or block['policy']==GYRO_WORK_POLICY
+    needs_cpp = grid or block['policy'] in (GYRO_WORK_POLICY, GYRO_CADENCE_POLICY)
     shadow = grid and block['revision']==3
     if shadow:
         fields += ('shadow_evaluated','shadow_valid','shadow_used','shadow_delta_ma')
@@ -639,7 +639,7 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
             cost_p95_us=q(costs,95), cost_max_us=max(costs,default=None),
             received=sum(bool(r['grid_rx_us']) for r in decisions),
             ambiguous=sum(r['grid_match']=='ambiguous' for r in decisions))
-    if grid or block['policy'] in (ROCKER_WORK_POLICY, GYRO_WORK_POLICY):
+    if grid or block['policy'] in (ROCKER_WORK_POLICY, GYRO_WORK_POLICY, GYRO_CADENCE_POLICY):
         events = np.array([int(row['event']) for row in active], dtype=int)
         result['stationary_recovery'] = {
             'reserve_ticks': int(np.count_nonzero(events & 8)),
@@ -647,7 +647,7 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
             'return_left_ticks': int(np.count_nonzero(events & 32)),
             'return_right_ticks': int(np.count_nonzero(((events & 24) != 0) & ((events & 32) == 0))),
             'event_bits': 'low 3 = support event, 8 = wheel reserve, 16 = return work, 32 = return toward left'}
-        if block['policy'] in (GRID_WORK_POLICY, GYRO_WORK_POLICY):
+        if block['policy'] in (GRID_WORK_POLICY, GYRO_WORK_POLICY, CADENCE_POLICY, GYRO_CADENCE_POLICY):
             # The old probe and the new work floor use bit 6 in different policies.
             # A floor can simply remove braking. It does not imply a positive command.
             raised = [row for row in active if int(row['event']) & 64]
