@@ -84,6 +84,9 @@ extern "C" void rw_camera_overlap_request(bool requested){
 }
 #endif
 namespace camera_row_overlap {
+#if GRID_LINE_TRIAL
+grid_line::Staging grid;
+#endif
 static Consumer mock_consumer=nullptr;
 static void* mock_context=nullptr;
 static uint8_t* mock_storage=nullptr;
@@ -325,6 +328,11 @@ extern "C" void* rw_camera_take_overlap(uint32_t timeout){
  if(p.force_delivered_us)full_stamp=p.force_delivered_us-50000;
  if(p.invalid==Invalid::FutureTimestamp)full_stamp=host_clock+p.wait_us+5000;
  if(p.invalid==Invalid::OldTimestamp)full_stamp=host_clock+p.wait_us-600000;
+#if GRID_LINE_TRIAL
+ if(p.early && p.original.size()>=foot_image_rows::kRawFrameBytes)
+  camera_row_overlap::grid.offer(p.original.data(),foot_image_rows::kRawFrameHeight,
+      foot_image_rows::kRawYOrigin,full_stamp+p.early_stamp_delta,[](){return uint32_t(0);});
+#endif
  if(p.early){
   const auto& pixels=p.early_image.empty()?p.original:p.early_image;
   foot_image_rows::UpperRowCache upper(camera_row_overlap::mock_storage,camera_row_overlap::mock_capacity);

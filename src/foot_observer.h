@@ -76,6 +76,11 @@ struct FootFrame {
 };
 struct FootSnapshot {
   FootFrame latest;
+#if GRID_LINE_TRIAL
+  // Cumulative microseconds, modulo 2^32. Compare adjacent USB reports.
+  uint32_t grid_frames=0,grid_found=0,grid_feet=0,grid_staged=0;
+  uint32_t grid_copy_sum=0,grid_time_sum=0,grid_ready_sum=0;
+#endif
   bool available = false, zero_ready = false, recording = false, overflow = false;
   uint32_t count = 0, frame_failures = 0, zero_samples = 0;
   uint32_t captured_frames = 0, right_marker_failures = 0, left_marker_failures = 0;
@@ -155,9 +160,6 @@ class FootObserver {
   TaskHandle_t task_ = nullptr;
   FootFrame* frames_ = nullptr;
   FootZero zero_;
-#if GRID_LINE_TRIAL
-  grid_line::Detector grid_detector_;
-#endif
   WhiteMarker1DTracker right_{0}, left_{1};
   mutable portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
   FootSnapshot status_;

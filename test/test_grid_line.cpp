@@ -1,4 +1,4 @@
-// Exercise the same sparse detector, gyro association and energy policy as grid45a.
+// Exercise the firmware's sparse detector, gyro association and energy policy.
 #define GRID_LINE_TRIAL 1
 #include "walking/grid_line.h"
 #include "step_energy_log.h"
@@ -14,7 +14,7 @@ const float rad=.01745329252f;
 // Horizontal floor seen by a pinhole camera. The fixture generates intensities
 // only at the sampled columns. No recorded walking image is assumed.
 grid_line::View sample(float right, float yaw, float roll, float advance,
-                       bool missing=false, bool single=false) {
+                       bool missing=false, bool single=false, bool keep=false) {
     std::memset(raw,110,sizeof(raw));
     const float a=std::sin(roll), b=std::cos(roll);
     const float c=std::cos(40.4f*rad), s=std::sin(40.4f*rad);
@@ -33,7 +33,7 @@ grid_line::View sample(float right, float yaw, float roll, float advance,
         for (int k=-1;k<=1;++k) raw[320*(y-2)+x+k]=uint8_t(110+contrast);
     }
     detector.capture(raw,-2);
-    std::memset(raw,0,sizeof(raw)); // driver can overwrite it before detection
+    if (!keep) std::memset(raw,0,sizeof(raw)); // driver can overwrite it before detection
     return detector.measure();
 }
 
@@ -63,6 +63,47 @@ void tracking() {
     }
     assert(!sample(0,0,0,0,true).valid());  // only dotted lines and cross bars
     assert(!sample(0,0,0,0,false,true).valid());
+}
+
+void staging() {
+    grid_line::Staging slot;
+    uint32_t tick=UINT32_MAX-2, elapsed=0;
+    const auto clock=[&](){ return tick++; };
+    std::memset(raw,0,sizeof(raw));
+    slot.offer(raw,132,-2,1,clock);
+    assert(!slot.take(1,detector,elapsed));
+    for (unsigned i=2;i<120;++i) {
+        const auto expected=sample(3*std::sin(.1f*i),18*rad*std::sin(.3f*i),7*rad,i*.25f,false,false,true);
+        // A new stamp cancels the partial first image. Repeated and
+        // decreasing prefixes are inert.
+        const int chunks[]={0,7,42,42,30,109,186,227};
+        for (int end : chunks) {
+            slot.offer(raw,end,-2,i,clock);
+            assert(!slot.take(i,detector,elapsed));
+        }
+        slot.offer(raw,228,-2,i,clock);
+        std::memset(raw,0,sizeof(raw));
+        slot.offer(raw,236,-2,i,clock);
+        slot.offer(raw,36,-2,i+1,clock); // next DMA has started before take
+        assert(!slot.take(i-1,detector,elapsed));
+        assert(slot.take(i,detector,elapsed) && elapsed==5);
+        assert(!slot.take(i,detector,elapsed));
+        const auto got=detector.measure();
+        assert(expected.y==got.y && expected.slope==got.slope &&
+               expected.period==got.period && expected.mask==got.mask);
+    }
+    // An abandoned slot must not block a fresh frame or mix their prefixes.
+    slot.offer(raw,236,-2,121,clock);
+    const auto expected=sample(2,0,0,0,false,false,true);
+    assert(expected.valid());
+    slot.offer(raw,40,-2,122,clock);
+    slot.offer(raw,100,-2,122,clock);
+    assert(!slot.take(121,detector,elapsed));
+    slot.offer(raw,236,-2,122,clock);
+    assert(slot.take(122,detector,elapsed));
+    const auto got=detector.measure();
+    assert(expected.y==got.y && expected.slope==got.slope &&
+           expected.period==got.period && expected.mask==got.mask);
 }
 
 void expiry() {
@@ -111,7 +152,7 @@ void energy() {
 }
 }
 int main() {
-    tracking(); expiry(); energy();
-    std::puts("grid45a checks passed");
+    tracking(); staging(); expiry(); energy();
+    std::puts("grid and staged rows checks passed");
     return 0;
 }

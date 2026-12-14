@@ -1,6 +1,9 @@
 #if defined(FOOT_ROW_OVERLAP_V24) && FOOT_ROW_OVERLAP_V24
 #include "camera_row_overlap.h"
 #include "esp_timer.h"
+#if GRID_LINE_TRIAL
+grid_line::Staging camera_row_overlap::grid;
+#endif
 namespace {
 enum : uint32_t {Free,Writing,Ready,Reading};
 uint32_t state=Free,initialized=0;
@@ -85,6 +88,11 @@ extern "C" void rw_camera_overlap_offer(const uint8_t* gray,size_t prefix_bytes,
   // Every DMA chunk can advance the lower stage, even after this frame's
   // one upper offer. This is called by the HAL task, never its ISR.
   offerLower(gray,prefix_bytes,frame_us);
+#if GRID_LINE_TRIAL
+  if (prefix_bytes<=foot_image_rows::kRawFrameBytes)
+    camera_row_overlap::grid.offer(gray,prefix_bytes/foot_image_rows::kRawFrameWidth,
+        foot_image_rows::kRawYOrigin,frame_us,[](){return uint32_t(esp_timer_get_time());});
+#endif
 #endif
   if(!__atomic_load_n(&initialized,__ATOMIC_ACQUIRE) || !gray || !frame_us ||
      prefix_bytes<foot_image_rows::kUpperPrefixBytes || prefix_bytes>foot_image_rows::kRawFrameBytes ||

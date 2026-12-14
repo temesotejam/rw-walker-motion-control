@@ -13,6 +13,9 @@
 #if WALKING_STEP_ENERGY
 #include "roller485_manager.h"
 #include "mount45.h"
+#if GRID_LINE_TRIAL
+#include <M5Unified.h>
+#endif
 #include "foot_observer.h"
 #include "run_control_worker.h"
 extern Roller485Manager roller;
@@ -235,6 +238,15 @@ void tick() {
              f.sequence,f.frame_valid,footZeroReasonName(fs.zero_reason),fs.zero_samples,
              f.right_valid,f.left_valid,fixed(100*f.right_x),fixed(100*f.left_x),
              fixed(100*f.right_deg),fixed(100*f.left_deg),f.right_in_range,f.left_in_range);
+#if GRID_LINE_TRIAL
+      const auto board=M5.getBoard();
+      append("USBDBG,board,id=%u,imu_xy_swap=%u\n",unsigned(board),
+             unsigned(board==m5::board_t::board_M5AtomS3R || board==m5::board_t::board_M5AtomS3RCam ||
+                      board==m5::board_t::board_M5AtomS3RExt));
+      append("USBDBG,grid,frames=%u,found=%u,feet=%u,copy_sum=%u,time_sum=%u,ready_sum=%u,y100=%d,period100=%d,mask=%u,frame_us=%u,staged=%u\n",
+             fs.grid_frames,fs.grid_found,fs.grid_feet,fs.grid_copy_sum,fs.grid_time_sum,fs.grid_ready_sum,
+             fixed(100*f.grid.y),fixed(100*f.grid.period),unsigned(f.grid.mask),uint32_t(f.frame_us),fs.grid_staged);
+#endif
     }
 #endif
     append("USBDBG,wifi,recoveries=%u\n", get(wifi_recoveries));

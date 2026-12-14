@@ -36,7 +36,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="foot-pipeline-") as temp:
         tmp = Path(temp)
         (tmp / "Arduino.h").write_text(camera_pipeline.ARDUINO, encoding="utf8")
-        for name, flags, fixture in (("v38", FLAGS, code), ("v24", V24_FLAGS, legacy)):
+        for name, flags, fixture in (("v38", FLAGS, code), ("v24", V24_FLAGS, legacy),
+                                     ("grid45", (*FLAGS, "GRID_LINE_TRIAL"), code)):
             source = tmp / f"{name}.cpp"
             source.write_text(fixture, encoding="utf8")
             binary = tmp / f"{name}.exe"
@@ -47,7 +48,7 @@ def main():
                 ROOT / "src/foot_angle_estimator.cpp", "-o", binary,
             ], check=True)
             subprocess.run([binary], check=True)
-    print("PASS v38 observer at 20 ms cadence and v24 legacy row-buffer fallback")
+    print("PASS v38 and grid45 observers at 20 ms cadence and v24 legacy row-buffer fallback")
 
 
 if __name__ == "__main__":

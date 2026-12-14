@@ -349,6 +349,29 @@ void FootObserver::loop() {
     }
     RuntimeDiag::phase(RuntimeDiag::Lane::Camera, RuntimeDiag::Phase::CameraProcess);
     const uint32_t processing_start = micros();
+#if GRID_LINE_TRIAL
+    // Acquisition callbacks have returned. Their scratch is unused until
+    // the next acquisition. With no internal scratch, the same address also
+    // holds the fallback foot rows: finish the grid before those are copied.
+    static_assert(sizeof(grid_line::Detector)<=kRowScratchBytes &&
+                  alignof(grid_line::Detector)==1,"grid fits camera scratch");
+    grid_line::Detector* grid=nullptr;
+    bool grid_staged=false;
+    uint32_t grid_copy_us=0;
+    if (f.frame_valid && f.timestamp_valid) {
+      grid=new (row_storage_) grid_line::Detector();
+      grid_staged=camera_row_overlap::grid.take(f.frame_us,*grid,f.grid_us);
+      if (!grid_staged) grid->capture(fb->buf,foot_image_rows::kRawYOrigin);
+      f.grid_us+=micros()-processing_start;
+      grid_copy_us=f.grid_us;
+      if (row_storage_==full_rows_) {
+        const uint32_t start=micros();
+        f.grid=grid->measure();
+        f.grid_us+=micros()-start;
+        grid=nullptr;
+      }
+    }
+#endif
 #if defined(FOOT_LOW_LATENCY_V20) && FOOT_LOW_LATENCY_V20
     const bool preview_active=!(run_before.running || run.running);
     const uint32_t copy_start=micros();
@@ -386,13 +409,6 @@ void FootObserver::loop() {
         preview_staging_[y*kPreviewWidth+x]=fb->buf[(y*2)*320+x*2];
 #endif
     }
-#if GRID_LINE_TRIAL
-    if (f.frame_valid && f.timestamp_valid) {
-      const uint32_t start=micros();
-      grid_detector_.capture(fb->buf,foot_image_rows::kRawYOrigin);
-      f.grid_us=micros()-start;
-    }
-#endif
     // No camera pixels may be accessed after this point. Tracker and preview
     // own independent copies, including on idle/zero-calibration frames.
     const bool had_frame=fb!=nullptr;
@@ -426,9 +442,10 @@ void FootObserver::loop() {
     const auto b = left_.process(f.frame_valid ? fb->buf : nullptr);
 #endif
 #if GRID_LINE_TRIAL
-    if (f.frame_valid && f.timestamp_valid) {
+    if (!f.frame_valid) f.grid={};
+    else if (grid) {
       const uint32_t start=micros();
-      f.grid=grid_detector_.measure();
+      f.grid=grid->measure();
       f.grid_us+=micros()-start;
     }
 #endif
@@ -542,6 +559,17 @@ void FootObserver::loop() {
     f.ready_us=esp_timer_get_time(); // Recognition+projection done, before publish lock.
 #endif
     portENTER_CRITICAL(&mux_);
+#if GRID_LINE_TRIAL
+    if (f.frame_valid && f.timestamp_valid) {
+      ++status_.grid_frames;
+      status_.grid_staged+=grid_staged;
+      status_.grid_found+=f.grid.valid();
+      status_.grid_feet+=f.right_valid && f.left_valid;
+      status_.grid_copy_sum+=grid_copy_us;
+      status_.grid_time_sum+=f.grid_us;
+      status_.grid_ready_sum+=uint32_t(f.ready_us-f.frame_us);
+    }
+#endif
     if (!f.frame_valid) ++status_.frame_failures;
     else {
       ++status_.captured_frames;

@@ -1,6 +1,8 @@
 #pragma once
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <atomic>
 
 namespace grid_line {
 // 320x240 logical frame. Forward is decreasing X, right is decreasing Y.
@@ -12,11 +14,34 @@ struct View {
     bool valid() const { return mask && period>=24 && period<=42; }
 };
 
-// One camera-task owner. Stage sparse columns before returning the frame;
-// the slower ridge and line tests use only owned bytes.
+// These are the only samples needed from a 320-pixel row, for either path.
+template<int Origin, int Length>
+inline void sampleRows(uint8_t (&out)[15][Length],const uint8_t* raw,
+                       int rowOrigin,int first,int end) {
+    for (int y=first;y<end;++y) {
+        const uint8_t* p=raw+320*(y+rowOrigin)+44;
+        for (int i=0;i<15;++i,p+=12)
+            out[i][y+Origin]=uint8_t((p[-1]+2*p[0]+p[1]+2)>>2);
+    }
+}
+struct Samples { uint8_t column[15][220]; };
+
+// One camera-task owner. The slower ridge and line tests use only owned bytes.
 class Detector {
     static constexpr int N=15, H=240;
-    uint8_t column_[N][H];
+    // The farthest query is 10 columns from the seed: 10 * 12 * .5 = 60 px.
+    // Seeds are rows 26..211. The zero margins cover -34..271 without a
+    // bounds test on every vote. No camera pixels are read in the margins.
+    static constexpr int Pad=36;
+    uint8_t column_[N][H+2*Pad]={};
+    struct Offsets {
+        int8_t delta[41][21];
+        Offsets() {
+            // Same integer division and tie order as grid45a.
+            for (int j=-20;j<=20;++j) for (int dx=-10;dx<=10;++dx)
+                delta[j+20][dx+10]=int8_t((j*dx*3+505)/10-50);
+        }
+    };
     struct Line { float y, m; int score; };
     static int x(int i) { return (i-7)*12; }
     static int roundPixel(float v) { return int(v+.5f); }
@@ -24,7 +49,7 @@ class Detector {
     // Each byte becomes the offset to a nearby bright ridge, encoded as 1..5.
     // The other bits distinguish strong and weak evidence.
     void ridges(int i) {
-        auto a=column_[i];
+        auto a=column_[i]+Pad;
         uint8_t out[H]={};
         for (int y=14;y<226;++y) {
             if (a[y]<a[y-1] || a[y]<=a[y+1]) continue;
@@ -36,31 +61,33 @@ class Detector {
                 if ((out[y+k]>>3)<w) out[y+k]=uint8_t((w<<3)+3-k);
             }
         }
-        for (int j=0;j<H;++j) a[j]=out[j];
+        std::memcpy(a,out,H);
     }
 
     Line fit(int seed, int row) const {
+        static const Offsets offsets;
         int best=0;
-        float intercept=0, slope=0;
-        for (int j=-20;j<=20;++j) {
-            // 0.025 px/px slopes. Fixed-point votes keep the cost bounded.
+        int index=0;
+        for (int j=0;j<41;++j) {
+            const int8_t* offset=offsets.delta[j]+10-seed;
             int score=0;
-            for (int i=0;i<N;++i) {
-                const int y=row+(j*(i-seed)*3+505)/10-50;
-                if (y>=0 && y<H) score+=column_[i][y]>>3;
-            }
-            if (score>best) {
-                best=score; slope=j*.025f; intercept=row-slope*x(seed);
-            }
+#if defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC unroll 15
+#endif
+            for (int i=0;i<N;++i) score+=column_[i][Pad+row+offset[i]]>>3;
+            if (score>best) { best=score; index=j; }
         }
         if (best<49) return {};
+        float slope=(index-20)*.025f;
+        const float intercept=row-slope*x(seed);
         int count=0, sx=0, sy=0, sxx=0, sxy=0, score=0;
         for (int i=0;i<N;++i) {
             const int xx=x(i), y=roundPixel(intercept+slope*xx);
-            if (y<0 || y>=H || !column_[i][y]) continue;
-            const int yy=y+(column_[i][y]&7)-3;
+            const uint8_t ridge=column_[i][Pad+y];
+            if (!ridge) continue;
+            const int yy=y+(ridge&7)-3;
             ++count; sx+=xx; sy+=yy; sxx+=xx*xx; sxy+=xx*yy;
-            score+=column_[i][y]>>3;
+            score+=ridge>>3;
         }
         if (count<9 || count*sxx-sx*sx<90000) return {};
         slope=float(count*sxy-sx*sy)/(count*sxx-sx*sx);
@@ -69,11 +96,11 @@ class Detector {
 
 public:
     void capture(const uint8_t* raw, int rowOrigin) {
-        for (int y=10;y<230;++y) {
-            const uint8_t* p=raw+320*(y+rowOrigin)+44;
-            for (int i=0;i<N;++i,p+=12)
-                column_[i][y]=uint8_t((p[-1]+2*p[0]+p[1]+2)>>2);
-        }
+        sampleRows<Pad>(column_,raw,rowOrigin,10,230);
+    }
+    void capture(const Samples& staged) {
+        for (int i=0;i<N;++i)
+            std::memcpy(column_[i]+Pad+10,staged.column[i],220);
     }
 
     View measure() {
@@ -83,7 +110,7 @@ public:
         for (int seed=4;seed<=10;seed+=3) {
             int candidates=0;
             for (int y=26;y<=211 && candidates<18;++y) {
-                if ((column_[seed][y]&7)!=3) continue;
+                if ((column_[seed][y+Pad]&7)!=3) continue;
                 ++candidates;
                 const Line a=fit(seed,y);
                 if (!a.score) continue;
@@ -125,6 +152,53 @@ public:
             }
         }
         return result;
+    }
+};
+
+// A single nonblocking slot. Only the HAL producer extends a prefix. It
+// never keeps the camera buffer. A delayed consumer must match the timestamp
+// or fall back to its own full frame. No callbacks run on the control task.
+class Staging {
+    enum State : unsigned { Empty, Writing, Ready, Reading };
+    std::atomic<unsigned> state_{Empty};
+    Samples samples_;
+    uint64_t stamp_=0;
+    int next_=10;
+    uint32_t copy_us_=0;
+public:
+    template<class Clock>
+    void offer(const uint8_t* raw,int completedRows,int origin,uint64_t stamp,Clock clock) {
+        int end=completedRows-origin;
+        if (end>230) end=230;
+        if (!raw || !stamp || end<=10 || stamp<stamp_) return;
+        if (stamp!=stamp_) {
+            unsigned state=state_.load(std::memory_order_acquire);
+            // The next frame can start before the previous one is handed to
+            // the observer. Give it the first quarter of this frame to take
+            // the slot. A later offer includes all earlier rows of its frame.
+            if (state==Ready && end<60) return;
+            if (state==Reading || !state_.compare_exchange_strong(state,Writing)) return;
+            stamp_=stamp;
+            next_=10;
+            copy_us_=0;
+        }
+        if (end<=next_) return;
+        const uint32_t begin=clock();
+        sampleRows<-10>(samples_.column,raw,origin,next_,end);
+        copy_us_+=uint32_t(clock()-begin);
+        next_=end;
+        if (end==230) state_.store(Ready,std::memory_order_release);
+    }
+    bool take(uint64_t stamp,Detector& detector,uint32_t& copy_us) {
+        unsigned ready=Ready;
+        if (!state_.compare_exchange_strong(ready,Reading)) return false;
+        const bool match=stamp==stamp_;
+        if (match) {
+            detector.capture(samples_);
+            copy_us=copy_us_;
+        }
+        state_.store(match?Empty:Ready,std::memory_order_release);
+        return match;
     }
 };
 

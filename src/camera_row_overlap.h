@@ -24,7 +24,13 @@ rw_camera_overlap_stats_t rw_camera_lower_overlap_stats(void);
 #ifdef __cplusplus
 }
 #include "foot_image_rows.h"
+#if GRID_LINE_TRIAL
+#include "walking/grid_line.h"
+#endif
 namespace camera_row_overlap {
+#if GRID_LINE_TRIAL
+extern grid_line::Staging grid;
+#endif
 using Consumer=void(*)(const foot_image_rows::GrayRowView&,uint64_t,uint32_t,void*);
 // Initialize once at boot, before the foot consumer starts; storage outlives it.
 bool initialize(uint8_t* storage,size_t capacity,Consumer consumer,void* context);
