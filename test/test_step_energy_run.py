@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 MOCK = r'''#pragma once
 #include "step_energy_log.h"
+#if GRID_LINE_TRIAL
+#include "walking/grid_line.h"
+#endif
 #include "mekf6.hpp"
 #include "gait_turn_observer.h"
 #include <cassert>
@@ -92,6 +95,11 @@ struct ExperimentRunner {
     struct { void cancel(const char*){} } upright_reference_capture_;
     struct { void completed(uint32_t){} } walking_restart_;
     step_energy::Policy step_energy_policy_;
+#if GRID_LINE_TRIAL
+    grid_line::View step_grid_view_;
+    grid_line::Guide step_grid_guide_;
+    uint32_t step_grid_sequence_=0;
+#endif
     whole_body::Observer step_body_motion_;
     uint64_t step_energy_epoch_us_=0;
     uint32_t step_energy_previous_slot_=UINT32_MAX,step_foot_sequence_=0, last_pulse_end_ms_=0;
@@ -327,13 +335,34 @@ void stationary_support_recovery() {
 }
 void observed_turns() {
     Trial t; auto& r=t.r; t.arm();
+#if GRID_LINE_TRIAL
+    unsigned used=0;
+#endif
     for(unsigned tick=0;tick<410;++tick) {
         const double phase=tick*.005*2*step_energy::kPi;
         r.raw_mekf_pitch_abs_deg_=6*std::sin(phase);
         r.status_.physical_roll_rate_dps=6*2*step_energy::kPi*std::cos(phase);
+#if GRID_LINE_TRIAL
+        if(tick%5==0) {
+            // 25 ms delivery delay. Keep the feet valid when the line disappears.
+            t.frame(1+tick/5,5000*tick-(tick>5 ? 25000 : 0));
+            r.step_grid_view_={103.f,0.f,32.f,uint8_t(tick<300 ? 0x1c : 0)};
+        }
+        const auto& row=t.run(5000*tick);
+        // The v56 grid policy stores grid_target_rad in this legacy slot.
+        if(tick>=300) assert(std::isnan(row.yaw_mj));
+        if(std::isfinite(row.yaw_mj)) {
+            ++used;
+            assert(std::abs(row.yaw_mj-10.f/(32*6.5f))<1e-4f);
+        }
+#else
         if(tick%5==0)t.frame(1+tick/5,5000*tick);
         t.run(5000*tick);
+#endif
     }
+#if GRID_LINE_TRIAL
+    assert(used>80);
+#endif
     assert(r.gait_turn_run_.sides==std::vector<int>({1,-1,1,-1}));
     for(unsigned i=0;i<4;++i) assert(r.gait_turn_run_.times[i]>=250+i*500 && r.gait_turn_run_.times[i]<=255+i*500);
 }
@@ -374,11 +403,12 @@ class StepRunnerTests(unittest.TestCase):
                 'const uint32_t now_ms=millis(); const auto roller_snapshot=roller_->telemetrySnapshot();\n'
                 '  if (status_.state == ExperimentState::START_SYNC) {'+dispatch+'}\n',encoding='utf8')
             binary = root/'checks.exe'
-            subprocess.run(['g++','-std=c++17','-O2','-Wall','-Wextra','-Werror','-DWALKING_STEP_ENERGY=1',
-                            '-DPULSE_LIFECYCLE_FIX=1','-DWALKING_RECOVERY_V6=1',
-                            '-I',str(root),'-I',str(ROOT/'src'),str(root/'walking/step_energy_run.cpp'),str(root/'cases.cpp'),
-                            '-o',str(binary)],check=True)
-            subprocess.run([str(binary)],check=True,timeout=20)
+            for grid in (0, 1):
+                subprocess.run(['g++','-std=c++17','-O2','-Wall','-Wextra','-Werror','-DWALKING_STEP_ENERGY=1',
+                                '-DPULSE_LIFECYCLE_FIX=1','-DWALKING_RECOVERY_V6=1',f'-DGRID_LINE_TRIAL={grid}',
+                                '-I',str(root),'-I',str(ROOT/'src'),str(root/'walking/step_energy_run.cpp'),str(root/'cases.cpp'),
+                                '-o',str(binary)],check=True)
+                subprocess.run([str(binary)],check=True,timeout=20)
 
 
 if __name__=='__main__':

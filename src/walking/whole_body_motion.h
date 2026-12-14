@@ -90,6 +90,15 @@ class Observer {
     }
 
 public:
+#if GRID_LINE_TRIAL
+    float yawRightAt(int32_t us) const {
+        for (unsigned i=1; i<=count_; ++i) {
+            const auto& p=history_[(next_+historySize-i)%historySize];
+            if (p.us<=us) return us-p.us<=10000 ? -p.yaw_left : NAN;
+        }
+        return NAN;
+    }
+#endif
     void reset(float pitchForwardRad, float alignedLeftRad, float alignedRightRad) {
         next_=count_=first_=samples_=0; capture_=lastPose_=-1;
         pitchZero_=pitchForwardRad; leftZero_=alignedLeftRad; rightZero_=alignedRightRad;

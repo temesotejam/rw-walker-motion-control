@@ -386,6 +386,13 @@ void FootObserver::loop() {
         preview_staging_[y*kPreviewWidth+x]=fb->buf[(y*2)*320+x*2];
 #endif
     }
+#if GRID_LINE_TRIAL
+    if (f.frame_valid && f.timestamp_valid) {
+      const uint32_t start=micros();
+      grid_detector_.capture(fb->buf,foot_image_rows::kRawYOrigin);
+      f.grid_us=micros()-start;
+    }
+#endif
     // No camera pixels may be accessed after this point. Tracker and preview
     // own independent copies, including on idle/zero-calibration frames.
     const bool had_frame=fb!=nullptr;
@@ -417,6 +424,13 @@ void FootObserver::loop() {
 #else
     const auto a = right_.process(f.frame_valid ? fb->buf : nullptr);
     const auto b = left_.process(f.frame_valid ? fb->buf : nullptr);
+#endif
+#if GRID_LINE_TRIAL
+    if (f.frame_valid && f.timestamp_valid) {
+      const uint32_t start=micros();
+      f.grid=grid_detector_.measure();
+      f.grid_us+=micros()-start;
+    }
 #endif
     // Check the IMU at BOTH sides of capture; any instability in between changes
     // the epoch. A stale queued image must not contribute to upright zeroing.
@@ -784,6 +798,11 @@ void FootObserver::appendMetadata(PsramString& json) const {
     row += ",\"right_templates\":" + String(f.right_templates) + ",\"left_templates\":" + String(f.left_templates);
     row += ",\"right_candidates\":" + String(f.right_candidates) + ",\"left_candidates\":" + String(f.left_candidates);
     row += ",\"right_ambiguity\":" + number(f.right_ambiguity) + ",\"left_ambiguity\":" + number(f.left_ambiguity);
+#if GRID_LINE_TRIAL
+    row += ",\"grid_y_px\":" + String(f.grid.y,2) + ",\"grid_slope\":" + String(f.grid.slope,4);
+    row += ",\"grid_period_px\":" + String(f.grid.period,2) + ",\"grid_mask\":" + String(unsigned(f.grid.mask));
+    row += ",\"grid_us\":" + String(f.grid_us);
+#endif
     row += ",\"zero_reason\":\"" + String(footZeroReasonName(f.zero_reason)) + "\"}";
     if (!row.ok() || !table.appendObject(row)) { json.fail(); return; }
   }

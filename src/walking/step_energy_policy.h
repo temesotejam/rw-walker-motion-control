@@ -5,7 +5,11 @@
 #include <cstdint>
 
 namespace step_energy {
+#if GRID_LINE_TRIAL
+constexpr char kPolicyId[] = "step_energy_grid_v1";
+#else
 constexpr char kPolicyId[] = "step_energy_rocker_work_v5";
+#endif
 constexpr double kPi=3.14159265358979323846, kRad=kPi/180., kDt=.005;
 constexpr double kInertia=1./(1000.*.24919524904456966), kStiffness=kInertia*113.73155224703181;
 constexpr double kFootGoal=3.9, kHalfCyclePeriod=.425;
@@ -30,6 +34,9 @@ struct Decision {
     double loss_mj=0., correction_mj=0., foot_ahead_mm=0., yaw_mj=0., work_mj=0.;
     double raw_ma=0., requested_ma=0., rpm_room=0., output_ma=0., work_cap_mj=0., commanded_stroke_work_mj=0.;
     whole_body::Motion body;
+#if GRID_LINE_TRIAL
+    float grid_target_rad=NAN;
+#endif
 };
 
 inline double bound(double x, double lo, double hi) { return std::fmax(lo,std::fmin(hi,x)); }
@@ -41,6 +48,9 @@ inline double gravitySlope(double roll) {
 }
 
 class Policy {
+#if GRID_LINE_TRIAL
+    float grid_target_rad_=NAN;
+#endif
     int side_=1;
     bool started_=false, aligned_=false, departed_=false;
     uint32_t launch_tick_=0, turn_tick_=0, last_tick_=0;
@@ -126,6 +136,11 @@ class Policy {
     }
 
 public:
+#if GRID_LINE_TRIAL
+    void setGridReference(float right_rad, bool fresh) {
+        grid_target_rad_=fresh && std::isfinite(right_rad) ? right_rad : NAN;
+    }
+#endif
     void reset(int sign) {
         *this=Policy{};
         side_=sign>0 ? 1 : -1;
@@ -148,7 +163,13 @@ public:
         if (capture_<s.capture_us) observeSwing(s,now_us);
 
         const double ramp=bound((s.tick-launch_tick_)*kDt/.90,0.,1.);
-        const double course=peaks_seen_==3 ? .5*(heading_at_peak_[0]+heading_at_peak_[1]) : 0.;
+        double course=peaks_seen_==3 ? .5*(heading_at_peak_[0]+heading_at_peak_[1]) : 0.;
+#if GRID_LINE_TRIAL
+        if (peaks_seen_==3 && std::isfinite(grid_target_rad_)) {
+            course-=grid_target_rad_;
+            d.grid_target_rad=grid_target_rad_;
+        }
+#endif
         const double centre=ramp*(-3.*kRad+.14*course);
         const double angle=s.angle_rad-centre, speed=s.rate_rad_s;
         int foot=side_>0 ? 0 : 1;

@@ -47,7 +47,13 @@ inline Row encode(const step_energy::Sensors& s, const step_energy::Decision& d,
       (d.torque_limited << 12) | (d.rpm_limited << 13) | (io.submit_called << 14) | (io.submit_ok << 15);
   return {s.angle_rad,s.rate_rad_s,s.yaw_right_rad,s.encoder_rpm,s.left_rad,s.right_rad,
           float(d.elapsed_s),float(d.foot_goal_mm),float(d.excursion_mm),float(d.target_mj),float(d.energy_mj),
-          float(d.loss_mj),float(d.correction_mj),float(d.foot_ahead_mm),float(d.yaw_mj),float(d.work_mj),
+          float(d.loss_mj),float(d.correction_mj),float(d.foot_ahead_mm),
+#if GRID_LINE_TRIAL
+          d.grid_target_rad, // unused yaw_mj slot in v5, tagged by step_energy_grid_v1
+#else
+          float(d.yaw_mj),
+#endif
+          float(d.work_mj),
           float(d.raw_ma),float(d.requested_ma),float(d.rpm_room),float(d.output_ma),
           s.tick,io.decision_us,s.capture_us,io.left_sequence,io.right_sequence,io.request_sequence,
           io.applied_sequence,io.applied_boot_us,io.submitted_ma,io.applied_ma,bits,d.swing_side,d.event,

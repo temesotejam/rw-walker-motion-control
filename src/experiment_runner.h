@@ -1,4 +1,7 @@
 #pragma once
+#if GRID_LINE_TRIAL
+#include "walking/grid_line.h"
+#endif
 #if WALKING_STEP_ENERGY
 #include "walking/step_energy_policy.h"
 #endif
@@ -107,6 +110,9 @@ public:
     walking_foot_at_return_.observe(frame,status_.run_id);
 #endif
   }
+#if GRID_LINE_TRIAL
+  void observeGrid(const grid_line::View& view) { step_grid_view_=view; }
+#endif
 #endif
   void observeFootFrame(uint16_t run_id,uint32_t frame_ms,bool left_valid,bool right_valid,float left_deg,float right_deg,float left_px,float right_px,
                         bool phase_left_detected,bool phase_right_detected,float phase_left_x,float phase_right_x);
@@ -276,6 +282,11 @@ private:
   void observeStepEnergyTurn(int8_t side, double angle, double rate, uint32_t time_ms);
   step_energy::Policy step_energy_policy_;
   whole_body::Observer step_body_motion_;
+#if GRID_LINE_TRIAL
+  grid_line::View step_grid_view_;
+  grid_line::Guide step_grid_guide_;
+  uint32_t step_grid_sequence_=0;
+#endif
   uint64_t step_energy_epoch_us_ = 0;
   uint32_t step_energy_previous_slot_ = UINT32_MAX;
   double step_yaw_zero_deg_ = NAN;

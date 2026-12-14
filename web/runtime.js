@@ -110,9 +110,10 @@ function footTargetWalking(s = latest) {
   return stepEnergyWalking(s) || /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c))$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c|grid45a))$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyProfile(s) {
+  if (s?.diagnostic_build_id?.endsWith('step6-grid45a')) return 'step_energy_grid_v1';
   if (s?.walking_profile) return s.walking_profile;
   if (/step6-(start1|timing[12]|footcal1|course1|mount45c)$/.test(s?.diagnostic_build_id)) return 'step_energy_rocker_work_v5';
   if (s?.diagnostic_build_id?.endsWith('step5-start1')) return 'step_energy_support_work_v4';
@@ -391,7 +392,9 @@ function render(s) {
   renderGaitTurn(s.gait_turn);
   if (singleWalkingBuild(s)) {
     $('work-title').textContent = '歩行のエネルギー制御';
-    $('work-description').textContent = stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_rocker_work_v5'
+    $('work-description').textContent = stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_grid_v1'
+      ? '方眼追従試験。白い実線を両足の中央に合わせ、線に沿って置いてください。線を見失ってもジャイロで歩行を続けます。'
+      : stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_rocker_work_v5'
       ? '左右5°の機械ストッパーで両足をそろえて開始します。足の振り出しに必要な仕事を調節し、胴体の揺れが速すぎるときは制動します。'
       : stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_support_work_v4'
       ? '足を前後にそろえて開始します。前振れは機械ストッパーで制限します。胴体の揺れと両足の動きで、次の支持足へ体重を移す仕事を調節します。'
@@ -537,6 +540,10 @@ function render(s) {
   $('foot-status').textContent = `足角度（${s.foot_control_required ? footUse : '任意'}） · ${f.zero_ready ? 'ゼロ点確定' : 'ゼロ点未確定（' + (f.zero_samples ?? 0) + '枚）'} · 記録${f.frames ?? 0}枚 · 画像取得失敗${f.failures ?? 0}回` +
     footIssues(f, stale, terminal) + (walkingFootFastTrial(s) ? footFastTiming(f, stale, terminal) : '');
   if (s.foot_periodic) $('foot-status').textContent += ' · ' + periodicFootText(s.foot_periodic);
+  if (!terminal && !stale && 'grid_period_px' in f) {
+    $('foot-status').textContent += f.grid_period_px > 0
+      ? ` · 方眼検出（実線間隔 ${format(f.grid_period_px,1)} px）` : ' · 方眼未検出';
+  }
   const reference = s.upright_reference;
   const cg = s.lateral_cg;
   $('cg-status').textContent = cg?.capturing ? '自然な静止姿勢を測定中です。機体を支えず、動かさないでください。' :
@@ -679,10 +686,11 @@ async function poll() {
   finally { setTimeout(poll, statusPollDelayMs()); }
 }
 function renderWalkingProfile(profile) {
-  if (profile === 'step_energy_rocker_work_v5') {
+  if (profile === 'step_energy_rocker_work_v5' || profile === 'step_energy_grid_v1') {
     $('run-target').textContent = '遊脚の振り出し基準3.9 mm（機上の足角から換算）';
     $('run-model').textContent = '揺れのエネルギー不足に応じて加勢し、運動エネルギーが過大なら角速度に逆らう向きに通電します。';
     $('run-percent').textContent = '左右の折り返しで得た方位の平均を使って揺れの中心を調節します。';
+    if (profile === 'step_energy_grid_v1') $('run-percent').textContent = '方眼追従試験。開始時に選んだ白線の位置で目標方位を補正します。追跡が途切れても歩行は続きます。';
     $('run-adaptation').textContent = '左右それぞれの足で直前の振り出し量と基準との差を、次の一歩の仕事に反映します。';
     $('run-brake').textContent = '始動時は最大580 mA。通常上限は800 mAで、ホイールは455～550 rpmで同方向の指令を絞ります。';
   } else if (profile === 'step_energy_support_work_v4') {

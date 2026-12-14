@@ -60,7 +60,7 @@ def main():
             checked(*py, ROOT / "test" / f"test_{test}.py")
         for test in ("periodic_foot", "mekf_host", "fore_aft_motion_guard", "support_transfer_plan", "small_arc_return", "right_arrival_energy", "return_history", "gait_turn_observer", "runtime_page_encoding",
                      "offline_run_export", "export_transport_recovery", "wifi_transport_restart", "return_recheck",
-                     "step_energy_archive"):
+                     "step_energy_archive", "grid_line"):
             binary = tmp / (test + ".exe")
             source = [ROOT / "test" / f"test_{test}.cpp"]
             if test == "mekf_host":

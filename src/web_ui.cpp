@@ -608,6 +608,10 @@ void WebUi::status() {
   json += ",\"foot_control_frame_age_ms\":" + String(f.latest.frame_us && foot_now>=f.latest.frame_us ? (foot_now-f.latest.frame_us)/1000.0 : -1.0,1);
 #endif
   json += ",\"foot\":{\"available\":" + String(f.available ? "true" : "false");
+#if GRID_LINE_TRIAL
+  json += ",\"grid_period_px\":" + num(f.latest.grid.period);
+  json += ",\"grid_us\":" + String(f.latest.grid_us);
+#endif
   json += ",\"detector\":\"" + String(appcfg::kWhiteDetectorRevision) + "\"";
   json += ",\"worker_core\":" + String(FootObserver::kTaskCore) + ",\"worker_priority\":" + String(FootObserver::kTaskPriority);
   json += ",\"range\":" + footRangeDiagnosticsJson(live);

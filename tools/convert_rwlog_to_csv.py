@@ -51,7 +51,8 @@ STEP_ENERGY_TRANSFER = 'step_energy_transfer_v2'
 WHOLE_BODY_POLICY = 'step_energy_whole_body_v3'
 SUPPORT_WORK_POLICY = 'step_energy_support_work_v4'
 ROCKER_WORK_POLICY = 'step_energy_rocker_work_v5'
-WHOLE_BODY_POLICIES = (WHOLE_BODY_POLICY, SUPPORT_WORK_POLICY, ROCKER_WORK_POLICY)
+GRID_POLICY = 'step_energy_grid_v1'
+WHOLE_BODY_POLICIES = (WHOLE_BODY_POLICY, SUPPORT_WORK_POLICY, ROCKER_WORK_POLICY, GRID_POLICY)
 STEP_ENERGY_POLICIES = (STEP_ENERGY_POLICY, STEP_ENERGY_TRANSFER, *WHOLE_BODY_POLICIES)
 STEP_ENERGY_DECISION = struct.Struct('<6d14fIIiIIIIIhhHbb')
 WHOLE_BODY_DECISION = struct.Struct(STEP_ENERGY_DECISION.format+'4f')
@@ -73,6 +74,8 @@ STEP_ENERGY_WRITE_FIELDS = ('sequence', 'boot_us', 'current_ma', 'ok', 'kind')
 
 def step_energy_layout(block):
     if isinstance(block,dict):
+        if block.get('revision')==2 and block.get('policy')==GRID_POLICY:
+            return WHOLE_BODY_DECISION, tuple('grid_target_rad' if f=='yaw_mj' else f for f in WHOLE_BODY_FIELDS)
         if block.get('revision')==2 and block.get('policy') in WHOLE_BODY_POLICIES:
             return WHOLE_BODY_DECISION, WHOLE_BODY_FIELDS
         if block.get('revision')==1 and block.get('policy') in (STEP_ENERGY_POLICY,STEP_ENERGY_TRANSFER):
@@ -1303,7 +1306,8 @@ def write_foot_frames(metadata: dict, out_dir: Path) -> int:
         return 0
     extra_columns = [key for key in ("right_control_range_ok", "left_control_range_ok", "right_extrapolation_deg", "left_extrapolation_deg",
                                     "ready_us", "released_us", "capture_wait_us", "row_copy_us", "recognition_us", "row_cache_used",
-                                    "upper_prepare_us", "upper_overlap_used", "control_receipt_conflict")
+                                    "upper_prepare_us", "upper_overlap_used", "control_receipt_conflict",
+                                    "grid_y_px", "grid_slope", "grid_period_px", "grid_mask", "grid_us")
                      if any(key in row for row in rows)]
     columns = FOOT_COLUMNS + extra_columns
     with (out_dir / "foot_angles.csv").open("w", newline="", encoding="utf-8") as f:

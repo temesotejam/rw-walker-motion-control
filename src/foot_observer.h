@@ -1,4 +1,7 @@
 #pragma once
+#if GRID_LINE_TRIAL
+#include "walking/grid_line.h"
+#endif
 #include "camera_coexistence.h"
 #include "run_control_worker.h"
 #include "psram_string.h"
@@ -25,6 +28,10 @@
 #endif
 
 struct FootFrame {
+#if GRID_LINE_TRIAL
+  grid_line::View grid;
+  uint32_t grid_us=0;
+#endif
   uint64_t frame_us = 0, delivered_us = 0;
   uint64_t control_observed_us = 0; // zero: unavailable
   int64_t log_time_us = -1, measurement_time_us = -1;
@@ -148,6 +155,9 @@ class FootObserver {
   TaskHandle_t task_ = nullptr;
   FootFrame* frames_ = nullptr;
   FootZero zero_;
+#if GRID_LINE_TRIAL
+  grid_line::Detector grid_detector_;
+#endif
   WhiteMarker1DTracker right_{0}, left_{1};
   mutable portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
   FootSnapshot status_;

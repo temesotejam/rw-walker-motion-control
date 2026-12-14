@@ -553,7 +553,14 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
   json += "\"foot_camera_required_for_autonomous_start\":false,";
 #endif
   if (continuous_step) {
+#if GRID_LINE_TRIAL
+    json+="\"steering\":{\"enabled\":true,\"heading_enabled\":true,\"feedback_enabled\":true,\"profile\":\"grid45a\","
+          "\"input\":\"right_positive_relative_gyro_yaw_rad_and_grid_target_rad\",\"grid_x_px\":128,"
+          "\"grid_center_y_px\":113,\"grid_pitch_mm_assumed\":10,\"lookahead_mm_assumed\":65,"
+          "\"off_grid\":\"gyro_only\",\"grid_target_missing\":\"no_grid_correction\"},";
+#else
     json+="\"steering\":{\"enabled\":true,\"heading_enabled\":true,\"feedback_enabled\":true,\"profile\":\"support_work_and_foot_excursion\",\"input\":\"right_positive_relative_gyro_yaw_rad\"},";
+#endif
   } else {
   json += "\"steering\":{\"revision\":\"amplitude_only_04730\",\"enabled\":false,\"profile\":\"disabled\",\"feedback_enabled\":false,\"heading_enabled\":false,\"response_check_enabled\":false,\"targets\":\"selected_target_for_both_sides;command_target_latched_until_response_peak\",\"previous_peak_target_gate\":\"disabled_in_04731;retired_8deg_residual\",";
 #if WALKING_TURN_OBSERVER
