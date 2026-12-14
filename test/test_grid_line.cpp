@@ -1,11 +1,13 @@
 // Exercise the firmware's sparse detector, gyro association and energy policy.
 #define GRID_LINE_TRIAL 1
 #include "walking/grid_line.h"
+#include "../analysis/measurement/grid_heading_study.h"
 #include "step_energy_log.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <random>
 
 namespace {
 grid_line::Detector detector;
@@ -258,6 +260,122 @@ void projectedGaps() {
     assert(recovered>120 && !bad);
 }
 
+float stripeError(float row, float angle, float tilt, float offset) {
+    const float u=(128-159.5f)/425, v=(row-119.5f)/425;
+    const float b=std::cos(tilt),h=std::sin(tilt),z=-std::cos(40.4f*rad)-u*std::sin(40.4f*rad);
+    const float ray=(89*b+1.9f*h)/(-h*v-b*z);
+    const float x=-1.9f*b+89*h+ray*(-b*v+h*z);
+    const float f=ray*(std::sin(40.4f*rad)-u*std::cos(40.4f*rad))-16.5f;
+    return std::fabs(std::cos(angle)*x+std::sin(angle)*f-offset);
+}
+
+void randomGuidance() {
+    std::mt19937 rng(171430);
+    auto noise=[&](float limit){return limit*std::uniform_real_distribution<float>(-1,1)(rng);};
+    int total=0,tracked[2]={},wrong[2]={},direction=0;
+    for (int i=0;i<3600;++i) {
+        grid_study::Guide study;
+        grid_line::Guide baseline;
+        const float start=noise(2.5f),yaw=noise(12)*rad,roll=noise(11)*rad,arm=noise(27);
+        const float slip=noise(4.f);
+        const int gap=int(245000+noise(125000));
+        const float offset=start+slip-arm*std::sin(yaw)-150.f*(roll-std::sin(roll));
+        const float measured=yaw+noise(.55f)*rad;
+        for (int j=0;j<4;++j) {
+            auto v=sample(start,0,0,float(j));
+            v.y+=noise(.9f); v.slope+=noise(.01f);
+            study.observe(j*40000,v,0,0);
+            baseline.observe(j*40000,v,0);
+        }
+        if (study.mode(120000)!=grid_study::Guide::Stripe || !baseline.fresh(120000)) continue;
+        ++total;
+        for (int j=0;j<4;++j) {
+            auto v=sample(offset,yaw,roll,4.f+.4f*j);
+            v.y+=noise(.9f); v.slope+=noise(.01f);
+            const int t=120000+gap+40000*j;
+            study.observe(t,v,measured,roll+noise(1)*rad);
+            baseline.observe(t,v,measured);
+        }
+        const int us=120000+gap+160000;
+        direction+=study.mode(us)==grid_study::Guide::Bearing;
+        for (int j=0;j<2;++j) {
+            if (j ? study.mode(us)!=grid_study::Guide::Stripe : !baseline.fresh(us)) continue;
+            ++tracked[j];
+            const float row=j ? study.row() : baseline.row();
+            if (stripeError(row,yaw,roll,offset)>=5) ++wrong[j];
+        }
+    }
+    std::printf("PC random %d: baseline %d wrong %d, study %d wrong %d bearing %d\n",
+                total,tracked[0],wrong[0],tracked[1],wrong[1],direction);
+    assert(total>=3500 && tracked[1]>900 && direction>1500 && wrong[1]<wrong[0]);
+}
+
+// Separate PC-only candidate, never included from src/.
+void compareGuidance() {
+    using Study = grid_study::Guide;
+    using grid_line::View;
+    const View centred{113,0,32,62};
+    Study steady;
+    for (int t : {0,40000,80000,120000}) steady.observe(t,centred,0,0);
+    assert(steady.mode(120000)==Study::Stripe);
+    assert(steady.mode(230000)==Study::Stripe && steady.mode(230001)==Study::Gyro);
+    steady.observe(160000,{},0,0);
+    assert(steady.mode(160000)==Study::Gyro);
+    // The camera returns half a pitch from the prediction after two
+    // missing images. Both alternatives remain possible. Direction survives.
+    const float yaw=.132f;
+    const float y=113+32*(6.5f*yaw-.5f);
+    const View both{y,-yaw/.636f+(y-113)/450.f,32,62};
+    for (int t : {240000,280000,320000,360000}) steady.observe(t,both,yaw,-.05f);
+    assert(steady.mode(360000)==Study::Bearing);
+    assert(std::fabs(steady.reference(360000))<1.e-5f);
+    steady.observe(400000,{113,NAN,32,62},yaw,0);
+    assert(steady.mode(400000)==Study::Gyro);
+    steady.observe(440000,centred,0,0);
+    steady.observe(440000,centred,0,0);
+    assert(steady.mode(440000)==Study::Gyro);
+    steady.observe(480000,centred,0,0);
+    assert(steady.mode(480000)==Study::Bearing);
+    steady.observe(520000,centred,.2f,0);
+    assert(steady.mode(520000)==Study::Gyro);
+    Study late;
+    for (int t : {510000,550000,590000,630000}) late.observe(t,centred,0,0);
+    assert(late.mode(630000)==Study::Gyro);
+    Study heading;
+    for (int t : {0,40000,80000,120000}) heading.observe(t,centred,0,0);
+    // After a long gap only orientation remains. A positive gyro bias
+    // should reduce rightward course error by the same amount.
+    for (int t : {600000,640000,680000}) heading.observe(t,centred,.015f,0);
+    assert(heading.mode(680000)==Study::Bearing);
+    assert(std::fabs(heading.reference(680000)-.015f)<1.e-5f);
+    assert(heading.reference(790001)==0.f);
+
+    int identified=0, wrong=0, bearing=0, gyro=0, total=0;
+    for (int pivot : {-28,0,27})
+    for (int gap : {120000,200000,300000,380000})
+    for (int psi=-12;psi<=12;psi+=2)
+    for (int tilt : {-10,0,10})
+    for (int slip : {-4,-3,-2,0,2,3,4}) {
+        Study guide;
+        const float a=psi*rad, r=tilt*rad;
+        const float off=slip-pivot*std::sin(a)-150.f*(r-std::sin(r));
+        for (int j=0;j<3;++j) guide.observe(j*40000,sample(0,0,0,float(j)),0,0);
+        for (int j=0;j<4;++j)
+            guide.observe(80000+gap+j*40000,sample(off,a,r,3.f+.4f*j),a,r);
+        ++total;
+        const auto mode=guide.mode(80000+gap+160000);
+        if (mode==Study::Gyro) { ++gyro; continue; }
+        if (mode==Study::Bearing) { ++bearing; continue; }
+        ++identified;
+        // Intersect the chosen ray with the simulated floor independently
+        // of the linear predictor. A 5 mm error reaches half the grid pitch.
+        if (stripeError(guide.row(),a,r,off)>=5) ++wrong;
+    }
+    std::printf("PC direction study %d: stripe %d wrong %d bearing %d gyro %d\n",
+                total,identified,wrong,bearing,gyro);
+    assert(total==3276 && identified>500 && bearing>1400 && !wrong);
+}
+
 void energy() {
     whole_body::Observer history;
     history.reset(0,0,0);
@@ -287,6 +405,7 @@ void energy() {
 }
 int main() {
     tracking(); staging(); sparse(); expiry(); recovery(); projectedGaps(); energy();
+    compareGuidance(); randomGuidance();
     std::puts("grid and staged rows checks passed");
     return 0;
 }
