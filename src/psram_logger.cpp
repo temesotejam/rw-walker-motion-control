@@ -554,7 +554,7 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
 #endif
   if (continuous_step) {
 #if GRID_LINE_TRIAL
-    json+="\"steering\":{\"enabled\":true,\"heading_enabled\":true,\"feedback_enabled\":true,\"profile\":\"grid45g\","
+    json+="\"steering\":{\"enabled\":true,\"heading_enabled\":true,\"feedback_enabled\":true,\"profile\":\"grid45h\","
           "\"grid_delivery\":\"after_foot_publication\",\"grid_us_zero\":\"no_completed_observation\","
           "\"input\":\"right_positive_relative_gyro_yaw_rad_and_grid_target_rad\",\"grid_x_px\":128,"
           "\"grid_center_y_px\":113,\"grid_pitch_mm_assumed\":10,\"lookahead_mm_assumed\":65,"

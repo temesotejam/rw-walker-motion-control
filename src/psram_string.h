@@ -9,6 +9,7 @@
 // sticky failure, move-only ownership: a partial JSON can never be published.
 class PsramString {
  public:
+  class ScratchRow;
   PsramString() = default;
   ~PsramString() { free(data_); }
   PsramString(const PsramString&) = delete;
@@ -65,4 +66,36 @@ class PsramString {
   const char* failure_ = nullptr;
   Progress progress_ = nullptr;
   void* progress_context_ = nullptr;
+};
+
+// One export owner, before sealing. Reserve the high end of its existing
+// allocation for a temporary row, excluding it from ALL appends to the
+// growing JSON. Each string retains a separate NUL, even at exact capacity.
+class PsramString::ScratchRow {
+ public:
+  ScratchRow(PsramString& out, size_t bytes) : out_(out), original_(out.capacity_) {
+    if (!out.ok() || bytes >= original_ - out.length_) {
+      out.fail("foot_row_space");
+      return;
+    }
+    out.capacity_ -= bytes + 1;
+    row_.data_ = out.data_ + out.capacity_ + 1;
+    row_.capacity_ = bytes;
+    row_.clear();
+  }
+  ~ScratchRow() {
+    row_.data_ = nullptr;  // The allocation belongs to out_.
+    out_.capacity_ = original_;
+  }
+  ScratchRow(const ScratchRow&) = delete;
+  ScratchRow& operator=(const ScratchRow&) = delete;
+  void clear() { row_.clear(); }
+  bool ok() const { return row_.ok(); }
+  const char* c_str() const { return row_.c_str(); }
+  void operator+=(const char* s) { row_ += s; }
+  void operator+=(const String& s) { row_ += s; }
+ private:
+  PsramString& out_;
+  const size_t original_;
+  PsramString row_;
 };

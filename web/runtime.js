@@ -110,10 +110,10 @@ function footTargetWalking(s = latest) {
   return stepEnergyWalking(s) || /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c|grid45[a-g]))$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c|grid45[a-h]))$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyProfile(s) {
-  if (/step6-grid45[a-g]$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v1';
+  if (/step6-grid45[a-h]$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v1';
   if (s?.walking_profile) return s.walking_profile;
   if (/step6-(start1|timing[12]|footcal1|course1|mount45c)$/.test(s?.diagnostic_build_id)) return 'step_energy_rocker_work_v5';
   if (s?.diagnostic_build_id?.endsWith('step5-start1')) return 'step_energy_support_work_v4';
@@ -358,7 +358,7 @@ function drawMarkers(f) {
 }
 function footIssues(f, stale, terminal) {
   const issues = [];
-  if (terminal) issues.push('最終フレームを表示');
+  if (terminal) issues.push('測定終了後はカメラ停止中。足角度は最終フレームの値です。');
   else if (stale) issues.push('画像更新なし');
   if (f.frame_valid === false) issues.push('画像取得失敗');
   else if (f.frame_timestamp_valid === false) issues.push('画像時刻が無効');
@@ -1423,7 +1423,10 @@ function showEvidence(evidence) {
     const {pixels_gray8_base64:binary,...m} = evidence;
     const pixels = Uint8Array.from(atob(binary), c => c.charCodeAt(0));
     drawPreview(m, pixels); previewEvidence = evidence;
-    $('preview-status').textContent = `画像 #${m.sequence} · 取得要求の${format(m.age_ms, 0)} ms前のフレーム · 右 ${previewReason(m.right.reason)} / 左 ${previewReason(m.left.reason)} · ゼロ点 ${previewReason(m.zero_reason)}。姿勢を変えたら再取得してください。`;
+    const hint = ['FINISHED', 'ESTOP'].includes(latest?.state)
+      ? 'カメラ停止中です。保存済みの画像には現在の姿勢は反映されません。'
+      : '姿勢を変えたら再取得してください。';
+    $('preview-status').textContent = `画像 #${m.sequence} · 取得要求の${format(m.age_ms, 0)} ms前のフレーム · 右 ${previewReason(m.right.reason)} / 左 ${previewReason(m.left.reason)} · ゼロ点 ${previewReason(m.zero_reason)}。${hint}`;
 }
 async function capturePreview() {
   if (previewRunning || poseRunning || transferRunning || latest?.running) return;

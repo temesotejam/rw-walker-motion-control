@@ -127,6 +127,7 @@ vm.runInContext(code,context);
   assert.strictEqual(element('right').textContent,'—');assert.match(element('foot-status').textContent,/画像更新なし/);
   valid.state='FINISHED';await vm.runInContext('refresh()',context);
   assert.strictEqual(element('right').textContent,'8.00°');assert.match(element('foot-status').textContent,/最終フレーム/);
+  assert.match(element('foot-status').textContent,/カメラ停止中/);
   valid.state='READY_TO_MEASURE';valid.ready=true;valid.foot.age_ms=80;
   context.fetch=async()=>({ok:true,json:async()=>({})});
   await vm.runInContext('refresh()',context);
@@ -202,6 +203,13 @@ vm.runInContext(code,context);
   assert.strictEqual(vm.runInContext('previewEvidence.mekf.sample_us',context),1700000);
   assert.deepStrictEqual(Buffer.from(vm.runInContext('previewEvidence.pixels_gray8_base64',context),'base64'),Buffer.from(pixels));
   assert.strictEqual(element('preview-save').disabled,false);assert.strictEqual(element('start').disabled,false);
+  assert.match(element('preview-status').textContent,/姿勢を変えたら再取得/);
+  for (const state of ['FINISHED','ESTOP']) {
+    vm.runInContext(`latest.state='${state}';showEvidence(previewEvidence)`,context);
+    assert.match(element('preview-status').textContent,/カメラ停止中/);
+    assert.doesNotMatch(element('preview-status').textContent,/姿勢を変えたら再取得/);
+  }
+  vm.runInContext("latest.state='READY_TO_MEASURE'",context);
   badWholeCrc=true;await vm.runInContext('capturePreview()',context);
   assert.match(element('preview-status').textContent,/画像全体のCRC/);
   assert.match(element('preview-status').textContent,/前回の画像/);
@@ -358,7 +366,7 @@ vm.runInContext(code,context);
     assert.match(element('work-description').textContent,/左右5°/);
     assert.match(element('run-model').textContent,/角速度に逆らう/);
   }
-  for (const suffix of ['grid45a','grid45b','grid45c','grid45d','grid45e','grid45f','grid45g']) {
+  for (const suffix of ['grid45a','grid45b','grid45c','grid45d','grid45e','grid45f','grid45g','grid45h']) {
     gate.diagnostic_build_id='walking-support-transfer-v39-walk8-step6-'+suffix;
     vm.runInContext('adoptStatus(gate);render(gate);renderWalkingProfile(stepEnergyProfile(gate))',context);
     assert.strictEqual(element('walking-start-direction').hidden,false);
