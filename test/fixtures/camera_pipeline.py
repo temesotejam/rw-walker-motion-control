@@ -383,6 +383,10 @@ static void cam_give(camera_fb_t* fb){
   const bool valid_stamp=full_stamp && full_stamp<=host_clock && host_clock-full_stamp<500000;
   if(valid_stamp && current->upper_frame_us_==full_stamp && current->lower_frame_us_==full_stamp &&
       current->lower_scan_.complete())needs_cache=false;
+#if GRID_LINE_TRIAL
+  if(valid_stamp && current->upper_frame_us_==full_stamp &&
+     (!current->lower_frame_us_ || current->lower_frame_us_<=full_stamp))needs_cache=false;
+#endif
 #endif
   assert(r.capture_rows==(needs_cache?foot_image_rows::kRequiredRows:0));
   assert(r.packed_rows==0 && r.full_rows==0); // actual recognition has not read any row
@@ -661,10 +665,11 @@ static void sealedTransferPause(){
  block_external_rows=false;
 #if defined(FOOT_NATIVE_STREAM_V26) && FOOT_NATIVE_STREAM_V26
  // Replay identical frames/timing while Wi-Fi has fragmented internal RAM.
- // Include a missed lower prefix so the full image-row fallback also executes.
+ // Exercise a missing lower prefix and a full fallback while fragmented.
  Plan missing_lower;missing_lower.lower=false;missing_lower.original=image(14,27);
  Plan repair;repair.restore_row_heap=true;
- std::vector<Plan> samples={Plan{},stopped,next,missing_lower,Plan{},repair,stopped,next};
+ Plan missing_both;missing_both.early=missing_both.lower=false;
+ std::vector<Plan> samples={Plan{},stopped,next,missing_lower,missing_both,repair,stopped,next};
  const auto normal=run(samples,true);
  samples[1].fragment_row_heap=true;
  const auto external=external_row_attempts,frees=row_frees;
@@ -683,7 +688,13 @@ static void sealedTransferPause(){
   detectionEqual(a.snapshot.latest,b.snapshot.latest);
   assert(a.snapshot.latest.row_cache_used==b.snapshot.latest.row_cache_used && a.preview==b.preview);
  }
- assert(h[3].snapshot.latest.row_cache_used && h[7].snapshot.recording && h[7].snapshot.count==1);
+#if GRID_LINE_TRIAL
+ assert(!h[3].snapshot.latest.row_cache_used && h[3].snapshot.latest.upper_overlap_used);
+ assert(!h[3].snapshot.lower_overlap_used && h[3].snapshot.latest.left_templates==17);
+#else
+ assert(h[3].snapshot.latest.row_cache_used);
+#endif
+ assert(h[4].snapshot.latest.row_cache_used && h[7].snapshot.recording && h[7].snapshot.count==1);
  // A cold boot without an internal block has nothing to lend to the first transfer.
  largest_internal_row_block=expected_scratch_bytes-12;
  const auto cold=run({stopped,next,repair},true);
@@ -868,7 +879,11 @@ static void lowerOverlapAdmission(){
   const auto early_templates=b.snapshot.lower_templates_before_delivery;
   if(i==2)assert(early_templates>0 && early_templates<17 && f.left_templates==17 && b.reads.packed_rows>0);
   else assert(early_templates==(hit?17:0));
+#if GRID_LINE_TRIAL
+  const bool skipped=f.frame_valid && f.upper_overlap_used && samples[i].lower_stamp_delta<=0;
+#else
   const bool skipped=f.frame_valid && f.upper_overlap_used && hit && early_templates==17;
+#endif
   assert(f.row_cache_used==(f.frame_valid && !skipped));
   assert(b.reads.capture_rows==(f.row_cache_used?foot_image_rows::kRequiredRows:0));
  }

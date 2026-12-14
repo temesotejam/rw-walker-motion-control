@@ -7,6 +7,11 @@ grid_line::Staging camera_row_overlap::grid;
 namespace {
 enum : uint32_t {Free,Writing,Ready,Reading};
 uint32_t state=Free,initialized=0;
+#if GRID_LINE_TRIAL
+// Only the continuous receiver reads or advances this timestamp.
+uint64_t retired=0;
+uint32_t upper_skipped=0,lower_skipped=0;
+#endif
 #if defined(FOOT_COPY_DELTA_V27) && FOOT_COPY_DELTA_V27
 uint32_t requested=0;
 #endif
@@ -58,8 +63,14 @@ void offerLower(const uint8_t* gray,size_t prefix_bytes,uint64_t frame_us) {
 void pollLower() {
   uint32_t expected=Ready;
   if(!__atomic_compare_exchange_n(&lower_state,&expected,Reading,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
-  lower_consumer(lower_rows.view(),lower_stamp,lower_copy_us,lower_max_y,lower_context);
-  __atomic_fetch_add(&lower_consumed,1,__ATOMIC_RELAXED);
+#if GRID_LINE_TRIAL
+  if(lower_stamp<=retired) __atomic_fetch_add(&lower_skipped,1,__ATOMIC_RELAXED);
+  else
+#endif
+  {
+    lower_consumer(lower_rows.view(),lower_stamp,lower_copy_us,lower_max_y,lower_context);
+    __atomic_fetch_add(&lower_consumed,1,__ATOMIC_RELAXED);
+  }
   __atomic_store_n(&lower_state,Free,__ATOMIC_RELEASE);
 }
 #endif
@@ -119,6 +130,11 @@ extern "C" void rw_camera_overlap_offer(const uint8_t* gray,size_t prefix_bytes,
   if(replacing)__atomic_fetch_add(&replaced,1,__ATOMIC_RELAXED);
   __atomic_store_n(&state,Ready,__ATOMIC_RELEASE);
 }
+#if GRID_LINE_TRIAL
+extern "C" void rw_camera_overlap_retire(uint64_t frame_us) {
+  if(frame_us>retired && frame_us<=uint64_t(esp_timer_get_time())) retired=frame_us;
+}
+#endif
 extern "C" void rw_camera_overlap_poll(void) {
 #if defined(FOOT_NATIVE_STREAM_V26) && FOOT_NATIVE_STREAM_V26
   // The foot task reuses one scratch buffer for both callbacks. Reject nested
@@ -127,8 +143,14 @@ extern "C" void rw_camera_overlap_poll(void) {
 #endif
   uint32_t expected=Ready;
   if(__atomic_compare_exchange_n(&state,&expected,Reading,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
-    consumer(rows.view(),stamp,copy_us,context);
-    __atomic_fetch_add(&consumed,1,__ATOMIC_RELAXED);
+#if GRID_LINE_TRIAL
+    if(stamp<=retired) __atomic_fetch_add(&upper_skipped,1,__ATOMIC_RELAXED);
+    else
+#endif
+    {
+      consumer(rows.view(),stamp,copy_us,context);
+      __atomic_fetch_add(&consumed,1,__ATOMIC_RELAXED);
+    }
     __atomic_store_n(&state,Free,__ATOMIC_RELEASE);
   }
 #if defined(FOOT_NATIVE_STREAM_V26) && FOOT_NATIVE_STREAM_V26
@@ -145,12 +167,20 @@ extern "C" void rw_camera_overlap_request(bool value) {
 #endif
 extern "C" rw_camera_overlap_stats_t rw_camera_overlap_stats(void) {
   return {__atomic_load_n(&offered,__ATOMIC_RELAXED),__atomic_load_n(&busy,__ATOMIC_RELAXED),
-          __atomic_load_n(&replaced,__ATOMIC_RELAXED),__atomic_load_n(&consumed,__ATOMIC_RELAXED)};
+          __atomic_load_n(&replaced,__ATOMIC_RELAXED),__atomic_load_n(&consumed,__ATOMIC_RELAXED)
+#if GRID_LINE_TRIAL
+          ,__atomic_load_n(&upper_skipped,__ATOMIC_RELAXED)
+#endif
+          };
 }
 #if defined(FOOT_NATIVE_STREAM_V26) && FOOT_NATIVE_STREAM_V26
 extern "C" rw_camera_overlap_stats_t rw_camera_lower_overlap_stats(void) {
   return {__atomic_load_n(&lower_offered,__ATOMIC_RELAXED),__atomic_load_n(&lower_busy,__ATOMIC_RELAXED),
-          __atomic_load_n(&lower_replaced,__ATOMIC_RELAXED),__atomic_load_n(&lower_consumed,__ATOMIC_RELAXED)};
+          __atomic_load_n(&lower_replaced,__ATOMIC_RELAXED),__atomic_load_n(&lower_consumed,__ATOMIC_RELAXED)
+#if GRID_LINE_TRIAL
+          ,__atomic_load_n(&lower_skipped,__ATOMIC_RELAXED)
+#endif
+          };
 }
 #endif
 #endif

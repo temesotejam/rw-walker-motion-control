@@ -110,10 +110,10 @@ function footTargetWalking(s = latest) {
   return stepEnergyWalking(s) || /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c|grid45[a-k]))$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c|grid45[a-l]))$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyProfile(s) {
-  if (/step6-grid45[a-k]$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v1';
+  if (/step6-grid45[a-l]$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v1';
   if (s?.walking_profile) return s.walking_profile;
   if (/step6-(start1|timing[12]|footcal1|course1|mount45c)$/.test(s?.diagnostic_build_id)) return 'step_energy_rocker_work_v5';
   if (s?.diagnostic_build_id?.endsWith('step5-start1')) return 'step_energy_support_work_v4';
@@ -394,7 +394,7 @@ function render(s) {
     $('work-title').textContent = '歩行のエネルギー制御';
     $('work-description').textContent = stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_grid_v1'
       ? '方眼追従試験。白い実線を両足の中央に合わせ、線に沿って置いてください。線を見失ってもジャイロで歩行を続けます。' +
-        (/grid45k$/.test(s.diagnostic_build_id) ? '足角度を優先し、線の位置が不明なときは向きだけを使います。' :
+        (/grid45[kl]$/.test(s.diagnostic_build_id) ? '足角度を優先し、線の位置が不明なときは向きだけを使います。' :
          /grid45j$/.test(s.diagnostic_build_id) ? '歩行はgrid45iと同じ制御です。新しい方眼補正は比較用に記録するだけです。' : '')
       : stepEnergyWalking(s) && stepEnergyProfile(s) === 'step_energy_rocker_work_v5'
       ? '左右5°の機械ストッパーで両足をそろえて開始します。足の振り出しに必要な仕事を調節し、胴体の揺れが速すぎるときは制動します。'

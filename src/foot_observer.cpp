@@ -322,7 +322,9 @@ void FootObserver::loop() {
     camera_fb_t* fb = camera_->startContinuous() ? camera_->acquireContinuous(200) : nullptr;
 #if defined(FOOT_COPY_DELTA_V27) && FOOT_COPY_DELTA_V27
     rw_camera_overlap_request(false);
+#if !GRID_LINE_TRIAL
     lower_scratch_.invalidate(); // Full-cache/thumbnail processing may reuse RAM.
+#endif
 #endif
     RuntimeDiag::phase(RuntimeDiag::Lane::Camera, RuntimeDiag::Phase::Snapshot);
     const auto run = control_->snapshot();
@@ -364,6 +366,15 @@ void FootObserver::loop() {
         lower_frame_us_ && lower_frame_us_==f.frame_us && lower_scan_.complete();
     // Complete owned features need no second image-row copy. A mismatch on
     // either lane retains the normal full cache for that lane's fallback.
+#if GRID_LINE_TRIAL && FOOT_COPY_DELTA_V27
+    // The right foot already owns all its features. Copy only missing left
+    // rows, retaining any prefix from this exposure. Never retain a frame pointer.
+    const bool lower_only=!both_prepared && f.frame_valid && f.timestamp_valid &&
+        upper_frame_us_ && upper_frame_us_==f.frame_us &&
+        lower_scratch_.extend(fb->buf,fb->len,f.frame_us);
+    if(lower_only) row_cache_.invalidate();
+    else
+#endif
     if(both_prepared)row_cache_.invalidate();
     else {
       f.row_cache_used=f.frame_valid && row_cache_.capture(fb->buf,fb->len);
@@ -411,11 +422,19 @@ void FootObserver::loop() {
     // The complete frame can arrive before the last mailbox callback. Finish
     // only this matching scan from owned full rows; never poll another frame's
     // mailbox after dequeue. This remaining work belongs to recognition_us.
+#if GRID_LINE_TRIAL && FOOT_COPY_DELTA_V27
+    const auto remaining_rows=lower_only ? lower_scratch_.view() : row_cache_.view();
+#else
+    const auto remaining_rows=row_cache_.view();
+#endif
     if(lower_candidate && !lower_scan_.complete())
-      left_.appendAvailable(lower_scan_,row_cache_.view(),appcfg::kFrameHeight-1);
+      left_.appendAvailable(lower_scan_,remaining_rows,appcfg::kFrameHeight-1);
     const bool lower_overlap_used=lower_candidate && lower_scan_.complete();
     const auto b=lower_overlap_used?left_.processPrepared(left_.finishScan(lower_scan_)):
-        left_.process(row_cache_.view());
+        left_.process(remaining_rows);
+#if GRID_LINE_TRIAL && FOOT_COPY_DELTA_V27
+    lower_scratch_.invalidate(); // The grid may now use this memory.
+#endif
 #else
     const auto b=left_.process(row_cache_.view());
 #endif
@@ -759,6 +778,10 @@ void FootObserver::appendMetadata(PsramString& json) const {
   json+=",\"performance_validated_on_board\":false,\"all_frame_control_receipts_exported\":true";
 #if defined(FOOT_ROW_OVERLAP_V24) && FOOT_ROW_OVERLAP_V24
   const auto overlap=rw_camera_overlap_stats();
+#if GRID_LINE_TRIAL
+  json+=",\"upper_retired_skips_since_boot\":"+String(overlap.skipped);
+  json+=",\"lower_retired_skips_since_boot\":"+String(rw_camera_lower_overlap_stats().skipped);
+#endif
   json+=",\"upper_overlap\":\"image_features_before_complete_frame_tracking_after_identity_validation\"";
   json+=",\"recognition_us_semantics\":\"post_delivery_only;upper_prepare_us_is_separate_overlapped_elapsed_time\"";
   json+=",\"upper_cache_bytes\":"+String(foot_image_rows::kUpperBytes);
@@ -772,7 +795,11 @@ void FootObserver::appendMetadata(PsramString& json) const {
   json+=",\"lower_attempts_semantics\":\"callback_milestones_not_frames\",\"lower_timing_scope\":\"status_latest_only_not_frame_archive\"";
   json+=",\"lower_completion_policy\":\"matching_partial_scan_finishes_from_owned_full_rows_after_delivery;no_mailbox_poll_after_dequeue\"";
   json+=",\"lower_prepare_us_semantics\":\"callback_work_only;remaining_templates_in_recognition_us\",\"lower_templates_before_delivery_semantics\":\"status_latest_0_to_17_templates_reused_before_post_delivery_completion\"";
+#if GRID_LINE_TRIAL && FOOT_COPY_DELTA_V27
+  json+=",\"full_row_cache_policy\":\"skip_both_prepared_or_complete_lower_in_owned_scratch\"";
+#else
   json+=",\"full_row_cache_policy\":\"skip_only_when_both_owned_features_match_admitted_full_frame\"";
+#endif
 #endif
 #if defined(CAMERA_FRAME_READY_V21) && CAMERA_FRAME_READY_V21
   const auto dma = rw_camera_frame_ready_stats();

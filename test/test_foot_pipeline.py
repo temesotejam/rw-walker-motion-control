@@ -101,6 +101,57 @@ int main() {
         print('PASS zero spare PSRAM', n, 'frames', len(line), 'bytes')
 
 
+def check_retired(tmp):
+    """Real DMA mailboxes: never prepare delivered or queue-discarded images again."""
+    hal = (ROOT/'third_party/esp32_camera_f0bb429/cam_hal.c').read_text(encoding='utf8')
+    (tmp/'esp_timer.h').write_text('#pragma once\ninline long long esp_timer_get_time(){return 9000000;}\n')
+    (tmp/'retire.cpp').write_text(r'''
+#include "camera_row_overlap.h"
+#include <cstdlib>
+#include <cstdio>
+#define check(p) do { if(!(p)) {std::fprintf(stderr,"retire line %d\n",__LINE__);std::exit(1);} } while(0)
+struct camera_fb_t {struct {int tv_sec, tv_usec;} timestamp;};
+''' + camera_pipeline.function(hal, 'static inline camera_fb_t* rw_finish_overlap(') + r'''
+using namespace foot_image_rows;
+static uint64_t upper=0, lower=0;
+static uint8_t a[kUpperBytes], b[kLowerBytes], raw[kRawFrameBytes];
+int main(){
+  check(camera_row_overlap::initialize(a,sizeof a,
+    [](const GrayRowView&,uint64_t t,uint32_t,void*){upper=t;},nullptr));
+  check(camera_row_overlap::initializeLower(b,sizeof b,
+    [](const GrayRowView&,uint64_t t,uint32_t,int,void*){lower=t;},nullptr));
+  camera_fb_t done{{2,500}};
+  rw_camera_overlap_offer(raw,sizeof raw,2000500);
+  check(rw_finish_overlap(&done)==&done);
+  rw_camera_overlap_poll();
+  check(!upper && !lower);
+  // An old lower prefix and a newer upper prefix can coexist.
+  rw_camera_overlap_offer(raw,sizeof raw,2000600);
+  rw_camera_overlap_offer(raw,kUpperPrefixBytes,2000700);
+  done.timestamp.tv_usec=600;
+  rw_finish_overlap(&done);
+  rw_camera_overlap_poll();
+  check(upper==2000700 && !lower);
+  rw_camera_overlap_offer(raw,sizeof raw,2000700);
+  rw_camera_overlap_poll();
+  check(lower==2000700);
+  // An impossible future timestamp must not suppress subsequent valid work.
+  rw_camera_overlap_retire(9000001);
+  rw_camera_overlap_offer(raw,sizeof raw,2000800);
+  rw_camera_overlap_poll();
+  check(upper==2000800 && lower==2000800);
+  const auto hi=rw_camera_overlap_stats(),lo=rw_camera_lower_overlap_stats();
+  check(hi.skipped==1 && lo.skipped==2 && hi.consumed==2 && lo.consumed==2);
+  puts("PASS retired exposures, mixed mailbox identity and future stamp");
+}
+''', encoding='utf8')
+    subprocess.run(['g++','-std=c++17','-O2','-Wall','-Wextra','-Werror',
+                    *(f'-D{flag}=1' for flag in FLAGS),'-DGRID_LINE_TRIAL=1',
+                    '-I',tmp,'-I',ROOT/'src',tmp/'retire.cpp',ROOT/'src/camera_row_overlap.cpp',
+                    '-o',tmp/'retire.exe'], check=True)
+    subprocess.run([tmp/'retire.exe'],check=True)
+
+
 def main():
     legacy = camera_pipeline.fixture()
     code = legacy.replace(
@@ -115,6 +166,7 @@ def main():
         code = code.replace(section, updated)
     with tempfile.TemporaryDirectory(prefix="foot-pipeline-") as temp:
         tmp = Path(temp)
+        check_retired(tmp)
         check_export(tmp)
         (tmp / "Arduino.h").write_text(camera_pipeline.ARDUINO, encoding="utf8")
         for name, flags, fixture in (("v38", FLAGS, code), ("v24", V24_FLAGS, legacy),

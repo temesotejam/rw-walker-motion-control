@@ -366,7 +366,7 @@ vm.runInContext(code,context);
     assert.match(element('work-description').textContent,/左右5°/);
     assert.match(element('run-model').textContent,/角速度に逆らう/);
   }
-  for (const suffix of ['grid45a','grid45b','grid45c','grid45d','grid45e','grid45f','grid45g','grid45h','grid45i','grid45j','grid45k']) {
+  for (const suffix of ['grid45a','grid45b','grid45c','grid45d','grid45e','grid45f','grid45g','grid45h','grid45i','grid45j','grid45k','grid45l']) {
     gate.diagnostic_build_id='walking-support-transfer-v39-walk8-step6-'+suffix;
     vm.runInContext('adoptStatus(gate);render(gate);renderWalkingProfile(stepEnergyProfile(gate))',context);
     assert.strictEqual(element('walking-start-direction').hidden,false);

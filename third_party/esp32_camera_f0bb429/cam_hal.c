@@ -838,6 +838,15 @@ camera_fb_t *cam_take(TickType_t timeout)
 }
 
 #if defined(FOOT_ROW_OVERLAP_V24) && FOOT_ROW_OVERLAP_V24
+// Record completed exposures before the buffer can be reused. Staged
+// features for newer frames must survive an older completion or discard.
+static inline camera_fb_t* rw_finish_overlap(camera_fb_t* fb)
+{
+#if GRID_LINE_TRIAL
+    if (fb) rw_camera_overlap_retire((uint64_t)fb->timestamp.tv_sec*1000000ULL + fb->timestamp.tv_usec);
+#endif
+    return fb;
+}
 void* rw_camera_take_overlap(uint32_t timeout_ticks)
 {
     if(!cam_obj)return NULL;
@@ -850,26 +859,26 @@ void* rw_camera_take_overlap(uint32_t timeout_ticks)
     // already completed LATEST-queue frame, then await a fresh completion.
     // Direct dequeue owns this buffer; it cannot return a borrowed frame.
     if(rw_native_enabled && xQueueReceive(cam_obj->frame_buffer_queue,&fb,0)==pdTRUE) {
-        cam_give(fb);
+        cam_give(rw_finish_overlap(fb));
         __atomic_fetch_add(&rw_native_stale_discards,1,__ATOMIC_RELAXED);
         fb=NULL;
     }
 #endif
     for(;;) {
         // A completed frame takes precedence over speculative preparation.
-        if(xQueueReceive(cam_obj->frame_buffer_queue,&fb,0)==pdTRUE)return fb;
+        if(xQueueReceive(cam_obj->frame_buffer_queue,&fb,0)==pdTRUE)return rw_finish_overlap(fb);
         const TickType_t elapsed=xTaskGetTickCount()-start;
         if(elapsed>=(TickType_t)timeout_ticks)break;
         rw_camera_overlap_poll();
-        if(xQueueReceive(cam_obj->frame_buffer_queue,&fb,0)==pdTRUE)return fb;
+        if(xQueueReceive(cam_obj->frame_buffer_queue,&fb,0)==pdTRUE)return rw_finish_overlap(fb);
         if(xTaskGetTickCount()-start>=(TickType_t)timeout_ticks)break;
-        if(xQueueReceive(cam_obj->frame_buffer_queue,&fb,1)==pdTRUE)return fb;
+        if(xQueueReceive(cam_obj->frame_buffer_queue,&fb,1)==pdTRUE)return rw_finish_overlap(fb);
     }
-    if(xQueueReceive(cam_obj->frame_buffer_queue,&fb,0)==pdTRUE)return fb;
+    if(xQueueReceive(cam_obj->frame_buffer_queue,&fb,0)==pdTRUE)return rw_finish_overlap(fb);
 #if CONFIG_IDF_TARGET_ESP32S3
     // Match the legacy single recovery at a FULL timeout, never per short poll.
     ll_cam_dma_reset(cam_obj);
-    if(xQueueReceive(cam_obj->frame_buffer_queue,&fb,(TickType_t)timeout_ticks)==pdTRUE)return fb;
+    if(xQueueReceive(cam_obj->frame_buffer_queue,&fb,(TickType_t)timeout_ticks)==pdTRUE)return rw_finish_overlap(fb);
 #endif
     return NULL;
 }

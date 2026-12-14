@@ -38,6 +38,11 @@ a slot being read. An unread `Ready` slot can be replaced by a newer frame; a
 busy slot skips that frame without blocking the HAL. Counters distinguish
 offers, busy skips, replacements and consumed slots.
 
+For the grid45l trial, `rw_finish_overlap` reports the timestamp of each
+completed or discarded frame to the foot consumer before buffer reuse.
+Pending upper and lower prefixes at or before that time are skipped
+individually. A newer prefix in the other slot remains eligible.
+
 `rw_camera_take_overlap` is used only by continuous acquisition. It checks the
 complete-frame queue before speculative work, calls `rw_camera_overlap_poll`
 in the consuming foot task, then checks the queue again before a one-tick wait.

@@ -9,6 +9,10 @@ extern "C" {
 void rw_camera_overlap_offer(const uint8_t* gray,size_t prefix_bytes,uint64_t frame_us);
 // Runs image feature preparation in the calling consumer task, never the ISR.
 void rw_camera_overlap_poll(void);
+#if GRID_LINE_TRIAL
+// Consumer only. Even a dropped complete image can leave ready prefixes.
+void rw_camera_overlap_retire(uint64_t frame_us);
+#endif
 #if defined(FOOT_COPY_DELTA_V27) && FOOT_COPY_DELTA_V27
 // Single foot owner brackets acquisition. Producer skips unused preparation.
 void rw_camera_overlap_request(bool requested);
@@ -16,6 +20,9 @@ void rw_camera_overlap_request(bool requested);
 void* rw_camera_take_overlap(uint32_t timeout_ticks);
 typedef struct {
   uint32_t offered,busy,replaced,consumed;
+#if GRID_LINE_TRIAL
+  uint32_t skipped;
+#endif
 } rw_camera_overlap_stats_t;
 rw_camera_overlap_stats_t rw_camera_overlap_stats(void);
 #if defined(FOOT_NATIVE_STREAM_V26) && FOOT_NATIVE_STREAM_V26
