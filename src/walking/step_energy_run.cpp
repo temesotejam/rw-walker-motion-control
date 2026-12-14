@@ -19,7 +19,7 @@ void ExperimentRunner::beginStepEnergyWalking() {
   step_energy_policy_.reset(sign);
 #if GRID_LINE_TRIAL
   step_grid_guide_=grid_line::Guide{};
-  step_grid_view_={};
+  step_grid_={};
   step_grid_sequence_=0;
 #endif
   const auto& aligned = gait_turn_run_.alignedStart();
@@ -101,12 +101,12 @@ void ExperimentRunner::updateStepEnergyWalking(const RollerTelemetry& feedback) 
   }
   if (step_foot_capture_us_>=0) step_body_motion_.feet(step_foot_capture_us_,step_left_rad_,step_right_rad_);
 #if GRID_LINE_TRIAL
-  if (f.run_id==status_.run_id && f.sequence!=step_grid_sequence_) {
-    step_grid_sequence_=f.sequence;
-    if (f.frame_valid && f.timestamp_valid && f.image_us>=step_energy_epoch_us_ &&
-        f.image_us<=f.received_us && f.received_us<=now && now-f.image_us<=110000) {
-      const int32_t stamp=static_cast<int32_t>(f.image_us-step_energy_epoch_us_);
-      step_grid_guide_.observe(stamp,step_grid_view_,step_body_motion_.yawRightAt(stamp));
+  const auto& grid=step_grid_;
+  if (grid.run_id==status_.run_id && grid.sequence!=step_grid_sequence_) {
+    step_grid_sequence_=grid.sequence;
+    if (grid.frame_us>=step_energy_epoch_us_ && grid.frame_us<=now && now-grid.frame_us<=110000) {
+      const int32_t stamp=static_cast<int32_t>(grid.frame_us-step_energy_epoch_us_);
+      step_grid_guide_.observe(stamp,grid.view,step_body_motion_.yawRightAt(stamp));
     } else step_grid_guide_.invalidate();
   }
   step_energy_policy_.setGridReference(step_grid_guide_.reference(time_us),step_grid_guide_.fresh(time_us));

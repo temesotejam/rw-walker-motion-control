@@ -96,7 +96,7 @@ struct ExperimentRunner {
     struct { void completed(uint32_t){} } walking_restart_;
     step_energy::Policy step_energy_policy_;
 #if GRID_LINE_TRIAL
-    grid_line::View step_grid_view_;
+    grid_line::Observation step_grid_;
     grid_line::Guide step_grid_guide_;
     uint32_t step_grid_sequence_=0;
 #endif
@@ -346,11 +346,18 @@ void observed_turns() {
         if(tick%5==0) {
             // 25 ms delivery delay. Keep the feet valid when the line disappears.
             t.frame(1+tick/5,5000*tick-(tick>5 ? 25000 : 0));
-            r.step_grid_view_={103.f,0.f,32.f,uint8_t(tick<300 ? 0x1c : 0)};
+        }
+        // A distinct grid every third frame, one control poll after the feet.
+        if(tick%15==1) {
+            const auto& frame=r.walking_return_frame_;
+            r.step_grid_.view={103.f,0.f,32.f,uint8_t(tick<300 ? 0x1c : 0)};
+            r.step_grid_.run_id=frame.run_id;
+            r.step_grid_.frame_us=frame.image_us;
+            r.step_grid_.sequence=frame.sequence;
         }
         const auto& row=t.run(5000*tick);
         // The v56 grid policy stores grid_target_rad in this legacy slot.
-        if(tick>=300) assert(std::isnan(row.yaw_mj));
+        if(tick>=301 || tick<31) assert(std::isnan(row.yaw_mj));
         if(std::isfinite(row.yaw_mj)) {
             ++used;
             assert(std::abs(row.yaw_mj-10.f/(32*6.5f))<1e-4f);

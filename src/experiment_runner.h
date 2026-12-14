@@ -111,7 +111,7 @@ public:
 #endif
   }
 #if GRID_LINE_TRIAL
-  void observeGrid(const grid_line::View& view) { step_grid_view_=view; }
+  void observeGrid(const grid_line::Observation& grid) { step_grid_=grid; }
 #endif
 #endif
   void observeFootFrame(uint16_t run_id,uint32_t frame_ms,bool left_valid,bool right_valid,float left_deg,float right_deg,float left_px,float right_px,
@@ -283,7 +283,7 @@ private:
   step_energy::Policy step_energy_policy_;
   whole_body::Observer step_body_motion_;
 #if GRID_LINE_TRIAL
-  grid_line::View step_grid_view_;
+  grid_line::Observation step_grid_;
   grid_line::Guide step_grid_guide_;
   uint32_t step_grid_sequence_=0;
 #endif

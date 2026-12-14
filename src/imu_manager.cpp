@@ -54,7 +54,14 @@ bool ImuManager::initializeSensorAttempt() {
     last_error_ = "imu_internal_i2c_must_be_separate_from_roller_port0";
     return false;
   }
+#if GRID_LINE_TRIAL
+  // This 45-degree plate was calibrated on native BMI270 axes. An automatic
+  // S3RCam/Ext identification would rotate both accel and gyro (y,-x,z)
+  // before mount45::legacy(). Leave the actual board and its I2C pins alone.
+  imu_present_ = M5.Imu.begin(&M5.In_I2C, m5::board_t::board_unknown);
+#else
   imu_present_ = M5.Imu.begin(&M5.In_I2C, M5.getBoard());
+#endif
   if (!imu_present_) {
     last_error_ = "imu_init_failed";
     return false;

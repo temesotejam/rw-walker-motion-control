@@ -90,7 +90,7 @@ extern "C" void rw_camera_overlap_offer(const uint8_t* gray,size_t prefix_bytes,
   offerLower(gray,prefix_bytes,frame_us);
 #if GRID_LINE_TRIAL
   if (prefix_bytes<=foot_image_rows::kRawFrameBytes)
-    camera_row_overlap::grid.offer(gray,prefix_bytes/foot_image_rows::kRawFrameWidth,
+    camera_row_overlap::grid.offerScheduled(gray,prefix_bytes/foot_image_rows::kRawFrameWidth,
         foot_image_rows::kRawYOrigin,frame_us,[](){return uint32_t(esp_timer_get_time());});
 #endif
 #endif

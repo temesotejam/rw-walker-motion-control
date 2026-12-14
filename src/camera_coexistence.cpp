@@ -356,9 +356,18 @@ bool OneShotCamera::deinitOnOwnerCore() {
 }
 
 bool OneShotCamera::initCameraOnTemporaryI2c0() {
+#if GRID_LINE_TRIAL
+  // Separate the IMU startup from camera power-on. Preserve brownout
+  // detection and record which initialization step a reset interrupted.
+  delay(120);
+  RuntimeDiag::boot(RuntimeDiag::Stage::CameraPower);
+#endif
   pinMode(PIN_CAM_POWER_N, OUTPUT);
   digitalWrite(PIN_CAM_POWER_N, LOW);
   delay(500);
+#if GRID_LINE_TRIAL
+  RuntimeDiag::boot(RuntimeDiag::Stage::CameraDriver);
+#endif
 
   (void)i2c_driver_delete(I2C_NUM_0);
 
@@ -422,6 +431,9 @@ bool OneShotCamera::initCameraOnTemporaryI2c0() {
   c.sccb_i2c_port = I2C_NUM_0;
 
   err = esp_camera_init(&c);
+#if GRID_LINE_TRIAL
+  RuntimeDiag::boot(RuntimeDiag::Stage::Camera);
+#endif
   if (err != ESP_OK) {
     // esp_camera_init can have already deleted its partially created task.
     cameraTaskPriorityPatchForgetTask();

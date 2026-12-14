@@ -78,7 +78,9 @@ struct FootSnapshot {
   FootFrame latest;
 #if GRID_LINE_TRIAL
   // Cumulative microseconds, modulo 2^32. Compare adjacent USB reports.
+  grid_line::Observation grid;
   uint32_t grid_frames=0,grid_found=0,grid_feet=0,grid_staged=0;
+  uint32_t grid_long_gaps=0,grid_max_gap_us=0,grid_stale_gaps=0;
   uint32_t grid_copy_sum=0,grid_time_sum=0,grid_ready_sum=0;
 #endif
   bool available = false, zero_ready = false, recording = false, overflow = false;

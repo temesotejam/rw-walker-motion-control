@@ -270,10 +270,11 @@ static bool controlStep(void*) {
       raw.right_range_ok=foot_control_range::allows(f.right_in_range,f.right_x,true);
       raw.left_deg=f.left_deg;raw.right_deg=f.right_deg;
       runner.observeReturnFootFrame(raw);
-#if GRID_LINE_TRIAL
-      runner.observeGrid(f.grid);
-#endif
     }
+#if GRID_LINE_TRIAL
+    // Grid results can arrive after the control task has seen both feet.
+    runner.observeGrid(fs.grid);
+#endif
 #endif
 #if defined(FOOT_SUPPORT_ASSIST) && FOOT_SUPPORT_ASSIST
     // Even a timestamp-invalid new frame must cancel the previous forecast.

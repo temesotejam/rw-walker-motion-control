@@ -47,7 +47,7 @@
 #if WALKING_RETURN_HISTORY && WALKING_RIGHT_ARRIVAL && WALKING_SMALL_STEP_AB && SUPPORT_TRANSFER_STALL_V3 && SUPPORT_TRANSFER_ARC_FEEDBACK
 #if WALKING_STEP_ENERGY
 #if GRID_LINE_TRIAL
-#define RUNTIME_DIAGNOSTIC_BUILD_ID "walking-support-transfer-v39-walk8-step6-grid45e"
+#define RUNTIME_DIAGNOSTIC_BUILD_ID "walking-support-transfer-v39-walk8-step6-grid45g"
 #else
 #define RUNTIME_DIAGNOSTIC_BUILD_ID "walking-support-transfer-v39-walk8-step6-mount45c"
 #endif
@@ -200,7 +200,8 @@ struct MemorySnapshot { uint32_t at_ms, internal_free, internal_min, largest, dm
 struct ExecutionSnapshot { int32_t camera_init_core = -1, camera_deinit_core = -1, wifi_event_core = -1; };
 enum class Lane : uint32_t { Control, Imu, Camera, Http, Roller, Export, Count };
 enum class Stage : uint32_t {
-  UsbWindow, M5, Logger, Imu, Camera, Roller, Runner, Control, Feet, Export, Web, Ready
+  UsbWindow, M5, Logger, Imu, Camera, Roller, Runner, Control, Feet, Export, Web, Ready,
+  CameraPower, CameraDriver
 };
 enum class Phase : uint32_t {
   Unseen, Wait, ControlService, ControlImu, ControlCommand, ControlRunner,

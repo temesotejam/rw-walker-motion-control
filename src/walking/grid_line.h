@@ -14,6 +14,17 @@ struct View {
     bool valid() const { return mask && period>=24 && period<=42; }
 };
 
+// Bind the grid to its own camera exposure, even when the feet have advanced.
+struct Observation {
+    View view;
+    uint64_t frame_us=0;
+    uint32_t sequence=0, processing_us=0;
+    uint16_t run_id=0;
+};
+// Normally alternate frames at ~48 Hz. Leave margin for delivery and
+// processing inside the guide's 110 ms age limit if an image is dropped.
+constexpr uint32_t kGridIntervalUs=36000;
+
 // These are the only samples needed from a 320-pixel row, for either path.
 template<int Origin, int Length>
 inline void sampleRows(uint8_t (&out)[15][Length],const uint8_t* raw,
@@ -157,7 +168,7 @@ public:
 
 // A single nonblocking slot. Only the HAL producer extends a prefix. It
 // never keeps the camera buffer. A delayed consumer must match the timestamp
-// or fall back to its own full frame. No callbacks run on the control task.
+// or skip the grid. No callbacks run on the control task.
 class Staging {
     enum State : unsigned { Empty, Writing, Ready, Reading };
     std::atomic<unsigned> state_{Empty};
@@ -166,6 +177,19 @@ class Staging {
     int next_=10;
     uint32_t copy_us_=0;
 public:
+    // HAL producer only. A partial DMA frame never defers a new attempt.
+    // Keep a complete set of columns through the intervening foot frames.
+    template<class Clock>
+    void offerScheduled(const uint8_t* raw,int rows,int origin,uint64_t stamp,Clock clock) {
+        if (stamp<stamp_) return;
+        if (next_==230 && stamp-stamp_<kGridIntervalUs) {
+            // The driver may discard a completed image before delivery.
+            // If its slot is still unclaimed late in the next frame, retry
+            // on that new exposure rather than skipping another image.
+            if (stamp==stamp_ || rows-origin<190 || !pending()) return;
+        }
+        offer(raw,rows,origin,stamp,clock);
+    }
     template<class Clock>
     void offer(const uint8_t* raw,int completedRows,int origin,uint64_t stamp,Clock clock) {
         int end=completedRows-origin;
@@ -189,6 +213,7 @@ public:
         next_=end;
         if (end==230) state_.store(Ready,std::memory_order_release);
     }
+    bool pending() const { return state_.load(std::memory_order_acquire)==Ready; }
     bool take(uint64_t stamp,Detector& detector,uint32_t& copy_us) {
         unsigned ready=Ready;
         if (!state_.compare_exchange_strong(ready,Reading)) return false;

@@ -70,7 +70,7 @@ uint32_t get(const uint32_t& value) { return __atomic_load_n(&value, __ATOMIC_RE
 void put(uint32_t& dest, uint32_t value) { __atomic_store_n(&dest, value, __ATOMIC_RELAXED); }
 const char* stageName(uint32_t stage) {
   static const char* const names[] = {"usb_window", "m5", "logger", "imu", "camera", "roller",
-      "runner", "control", "feet", "export", "web", "ready"};
+      "runner", "control", "feet", "export", "web", "ready", "camera_power", "camera_driver"};
   return stage < sizeof(names) / sizeof(names[0]) ? names[stage] : "unknown";
 }
 const char* phaseName(uint32_t p) {
@@ -240,12 +240,13 @@ void tick() {
              fixed(100*f.right_deg),fixed(100*f.left_deg),f.right_in_range,f.left_in_range);
 #if GRID_LINE_TRIAL
       const auto board=M5.getBoard();
-      append("USBDBG,board,id=%u,imu_xy_swap=%u\n",unsigned(board),
+      append("USBDBG,board,id=%u,imu_xy_swap=0,auto_would_swap=%u\n",unsigned(board),
              unsigned(board==m5::board_t::board_M5AtomS3R || board==m5::board_t::board_M5AtomS3RCam ||
                       board==m5::board_t::board_M5AtomS3RExt));
-      append("USBDBG,grid,frames=%u,found=%u,feet=%u,copy_sum=%u,time_sum=%u,ready_sum=%u,y100=%d,period100=%d,mask=%u,frame_us=%u,staged=%u\n",
+      append("USBDBG,grid,frames=%u,found=%u,feet=%u,copy_sum=%u,time_sum=%u,ready_sum=%u,y100=%d,period100=%d,mask=%u,frame_us=%u,staged=%u,long_gaps=%u,max_gap_us=%u,stale=%u\n",
              fs.grid_frames,fs.grid_found,fs.grid_feet,fs.grid_copy_sum,fs.grid_time_sum,fs.grid_ready_sum,
-             fixed(100*f.grid.y),fixed(100*f.grid.period),unsigned(f.grid.mask),uint32_t(f.frame_us),fs.grid_staged);
+             fixed(100*fs.grid.view.y),fixed(100*fs.grid.view.period),unsigned(fs.grid.view.mask),
+             uint32_t(f.frame_us),fs.grid_staged,fs.grid_long_gaps,fs.grid_max_gap_us,fs.grid_stale_gaps);
 #endif
     }
 #endif

@@ -233,6 +233,9 @@ struct Plan {
  bool start_run=false,finish_run=false,restore_row_heap=false,deny_external_rows=false;
  Invalid invalid=Invalid::None;uint32_t wait_us=2000;bool stop=false;
  bool early=true;int64_t early_stamp_delta=0;Image early_image;
+#if GRID_LINE_TRIAL
+ bool offer_grid=true;
+#endif
 #if defined(FOOT_NATIVE_STREAM_V26) && FOOT_NATIVE_STREAM_V26
  bool fragment_row_heap=false;
  bool lower=true,lower_abandoned_first=false,lower_invalid_view=false;
@@ -329,8 +332,8 @@ extern "C" void* rw_camera_take_overlap(uint32_t timeout){
  if(p.invalid==Invalid::FutureTimestamp)full_stamp=host_clock+p.wait_us+5000;
  if(p.invalid==Invalid::OldTimestamp)full_stamp=host_clock+p.wait_us-600000;
 #if GRID_LINE_TRIAL
- if(p.early && p.original.size()>=foot_image_rows::kRawFrameBytes)
-  camera_row_overlap::grid.offer(p.original.data(),foot_image_rows::kRawFrameHeight,
+ if(p.early && p.offer_grid && p.original.size()>=foot_image_rows::kRawFrameBytes)
+  camera_row_overlap::grid.offerScheduled(p.original.data(),foot_image_rows::kRawFrameHeight,
       foot_image_rows::kRawYOrigin,full_stamp+p.early_stamp_delta,[](){return uint32_t(0);});
 #endif
  if(p.early){
@@ -433,6 +436,10 @@ static Result run(std::vector<Plan> input,bool poison_image,bool archive_full=fa
  plans=std::move(input);iterations.clear();plan_index=0;context_calls=0;
  takes_at_reset=takes=gives=flush_takes=starts=stops=0;live=true;borrowed=false;poison=poison_image;enforce_rows=true;
  host_clock=1000000;foot_image_rows::readCounts()={};
+#if GRID_LINE_TRIAL
+ // Each simulated boot has a new clock and a fresh HAL mailbox.
+ new (&camera_row_overlap::grid) grid_line::Staging();
+#endif
  OneShotCamera camera;camera.snapshot_.camera_ok=true;camera.snapshot_.sensor_powered=true;
  camera.snapshot_.camera_driver_active=true;camera.snapshot_.receiver_active=true;camera.snapshot_.xclk_active=true;
  RunControlWorker control;FootObserver observer;current=&observer;
@@ -459,6 +466,13 @@ static Result run(std::vector<Plan> input,bool poison_image,bool archive_full=fa
   assert(observer.frames_[FootObserver::kCapacity].sequence==canary.sequence);}
  else {
   assert(status.count==takes-takes_at_reset);
+#if GRID_LINE_TRIAL
+  if(status.count && status.recording && status.grid.sequence==status.latest.sequence){
+   auto& archived=observer.frames_[status.count-1];
+   assert(archived.sequence==status.grid.sequence && archived.frame_us==status.grid.frame_us);
+   assert(archived.grid_us==status.grid.processing_us && archived.grid_us>0);
+  }
+#endif
   if(status.count && status.recording){
    auto& last=observer.frames_[status.count-1];
    observer.recordControlObservation(7,last.sequence,last.ready_us+1000);
@@ -860,6 +874,23 @@ static void lowerOverlapAdmission(){
 }
 #include "mount45.h"
 static void mountCalibration() {
+#if GRID_LINE_TRIAL
+    std::vector<Plan> scheduled(12);
+    for(unsigned i=0;i<scheduled.size();++i) scheduled[i].force_delivered_us=1100000+i*21000;
+    auto plain=scheduled;
+    // Disable only grid delivery. Both feet must keep their identical
+    // DMA preparation path before comparing timestamps on the fake clock.
+    for(auto& p:plain)p.offer_grid=false;
+    const auto tracked=run(scheduled,true), justFeet=run(plain,true);
+    for(unsigned i=0;i<scheduled.size();++i){
+        const auto& snap=tracked.history[i].snapshot;
+        detectionEqual(snap.latest,justFeet.history[i].snapshot.latest);
+        assert(snap.latest.sequence==i+1 && snap.grid_frames==i+1);
+        assert(snap.grid.sequence==1+i/2*2 && snap.grid_staged==1+i/2);
+        assert(snap.grid.frame_us==snap.latest.frame_us-(i%2)*21000);
+        assert(snap.latest.ready_us==justFeet.history[i].snapshot.latest.ready_us);
+    }
+#endif
     using namespace foot_calibration;
     for(bool a:{false,true}) {
         float gain=0;

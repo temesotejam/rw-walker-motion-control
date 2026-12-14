@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 namespace {
 grid_line::Detector detector;
@@ -106,6 +107,50 @@ void staging() {
            expected.period==got.period && expected.mask==got.mask);
 }
 
+void sparse() {
+    // Skip the stale image if it was dropped by the camera driver.
+    grid_line::Staging missed;
+    uint32_t cost=0;
+    const auto timer=[](){return uint32_t(0);};
+    sample(1,0,0,0,false,false,true);
+    missed.offerScheduled(raw,236,-2,100000,timer);
+    const auto other=sample(-2,0,0,0,false,false,true);
+    missed.offerScheduled(raw,130,-2,120000,timer);
+    missed.offerScheduled(raw,236,-2,120000,timer);
+    assert(!missed.take(100000,detector,cost));
+    assert(missed.take(120000,detector,cost));
+    assert(detector.measure().y==other.y);
+    for (int interval : {20000,22000,25000,30000}) {
+        grid_line::Staging slot;
+        grid_line::Guide guide;
+        uint32_t tick=0, copy=0;
+        const auto clock=[&](){ return ++tick; };
+        int taken=0,active=0;
+        const uint64_t base=UINT32_MAX-90000ull;
+        for (int i=0;i<180;++i) {
+            const int us=i*interval;
+            const float yaw=10*rad*std::sin(us*.0000025f);
+            const auto expected=sample(0,yaw,8*rad*std::sin(us*.000007f),i*.22f,false,false,true);
+            const uint64_t stamp=base+us;
+            const bool due=i%((grid_line::kGridIntervalUs+interval-1)/interval)==0;
+            const auto before=tick;
+            slot.offerScheduled(raw,132,-2,stamp,clock);
+            slot.offerScheduled(raw,236,-2,stamp,clock);
+            assert(slot.pending()==due);
+            assert(slot.take(stamp,detector,copy)==due);
+            if (due) {
+                const auto actual=detector.measure();
+                assert(actual.mask==expected.mask && actual.y==expected.y);
+                guide.observe(us,actual,yaw);
+                ++taken;
+            } else assert(before==tick); // skipped the pixel reads too
+            if (guide.fresh(us+35000)) ++active;
+        }
+        assert(taken>=60 && taken<=90 && active>160);
+        std::printf("%d us: %d/180 grid observations, %d active\n",interval,taken,active);
+    }
+}
+
 void expiry() {
     const auto v=sample(3,0,0,0);
     grid_line::Guide g;
@@ -152,7 +197,7 @@ void energy() {
 }
 }
 int main() {
-    tracking(); staging(); expiry(); energy();
+    tracking(); staging(); sparse(); expiry(); energy();
     std::puts("grid and staged rows checks passed");
     return 0;
 }
