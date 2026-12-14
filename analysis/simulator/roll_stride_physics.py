@@ -146,7 +146,12 @@ def clearance_geometry(arcs, amplitude, side):
 def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_height_mm, free_yaw, left_loss_nm,
           right_loss_nm=0., right_heel_relief_mm=0., free_pitch=False, sagittal_com_mm=0., rear_clearance_deg=None,
           sole_contact_time_s=.003, forward_stop_deg=None, lateral_com_mm=0., sole_height_difference_mm=0.,
-          rear_contact_retreat_mm=0.):
+          rear_contact_retreat_mm=0., *, total_mass_kg=None, hip_height_mm=None):
+    mass = MASS if total_mass_kg is None else total_mass_kg
+    # Preserve the legacy initial clearance and its CAD height datum for old runs.
+    hip_height = .08282576 if hip_height_mm is None else .001*hip_height_mm
+    if not (math.isfinite(mass) and mass > 0. and math.isfinite(hip_height) and hip_height > 0.):
+        raise ValueError('Invalid mass or hip height')
     if not math.isfinite(sole_contact_time_s) or sole_contact_time_s <= 0.:
         raise ValueError('Sole contact response time must be positive')
     if rear_clearance_deg is not None and (not math.isfinite(rear_clearance_deg) or rear_clearance_deg < 0.):
@@ -166,7 +171,7 @@ def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_heigh
                friction=f'{mu} 0 0', condim='3')
     world = SubElement(root, 'worldbody')
     SubElement(world, 'geom', name='floor', type='plane', size='1 1 .1', contype='1', conaffinity='2')
-    base = SubElement(world, 'body', name='hip', pos='0 0 .083')
+    base = SubElement(world, 'body', name='hip', pos='0 0 .083' if hip_height_mm is None else f'0 0 {hip_height}')
     for name, axis in [('lateral', '1 0 0'), ('sagittal', '0 1 0'), ('vertical', '0 0 1')]:
         SubElement(base, 'joint', name=name, type='slide', axis=axis)
     if free_yaw:
@@ -178,10 +183,10 @@ def build(groups, arcs, dt, stations, mu, pitch, drag, foot_mass_scale, cg_heigh
         SubElement(base, 'joint', name='body_pitch', axis='1 0 0')
     body = SubElement(base, 'body', name='torso', euler=f'{pitch} 0 0')
     volumes = sum(v[0] for v in groups.values())
-    leg_mass = {s: MASS * groups[s][0] / volumes * foot_mass_scale for s in PARTS}
-    torso_mass = MASS - sum(leg_mass.values())
-    cg_height = cg_height_mm*.001 - .08282576
-    torso_center = (MASS * np.array([lateral_com_mm*.001, sagittal_com_mm*.001, cg_height]) -
+    leg_mass = {s: mass * groups[s][0] / volumes * foot_mass_scale for s in PARTS}
+    torso_mass = mass - sum(leg_mass.values())
+    cg_height = cg_height_mm*.001 - hip_height
+    torso_center = (mass * np.array([lateral_com_mm*.001, sagittal_com_mm*.001, cg_height]) -
                     sum(leg_mass[s] * groups[s][1] for s in PARTS)) / torso_mass
     inertial(body, torso_mass, torso_center, groups['body'][2])
     for side in PARTS:
