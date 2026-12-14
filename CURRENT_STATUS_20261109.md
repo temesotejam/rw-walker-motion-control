@@ -6,6 +6,13 @@
 
 <a id="research-overview"></a>
 
+### 12月14日　grid45a 実機に書き込み済み、静止認識まで確認
+
+- ユーザーからUSBでの書き込みと認識確認、モータを動かさないよう指定。COM7の識別と旧版 mount45c の待機を確認。当初は横倒し（roll 約−91°）。直立後に安定・両足ゼロ点確定・出力0を確認。専用ブランチ d5cf0c0 の `.pio/build-grid45/atoms3cam-foot-periodic40/firmware.bin` 2188688 B、SHA256 `59297fc5f86ddb72ca04826c497815eeed3f858e9bc9a0b6750a9d1ce1a6027f`。esptool 4.9.0 の `--chip esp32s3 --port COM7 --baud 460800 --before default_reset --after hard_reset --no-stub write_flash -z 0x10000` でアプリのみ書き込み、照合成功。再起動後の診断ID末尾 step6-grid45a、boot 2、failures 0。通常配布ページは未変更。
+- 準備完了後のUSB診断15/15点でIMU安定、両足有効、ゼロ点確定91サンプル、モータ指令・適用・出力0。連番7089→7715、IMU時刻差14.147秒で平均44.25枚/秒。1秒ごとの観測であり全フレームの有効率や周期保証ではない。測定開始なし、USB診断はOFFに戻した。
+- Wi-Fi 2のみ一時的に機体へ接続、待機中のstatus.jsonで12/12点とも方眼と両足を検出。grid_period_px 32.67〜32.73、grid_us 6296〜17067（中央値11657.5）、frame_to_ready_ms 29.35〜43.03（中央値40.40）。高頻度の更新と遅延は別。TP-Linkを元の接続に戻した。内蔵Wi-Fi変更なし。
+- 本体では実線群まで検出。CRC確認済みの160×120プレビュー2枚（連番4651、4684）をPCで320×240へ線形補間し、同一画像を各3回ずつ試験。判定コードが選んだ候補はy=108.53/108.40 px、基準113、予測補正は右約1.20/1.24°。これは初期候補の推定。待機中に追跡指令は出ない。画像と検証は主作業フォルダーの `analysis/local/2026_12_14_grid45/idle-grid45a.html`。次は無駆動で左右に位置をずらしたときの符号と処理時間を評価する。移動時の同一線追跡、歩行継続、旋回の効きは未確認。
+
 ### 12月14日　45°機とカッターマットの白い実線（grid45a、書き込み前）
 
 - 機体は mount45c のまま。45°機専用ブランチで試験。通常ビルド・配布ページを維持。PowerShell の専用プロセスで `$env:PLATFORMIO_BUILD_FLAGS='-DGRID_LINE_TRIAL=1'` と `$env:PLATFORMIO_BUILD_DIR=(Join-Path (Get-Location) '.pio/build-grid45')` を設定し、`platformio run -e atoms3cam-foot-periodic40 -j 4`。診断ID末尾は `step6-grid45a`、ログは `step_energy_grid_v1`。試験版のRAM静的領域135756 B、Flash 2188329 B。書き込み・モータ操作なし。
