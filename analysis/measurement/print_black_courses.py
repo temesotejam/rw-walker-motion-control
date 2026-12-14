@@ -2,6 +2,7 @@
 
 A4 portrait, bottom centre to top. Actual size, one page per course, no
 borders or registration marks. The paper edition paints only black ink.
+Use --labelled for one green simplex PDF with course data and a baseline.
 """
 import argparse
 import csv
@@ -37,13 +38,54 @@ def name(course):
     return f"{kind}-{'L' if side < 0 else 'R'}-{deg:02d}deg" if deg else 'straight'
 
 
-def draw(path, courses, green):
-    c = Canvas(str(path), pagesize=A4, pageCompression=1, invariant=1)
-    c.setTitle('Walker / 4 mm / ' + ('Muted green' if green else 'Black ink only'))
-    for n, course in enumerate(courses, 1):
+def caption(n, course):
+    kind, side, deg = course
+    direction = '左' if side < 0 else '右'
+    title = direction + ('カーブ' if kind == 'arc' else '斜線') if deg else '基準直線'
+    return f'{n:02d}   {title}   {deg}°'
+
+
+def label(c, n, course):
+    # Keep all ink in the lower left, well clear of the start and centreline.
+    _, side, deg = course
+    x, radius, _ = geometry(*course)
+    direction = ('左 ' if side < 0 else '右 ') if deg else ''
+    rows = [('接線角（下端→上端）', f'0° → {deg}°'),
+            ('円弧の半径', f'{radius:,.1f} mm')] if radius else [
+            ('縦方向からの傾き', f'{direction}{deg}°'), ('始点', '下端中央')]
+    rows += [('上端の横ずれ', f'{direction}{abs(x):.1f} mm'),
+             ('黒帯の幅', f'{WIDTH_MM} mm')]
+    left, right = 12 * mm, 65 * mm
+    c.setFillColorRGB(.055, .15, .12)
+    c.setStrokeColorRGB(.12, .29, .23)
+    c.setFont('jpB', 13)
+    c.drawString(left, 38 * mm, caption(n, course))
+    c.setFont('jp', 9)
+    c.drawRightString(right, 38 * mm, '進行方向 ↑')
+    c.setLineWidth(.5)
+    c.line(left, 35.5 * mm, right, 35.5 * mm)
+    for i, (key, value) in enumerate(rows):
+        y = (30 - 6*i) * mm
+        c.setFont('jp', 9.5)
+        c.drawString(left, y, key)
+        c.setFont('jpB', 10)
+        c.drawRightString(right, y, value)
+
+
+def draw(path, courses, green, labelled=False):
+    c = Canvas(str(path), pagesize=A4, pageCompression=1, invariant=1,
+               pdfVersion=(1, 7) if labelled else None)
+    if labelled:
+        c.setTitle('黒帯コース 00–12　実寸 4 mm・A4片面')
+        c.setViewerPreference('Duplex', 'Simplex')
+        c.setViewerPreference('PrintScaling', 'None')
+    else:
+        c.setTitle('Walker / 4 mm / ' + ('Muted green' if green else 'Black ink only'))
+    for n, course in enumerate(courses, 0 if labelled else 1):
         key = name(course)
         c.bookmarkPage(key)
-        c.addOutlineEntry(f'{n:02d}   {key}', key)
+        c.addOutlineEntry(caption(n, course) if labelled else f'{n:02d}   {key}', key)
+        c.saveState()
         c.translate(A4[0] / 2, 0)
         c.scale(mm, mm)
         if green:
@@ -58,12 +100,23 @@ def draw(path, courses, green):
             c.bezier(0, 0, *cubic, end, 297)
         else:
             c.line(0, 0, end, 297)
+        c.restoreState()
+        if labelled:
+            label(c, n, course)
         c.showPage()
     c.save()
 
 
-def main(root):
+def main(root, labelled=False, font_dir=Path('C:/Windows/Fonts')):
     root.mkdir(exist_ok=True, parents=True)
+    if labelled:
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+        for key, weight in [('jp', 'Regular'), ('jpB', 'Bold')]:
+            pdfmetrics.registerFont(TTFont(key, str(font_dir / f'NotoSansJP-{weight}.ttf')))
+        draw(root / 'black-courses-labelled-A4.pdf', [('diagonal', 1, 0), *COURSES],
+             green=True, labelled=True)
+        return
     for green, edition in [(True, 'green'), (False, 'ink-only')]:
         folder = root / edition
         folder.mkdir(exist_ok=True)
@@ -85,4 +138,8 @@ def main(root):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('destination', type=Path)
-    main(parser.parse_args().destination)
+    parser.add_argument('--labelled', action='store_true', help='One simplex PDF with Japanese labels')
+    parser.add_argument('--font-dir', type=Path, default=Path('C:/Windows/Fonts'),
+                        help='Directory with NotoSansJP-Regular.ttf and NotoSansJP-Bold.ttf')
+    args = parser.parse_args()
+    main(args.destination, args.labelled, args.font_dir)
