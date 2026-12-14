@@ -3,6 +3,7 @@
 A4 portrait, bottom centre to top. Actual size, one page per course, no
 borders or registration marks. The paper edition paints only black ink.
 Use --labelled for one green simplex PDF with course data and a baseline.
+Use --labelled-white for the same sheets with no ink on the background.
 """
 import argparse
 import csv
@@ -45,7 +46,7 @@ def caption(n, course):
     return f'{n:02d}   {title}   {deg}°'
 
 
-def label(c, n, course):
+def label(c, n, course, green):
     # Keep all ink in the lower left, well clear of the start and centreline.
     _, side, deg = course
     x, radius, _ = geometry(*course)
@@ -56,9 +57,13 @@ def label(c, n, course):
     rows += [('上端の横ずれ', f'{direction}{abs(x):.1f} mm'),
              ('黒帯の幅', f'{WIDTH_MM} mm')]
     left, right = 12 * mm, 65 * mm
-    c.setFillColorRGB(.055, .15, .12)
-    c.setStrokeColorRGB(.12, .29, .23)
-    c.setFont('jpB', 13)
+    if green:
+        c.setFillColorRGB(.055, .15, .12)
+        c.setStrokeColorRGB(.12, .29, .23)
+    else:
+        c.setFillColorCMYK(0, 0, 0, 1)
+        c.setStrokeColorCMYK(0, 0, 0, 1)
+    c.setFont('jpB', 13 if green else 12)
     c.drawString(left, 38 * mm, caption(n, course))
     c.setFont('jp', 9)
     c.drawRightString(right, 38 * mm, '進行方向 ↑')
@@ -76,7 +81,7 @@ def draw(path, courses, green, labelled=False):
     c = Canvas(str(path), pagesize=A4, pageCompression=1, invariant=1,
                pdfVersion=(1, 7) if labelled else None)
     if labelled:
-        c.setTitle('黒帯コース 00–12　実寸 4 mm・A4片面')
+        c.setTitle('黒帯コース 00–12　実寸 4 mm・A4片面' + ('' if green else '・白地'))
         c.setViewerPreference('Duplex', 'Simplex')
         c.setViewerPreference('PrintScaling', 'None')
     else:
@@ -102,20 +107,21 @@ def draw(path, courses, green, labelled=False):
             c.line(0, 0, end, 297)
         c.restoreState()
         if labelled:
-            label(c, n, course)
+            label(c, n, course, green)
         c.showPage()
     c.save()
 
 
-def main(root, labelled=False, font_dir=Path('C:/Windows/Fonts')):
+def main(root, labelled=False, font_dir=Path('C:/Windows/Fonts'), *, white=False):
     root.mkdir(exist_ok=True, parents=True)
-    if labelled:
+    if labelled or white:
         from reportlab.pdfbase import pdfmetrics
         from reportlab.pdfbase.ttfonts import TTFont
         for key, weight in [('jp', 'Regular'), ('jpB', 'Bold')]:
             pdfmetrics.registerFont(TTFont(key, str(font_dir / f'NotoSansJP-{weight}.ttf')))
-        draw(root / 'black-courses-labelled-A4.pdf', [('diagonal', 1, 0), *COURSES],
-             green=True, labelled=True)
+        suffix = '-white' if white else ''
+        draw(root / f'black-courses-labelled{suffix}-A4.pdf', [('diagonal', 1, 0), *COURSES],
+             green=not white, labelled=True)
         return
     for green, edition in [(True, 'green'), (False, 'ink-only')]:
         folder = root / edition
@@ -138,8 +144,10 @@ def main(root, labelled=False, font_dir=Path('C:/Windows/Fonts')):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('destination', type=Path)
-    parser.add_argument('--labelled', action='store_true', help='One simplex PDF with Japanese labels')
+    edition = parser.add_mutually_exclusive_group()
+    edition.add_argument('--labelled', action='store_true', help='Labelled green simplex PDF')
+    edition.add_argument('--labelled-white', action='store_true', help='Labelled simplex PDF, black ink only')
     parser.add_argument('--font-dir', type=Path, default=Path('C:/Windows/Fonts'),
                         help='Directory with NotoSansJP-Regular.ttf and NotoSansJP-Bold.ttf')
     args = parser.parse_args()
-    main(args.destination, args.labelled, args.font_dir)
+    main(args.destination, args.labelled, args.font_dir, white=args.labelled_white)
