@@ -128,7 +128,11 @@ static bool block_internal_rows=false,block_external_rows=false;
 static uint32_t internal_row_attempts=0,external_row_attempts=0,row_frees=0;
 #if defined(FOOT_NATIVE_STREAM_V26) && FOOT_NATIVE_STREAM_V26
 static constexpr size_t expected_scratch_bytes=std::max(foot_image_rows::kUpperBytes,foot_image_rows::kLowerBytes);
+#if GRID_LINE_TRIAL
+static_assert(expected_scratch_bytes==6400 && foot_image_rows::kRequiredBytes==10560);
+#else
 static_assert(expected_scratch_bytes==12800 && foot_image_rows::kRequiredBytes==21120);
+#endif
 static size_t largest_internal_row_block=20468; // largest free block observed before a transfer
 #else
 static constexpr size_t expected_scratch_bytes=foot_image_rows::kRequiredBytes;
@@ -174,6 +178,7 @@ struct camera_fb_t {uint8_t* buf=nullptr;size_t len=0,width=0,height=0;int forma
 struct MekfAttitudeSnapshot {bool valid=true;int sentinel=73;};
 struct ControlSnapshot {
  bool running=false,imu_ok=true,upright_stable=true;
+ float grid_search_yaw=0;
  uint8_t state_id=2,led_state=1,sync_event_id=2;
  uint16_t run_id=7;uint32_t imu_sample_us=123,upright_epoch=1;
  uint64_t upright_since_us=1,measurement_epoch_us=500000;
@@ -294,7 +299,7 @@ ControlSnapshot RunControlWorker::snapshot()const {
  const auto& p=plans.at(plan_index);const bool before=context_calls++==0;
  if(before && p.deny_external_rows)block_external_rows=true;
 #if defined(FOOT_NATIVE_STREAM_V26) && FOOT_NATIVE_STREAM_V26
- if(before && p.fragment_row_heap)largest_internal_row_block=12788;
+ if(before && p.fragment_row_heap)largest_internal_row_block=expected_scratch_bytes-12;
  if(before && p.restore_row_heap)largest_internal_row_block=20468;
 #endif
  if(before && p.restore_row_heap){block_internal_rows=false;host_clock+=1000000;}
@@ -669,7 +674,7 @@ static void sealedTransferPause(){
  const auto& h=fragmented.history;
  for(size_t i:{1,2,3,4,6})assert(h[i].released==expected_scratch_bytes && !h[i].snapshot.hot_scratch_internal);
  for(size_t i:{0,5,7})assert(h[i].released==0 && h[i].snapshot.hot_scratch_internal);
- assert(h[2].row_alloc_attempts==h[1].row_alloc_attempts+1); // 12,788 B cannot fit 12,800 B
+ assert(h[2].row_alloc_attempts==h[1].row_alloc_attempts+1); // 12 bytes short of the required scratch
  assert(h[4].row_alloc_attempts==h[2].row_alloc_attempts && h[5].row_alloc_attempts==h[4].row_alloc_attempts+1);
  assert(h[1].row_free_count==frees+1 && h[6].row_free_count==frees+2);
  for(size_t i:{0,2,3,4,5,7}){
@@ -680,12 +685,12 @@ static void sealedTransferPause(){
  }
  assert(h[3].snapshot.latest.row_cache_used && h[7].snapshot.recording && h[7].snapshot.count==1);
  // A cold boot without an internal block has nothing to lend to the first transfer.
- largest_internal_row_block=12788;
+ largest_internal_row_block=expected_scratch_bytes-12;
  const auto cold=run({stopped,next,repair},true);
  assert(cold.history[0].released==0 && cold.history[1].released==0 && !cold.history[1].snapshot.hot_scratch_internal);
  assert(cold.history[1].snapshot.latest.frame_valid && cold.history[2].snapshot.hot_scratch_internal);
  largest_internal_row_block=20468;
- std::cout<<"native scratch: 12,800 B loan, 12,788 B fragmented heap, PSRAM tracking matches internal, retry and next transfer PASS\n";
+ std::cout<<"native scratch: loan, fragmented heap, PSRAM tracking matches internal, retry and next transfer PASS\n";
 #else
  // Internal RAM is still fragmented on wake. Both actual trackers process
  // frames using the replacement buffer while allocation retries are throttled.
@@ -870,13 +875,26 @@ static void lowerOverlapAdmission(){
  const auto& last=streamed.history.back().snapshot;
  assert(last.lower_hits==6 && last.lower_misses==10);
  assert(last.lower_attempts==59);
- assert(sizeof(WhiteMarker1DTracker::PreparedScan)==2132);
+ assert(sizeof(WhiteMarker1DTracker::PreparedScan)==852+sizeof(int)*foot_image_rows::kRowWidth);
  std::cout<<"real v26 observer: staged/missing/repeated prefix, frame reset/admission, owned features, all-row copy skip/fallback, no speculative state commits PASS\n";
 #endif
 }
 #include "mount45.h"
 static void mountCalibration() {
 #if GRID_LINE_TRIAL
+    // Positions are full camera x, even though the packed rows start at 160.
+    for (int x : {185,245,295,300}) {
+        Plan p; p.original=image(x,x);
+        auto result=run({p},true);
+        const auto& z=result.history[0].snapshot.latest;
+        assert(std::abs(z.right_x-x)<.1 && std::abs(z.left_x-x)<.1);
+    }
+    for (int x : {100,160}) {
+        Plan p; p.original=image(x,x);
+        auto result=run({p},true);
+        const auto& z=result.history[0].snapshot.latest;
+        assert(!z.right_valid && !z.left_valid && !z.right_weight && !z.left_weight);
+    }
     std::vector<Plan> scheduled(12);
     for(unsigned i=0;i<scheduled.size();++i) scheduled[i].force_delivered_us=1100000+i*21000;
     auto plain=scheduled;

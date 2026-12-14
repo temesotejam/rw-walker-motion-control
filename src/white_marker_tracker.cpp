@@ -8,7 +8,7 @@
 #endif
 
 namespace {
-constexpr int kWidth = appcfg::kFrameWidth;
+constexpr int kWidth = foot_image_rows::kRowWidth;
 constexpr int kRadius = 2, kWindow = 5, kScale = 15;
 static_assert(appcfg::kWhiteMarkerRowCount == 5 && appcfg::kWhiteReferenceRowCount == 3,
               "Integer contrast scale assumes five marker and three reference rows");
@@ -374,7 +374,7 @@ void WhiteMarker1DTracker::evaluate(const foot_image_rows::GrayRowView& gray, in
 #if defined(FOOT_CAPTURE_V23) && FOOT_CAPTURE_V23
         // Worst case: every column at maximum positive 15*255 contrast.
         // The exact centroid sum fits int32; avoid software 64-bit multiplies.
-        static_assert(int64_t(kWidth)*(kWidth-1)/2*15*255<INT32_MAX,"Centroid accumulator fits");
+        static_assert(int64_t(appcfg::kFrameWidth)*(appcfg::kFrameWidth-1)/2*15*255<INT32_MAX,"Centroid accumulator fits");
         int32_t weighted_x = 0;
 #else
         int64_t weighted_x = 0;
@@ -383,9 +383,9 @@ void WhiteMarker1DTracker::evaluate(const foot_image_rows::GrayRowView& gray, in
             const int w = smooth[x] - kBaseline;
             weight += w;
 #if defined(FOOT_CAPTURE_V23) && FOOT_CAPTURE_V23
-            weighted_x += x*w;
+            weighted_x += (x+foot_image_rows::kFirstX)*w;
 #else
-            weighted_x += static_cast<int64_t>(x) * w;
+            weighted_x += static_cast<int64_t>(x+foot_image_rows::kFirstX) * w;
 #endif
             if (smooth[x] > peak_value) { peak_value = smooth[x]; peak = x; }
             ++x;
@@ -393,13 +393,15 @@ void WhiteMarker1DTracker::evaluate(const foot_image_rows::GrayRowView& gray, in
         const int width = x - lo;
         if (peak_value < kPeakMin) continue;
         if (weight < kWeightMin) { weak.reason = MarkerDetectionReason::LowWeight; continue; }
-        if (width < appcfg::kWhiteMinWidthPx || width > appcfg::kWhiteMaxWidthPx) {
+        // A stripe cut by the new left boundary has no reliable centroid.
+        if ((foot_image_rows::kFirstX && lo==kRadius) ||
+            width < appcfg::kWhiteMinWidthPx || width > appcfg::kWhiteMaxWidthPx) {
             weak.reason = MarkerDetectionReason::BadShape; continue;
         }
         Candidate c;
         c.x = static_cast<float>(weighted_x) / weight; c.y = nominalCenterY() + dy;
         c.contrast = static_cast<float>(peak_value) / kScale; c.weight = static_cast<float>(weight) / kScale;
-        c.peak = peak; c.width = width; c.min_y = c.max_y = static_cast<int>(c.y);
+        c.peak = peak+foot_image_rows::kFirstX; c.width = width; c.min_y = c.max_y = static_cast<int>(c.y);
         // Adjacent height templates observing the same horizontal island are
         // one candidate, not competitors. Retain its strongest full-row view.
         int merge = -1;

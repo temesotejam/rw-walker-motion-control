@@ -4,7 +4,8 @@
 #include <string.h>
 #include "foot_tracking_config.h"
 
-// A view has the original 320-column/Y coordinates even when only requested
+// A row starts at kFirstX in the original image. Only the 45-degree build crops
+// columns. Y stays in camera coordinates even when only requested
 // rows are stored. The caller owns the image buffer and the cache lifetime.
 // No allocation or camera lifetime is hidden in either type.
 namespace foot_image_rows {
@@ -12,6 +13,14 @@ constexpr size_t kFrameBytes=static_cast<size_t>(appcfg::kFrameWidth)*appcfg::kF
 // Logical tracker/calibration coordinates remain 320x240. Native sensor bytes
 // have a distinct shape and must enter through an explicitly mapping cache.
 constexpr int kRawFrameWidth=appcfg::kFrameWidth;
+#if GRID_LINE_TRIAL
+// All four runs put the two markers in x=185..315 (rounded). Calibration
+// is at x=250..295. Leave 25 additional pixels on the moving side.
+constexpr int kFirstX=160;
+#else
+constexpr int kFirstX=0;
+#endif
+constexpr int kRowWidth=kRawFrameWidth-kFirstX;
 #if defined(FOOT_NATIVE_SKIP_V25) && FOOT_NATIVE_SKIP_V25
 constexpr int kRawFrameHeight=236,kRawYOrigin=-2;
 #else
@@ -70,7 +79,7 @@ constexpr size_t countRows(int y=0) {
   return y>=appcfg::kFrameHeight?0:(neededRow(y)?1:0)+countRows(y+1);
 }
 constexpr size_t kRequiredRows=countRows();
-constexpr size_t kRequiredBytes=kRequiredRows*appcfg::kFrameWidth;
+constexpr size_t kRequiredBytes=kRequiredRows*kRowWidth;
 constexpr bool requiredRawRowsValid(int y=0) {
   return y>=appcfg::kFrameHeight || ((!neededRow(y) ||
       (rawYForLogical(y)>=0 && rawYForLogical(y)<kRawFrameHeight)) && requiredRawRowsValid(y+1));
@@ -106,7 +115,8 @@ class GrayRowView {
 #if defined(FOOT_IMAGE_ROWS_TEST_READS) && FOOT_IMAGE_ROWS_TEST_READS
     if(indices_)++readCounts().packed_rows;else ++readCounts().full_rows;
 #endif
-    return data_+static_cast<size_t>(indices_?indices_[y]:y)*appcfg::kFrameWidth;
+    return indices_ ? data_+size_t(indices_[y])*kRowWidth
+                    : data_+size_t(y)*kRawFrameWidth+kFirstX;
   }
  private:
   friend class RowCache;
@@ -129,8 +139,8 @@ class RowCache {
     invalidate();
     if(!gray || !rawFrameBytesValid(bytes) || !storage_ || capacity_<kRequiredBytes)return false;
     for(int y=0;y<appcfg::kFrameHeight;++y)if(indices_[y]!=255) {
-      memcpy(storage_+static_cast<size_t>(indices_[y])*appcfg::kFrameWidth,
-             gray+static_cast<size_t>(rawYForLogical(y))*kRawFrameWidth,appcfg::kFrameWidth);
+      memcpy(storage_+static_cast<size_t>(indices_[y])*kRowWidth,
+             gray+static_cast<size_t>(rawYForLogical(y))*kRawFrameWidth+kFirstX,kRowWidth);
 #if defined(FOOT_IMAGE_ROWS_TEST_READS) && FOOT_IMAGE_ROWS_TEST_READS
       ++readCounts().capture_rows;
 #endif
@@ -162,7 +172,7 @@ constexpr unsigned upperLast(int y=appcfg::kFrameHeight-1) {
   return y<0?0:(upperNeededRow(y)?y:upperLast(y-1));
 }
 constexpr unsigned kUpperRows=upperCount();
-constexpr unsigned kUpperBytes=kUpperRows*appcfg::kFrameWidth;
+constexpr unsigned kUpperBytes=kUpperRows*kRowWidth;
 constexpr unsigned kUpperPrefixBytes=(rawYForLogical(upperLast())+1)*kRawFrameWidth;
 static_assert(kUpperRows>0 && kUpperRows<255,"Upper row indices fit");
 #if defined(FOOT_NATIVE_STREAM_V26) && FOOT_NATIVE_STREAM_V26
@@ -196,8 +206,8 @@ class UpperRowCache {
     if(!gray || !storage_ || capacity_<kUpperBytes || prefix_bytes<kUpperPrefixBytes ||
        prefix_bytes>kRawFrameBytes)return false;
     for(int y=0;y<appcfg::kFrameHeight;++y)if(indices_[y]!=255)
-      memcpy(storage_+size_t(indices_[y])*appcfg::kFrameWidth,
-             gray+size_t(rawYForLogical(y))*kRawFrameWidth,appcfg::kFrameWidth);
+      memcpy(storage_+size_t(indices_[y])*kRowWidth,
+             gray+size_t(rawYForLogical(y))*kRawFrameWidth+kFirstX,kRowWidth);
     ready_=true;return true;
   }
   // Copy a packed mailbox to consumer scratch. Source and storage must not alias.
@@ -206,7 +216,7 @@ class UpperRowCache {
     if(!gray.valid() || !storage_ || capacity_<kUpperBytes)return false;
     for(int y=0;y<appcfg::kFrameHeight;++y)if(indices_[y]!=255 && !gray.row(y))return false;
     for(int y=0;y<appcfg::kFrameHeight;++y)if(indices_[y]!=255)
-      memcpy(storage_+size_t(indices_[y])*appcfg::kFrameWidth,gray.row(y),appcfg::kFrameWidth);
+      memcpy(storage_+size_t(indices_[y])*kRowWidth,gray.row(y),kRowWidth);
     ready_=true;return true;
   }
   GrayRowView view()const{return ready_?GrayRowView(storage_,indices_):GrayRowView{};}
@@ -228,7 +238,7 @@ constexpr unsigned lowerCount(int y=0) {
   return y>=appcfg::kFrameHeight?0:(lowerNeededRow(y)?1:0)+lowerCount(y+1);
 }
 constexpr unsigned kLowerRows=lowerCount();
-constexpr unsigned kLowerBytes=kLowerRows*appcfg::kFrameWidth;
+constexpr unsigned kLowerBytes=kLowerRows*kRowWidth;
 // C++11 constexpr generation: no first-use initialization, heap allocation, or
 // runtime membership search in either the HAL producer or consumer callback.
 constexpr int lowerLogicalRow(unsigned index,int y=0) {
@@ -262,7 +272,7 @@ constexpr int lowerMilestoneForPrefix(size_t bytes) {
       bytes>=lowerPrefixThrough(190)?190:
       bytes>=lowerPrefixThrough(174)?174:-1;
 }
-static_assert(kLowerRows==40 && kLowerBytes==12800,"Complete lower search row storage");
+static_assert(kLowerRows==40 && kLowerBytes==40*kRowWidth,"Complete lower search row storage");
 static_assert(lowerNeededRow(174) && lowerNeededRow(190) &&
               lowerNeededRow(206) && lowerNeededRow(222),"Stages end on required rows");
 
@@ -283,8 +293,8 @@ class LowerRowCache {
       const int y=kLowerLogicalPlan.logical[i],raw_y=rawYForLogical(y);
       if(raw_y<0)continue;
       if(size_t(raw_y)>=complete_rows)break;
-      memcpy(storage_+size_t(index)*appcfg::kFrameWidth,
-             raw+size_t(raw_y)*kRawFrameWidth,appcfg::kFrameWidth);
+      memcpy(storage_+size_t(index)*kRowWidth,
+             raw+size_t(raw_y)*kRawFrameWidth+kFirstX,kRowWidth);
       indices_[y]=index++;max_y_=y;
     }
     ready_=index!=0;
@@ -306,7 +316,7 @@ class LowerRowCache {
     if(!count)return false;
     for(unsigned i=0;i<count;++i) {
       const int y=kLowerLogicalPlan.logical[i];
-      memcpy(storage_+size_t(i)*appcfg::kFrameWidth,rows.row(y),appcfg::kFrameWidth);
+      memcpy(storage_+size_t(i)*kRowWidth,rows.row(y),kRowWidth);
       indices_[y]=static_cast<uint8_t>(i);max_y_=y;
     }
     ready_=true;return true;
@@ -325,8 +335,8 @@ class LowerRowCache {
     if(!admitExtension(stamp,count))return false;
     for(unsigned i=copied_rows_;i<count;++i) {
       const int y=kLowerLogicalPlan.logical[i];
-      memcpy(storage_+size_t(i)*appcfg::kFrameWidth,
-             raw+size_t(rawYForLogical(y))*kRawFrameWidth,appcfg::kFrameWidth);
+      memcpy(storage_+size_t(i)*kRowWidth,
+             raw+size_t(rawYForLogical(y))*kRawFrameWidth+kFirstX,kRowWidth);
       indices_[y]=static_cast<uint8_t>(i);
     }
     finishExtension(count);return true;
@@ -343,7 +353,7 @@ class LowerRowCache {
     if(!admitExtension(stamp,count))return false;
     for(unsigned i=copied_rows_;i<count;++i) {
       const int y=kLowerLogicalPlan.logical[i];
-      memcpy(storage_+size_t(i)*appcfg::kFrameWidth,rows.row(y),appcfg::kFrameWidth);
+      memcpy(storage_+size_t(i)*kRowWidth,rows.row(y),kRowWidth);
       indices_[y]=static_cast<uint8_t>(i);
     }
     finishExtension(count);return true;
@@ -364,7 +374,7 @@ class LowerRowCache {
     if(!count || (frame_stamp_ && stamp<frame_stamp_)) {invalidate();return false;}
     if(stamp!=frame_stamp_){invalidate();frame_stamp_=stamp;}
     if(count<copied_rows_){invalidate();return false;}
-    copied_bytes_=(count-copied_rows_)*appcfg::kFrameWidth;
+    copied_bytes_=(count-copied_rows_)*kRowWidth;
     return true;
   }
   void finishExtension(unsigned count) {

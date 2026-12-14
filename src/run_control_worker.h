@@ -22,6 +22,9 @@
 // One permanent controller owner, including idle and calibration. HTTP sends
 // commands and consumes POD snapshots; it never calls the live runner/IMU.
 struct RunControlSnapshot {
+#if GRID_LINE_TRIAL
+  float grid_search_yaw = 0; // Right-positive radians. Only a search hint.
+#endif
   bool ready = false, imu_ok = false, roller_ok = false, downloadable = false;
   bool upright_stable = false;
   uint32_t upright_epoch = 0, heartbeat_us = 0, sample_count = 0;

@@ -75,7 +75,7 @@ public:
     private:
         friend class WhiteMarker1DTracker;
         PreparedFeatures features_;
-        int contrast_[appcfg::kFrameWidth] = {};
+        int contrast_[foot_image_rows::kRowWidth] = {};
         int next_dy_ = -appcfg::kWhiteSearchRadiusYPx;
         bool failed_ = true;
     };

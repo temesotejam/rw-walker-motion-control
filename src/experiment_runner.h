@@ -111,6 +111,10 @@ public:
 #endif
   }
 #if GRID_LINE_TRIAL
+  float gridSearchYaw() const {
+    if (!status_.steering.gyro_valid || !std::isfinite(step_yaw_zero_deg_)) return NAN;
+    return float((step_yaw_zero_deg_-status_.steering.yaw_deg)*step_energy::kRad);
+  }
   void observeGrid(const grid_line::Observation& grid, uint64_t received_us) {
     if (grid.sequence!=step_grid_.sequence || grid.run_id!=step_grid_.run_id)
       step_grid_received_us_=received_us;
@@ -288,8 +292,7 @@ private:
   whole_body::Observer step_body_motion_;
 #if GRID_LINE_TRIAL
   grid_line::Observation step_grid_;
-  grid_line::Guide step_grid_guide_;
-  grid_study::Comparison step_grid_shadow_;
+  grid_study::Steering step_guidance_;
   uint64_t step_grid_received_us_=0;
   uint32_t step_grid_sequence_=0;
 #endif

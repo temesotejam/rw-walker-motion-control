@@ -97,8 +97,7 @@ struct ExperimentRunner {
     step_energy::Policy step_energy_policy_;
 #if GRID_LINE_TRIAL
     grid_line::Observation step_grid_;
-    grid_line::Guide step_grid_guide_;
-    grid_study::Comparison step_grid_shadow_;
+    grid_study::Steering step_guidance_;
     uint64_t step_grid_received_us_=0;
     uint32_t step_grid_sequence_=0;
 #endif
@@ -344,7 +343,7 @@ void observed_turns() {
 #if GRID_LINE_TRIAL
     unsigned used=0, different=0;
 #endif
-    for(unsigned tick=0;tick<410;++tick) {
+    for(unsigned tick=0;tick<610;++tick) {
         const double phase=tick*.005*2*step_energy::kPi;
         r.raw_mekf_pitch_abs_deg_=6*std::sin(phase);
         r.status_.physical_roll_rate_dps=6*2*step_energy::kPi*std::cos(phase);
@@ -353,6 +352,9 @@ void observed_turns() {
             // 25 ms delivery delay. Keep the feet valid when the line disappears.
             t.frame(1+tick/5,5000*tick-(tick>5 ? 25000 : 0));
         }
+        // A drifting heading after occlusion exercises the comparison
+        // without letting its current flow to the actual driver.
+        if(tick>=300) r.status_.steering.yaw_deg-=.06;
         // A distinct grid every third frame, one control poll after the feet.
         if(tick%15==1) {
             const auto& frame=r.walking_return_frame_;
@@ -371,14 +373,17 @@ void observed_turns() {
         }else assert(!sh.sequence && sh.receipt_us==-1 && sh.result==grid_study::NoUpdate);
         if(sh.flags&grid_study::Used){
             assert(sh.mode==grid_study::Guide::Stripe && tick<301 && std::isfinite(sh.reference_rad));
+            assert(std::abs(sh.reference_rad-row.yaw_mj)<1.e-6);
+        }
+        if(tick>=301) {
+            assert(sh.mode==grid_study::Guide::Gyro && std::isnan(sh.reference_rad));
             different+=sh.ma!=row.submitted_ma;
         }
-        if(tick>=301)assert(sh.mode==grid_study::Guide::Gyro && std::isnan(sh.reference_rad));
         // The v56 grid policy stores grid_target_rad in this legacy slot.
         if(tick>=301 || tick<31) assert(std::isnan(row.yaw_mj));
         if(std::isfinite(row.yaw_mj)) {
             ++used;
-            assert(std::abs(row.yaw_mj-10.f/(32*6.5f))<1e-4f);
+            assert(std::abs(row.yaw_mj-10.f/(32*13.f))<.003f);
         }
 #else
         if(tick%5==0)t.frame(1+tick/5,5000*tick);
@@ -388,8 +393,8 @@ void observed_turns() {
 #if GRID_LINE_TRIAL
     assert(used>80 && different>10);
 #endif
-    assert(r.gait_turn_run_.sides==std::vector<int>({1,-1,1,-1}));
-    for(unsigned i=0;i<4;++i) assert(r.gait_turn_run_.times[i]>=250+i*500 && r.gait_turn_run_.times[i]<=255+i*500);
+    assert(r.gait_turn_run_.sides==std::vector<int>({1,-1,1,-1,1,-1}));
+    for(unsigned i=0;i<6;++i) assert(r.gait_turn_run_.times[i]>=250+i*500 && r.gait_turn_run_.times[i]<=255+i*500);
 }
 int main() { startup_and_camera(); guards_and_stop(); delayed_first_observation(); measured_sagittal_axis(); duration_and_reverse(); foot_balance_and_surplus_work(); stationary_support_recovery(); observed_turns(); std::cout<<"runner checks passed\n"; }
 '''

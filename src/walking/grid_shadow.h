@@ -2,7 +2,7 @@
 #include "grid_line.h"
 #include "step_energy_policy.h"
 
-// Observation only. Exposure times and right-positive
+// One live guide and one comparison policy. Exposure times and right-positive
 // gyro angles are relative to the start of the run. No external camera inputs.
 namespace grid_study {
 // Appended only to revision 3 grid decisions. Keep the original 160 bytes
@@ -21,6 +21,16 @@ struct Record {
     Result result=NoUpdate;
 };
 static_assert(sizeof(Record)==24,"grid comparison layout");
+// Direction of a measured line in the floor plane. Differentiate the
+// pinhole floor intersection along image tangent (1,slope) at x=128.
+// The search hint is not used here. Assumes flat mat, 45 deg, f=425 px.
+inline float floorDirection(const grid_line::View& v,float roll) {
+    constexpr float c=.70710678f, u=(128.f-159.5f)/425.f;
+    const float y=(v.y-119.5f)/425.f;
+    const float nx=c*(y-(1.f+u)*v.slope);
+    const float ny=std::cos(roll)-std::sin(roll)*c*(y+(1.f-u)*v.slope);
+    return std::atan2(nx,ny);
+}
 class Guide {
 public:
     enum Mode { Gyro, Bearing, Stripe };
@@ -52,10 +62,8 @@ public:
         }
         if (!std::isfinite(yaw) || !std::isfinite(roll)) { invalidate(); return NoAttitude; }
 
-        // Use the detector's perspective correction for parallel stripes.
-        // 0.636 rad per unit slope from the earlier run. Anchor the relative
-        // direction at launch, correcting for motion before the third image.
-        const float residual=yaw+.636f*(v.slope-(v.y-113.f)/450.f);
+        // The first three consistent views set the initial line direction.
+        const float residual=yaw-floorDirection(v,roll);
         if (anchors_<3) {
             if (us>500000) return NoAnchor;
             if (anchors_ && std::fabs(residual-origin_)>kAngleGate) { invalidate(); return Inconsistent; }
@@ -107,15 +115,16 @@ private:
     bool lost_=false;
 };
 
-// Runs after the real submission. Only the typed log record can leave
-// this object. No motor/driver reference or shared policy state.
-class Comparison {
+// Both policies use a single observation and the same reference. Only
+// the normal live policy sends a command; comparison runs after submission.
+class Steering {
     Guide guide_;
     step_energy::Policy policy_;
 public:
     void begin(int sign, double left, double right) {
         guide_=Guide{};
         policy_.reset(sign);
+        policy_.enableHeadingLead();
         policy_.setAlignedFeet(left,right);
     }
 
@@ -136,10 +145,14 @@ public:
         if (out.result==Match) out.matched_y_px=guide_.row();
     }
 
-    void evaluate(Record& out, const step_energy::Sensors& sensors,
-                  const whole_body::Motion& body, uint32_t now, bool enabled) {
+    void reference(Record& out,step_energy::Policy& live,uint32_t now) const {
         out.mode=guide_.mode(now);
         if (out.mode) out.reference_rad=guide_.reference(now);
+        live.setGridReference(out.reference_rad,out.mode!=Guide::Gyro);
+    }
+
+    void evaluate(Record& out, const step_energy::Sensors& sensors,
+                  const whole_body::Motion& body, uint32_t now, bool enabled) {
         if (!enabled) return;
         policy_.setGridReference(out.reference_rad,out.mode!=Guide::Gyro);
         const auto d=policy_.step(sensors,body,now);

@@ -79,11 +79,11 @@ class Detector {
         std::memcpy(a,out,H);
     }
 
-    Line fit(int seed, int row) const {
+    Line fit(int seed, int row, int margin) const {
         static const Offsets offsets;
         int best=0;
         int index=0;
-        for (int j=0;j<41;++j) {
+        for (int j=margin;j<41-margin;++j) {
             const int8_t* offset=offsets.delta[j]+10-seed;
             int score=0;
 #if defined(__GNUC__) && __GNUC__ >= 8
@@ -118,7 +118,25 @@ public:
             std::memcpy(column_[i]+Pad+10,staged.column[i],220);
     }
 
-    View measure() {
+    // Align existing columns to the estimated slope. The final slope
+    // still comes from measured ridges, in original camera coordinates.
+    View measure(float yaw=NAN) {
+        const bool guided=std::isfinite(yaw);
+        if (guided && std::fabs(yaw)>.75f) return {}; // avoid the transverse family
+        const float slope=guided ? -std::tan(yaw)/.636f : 0;
+        if (guided) {
+            for (int i=0;i<N;++i) {
+                const int shift=int(std::round(slope*x(i)));
+                auto* a=column_[i]+Pad+10;
+                if (shift>0) {
+                    std::memmove(a,a+shift,220-shift);
+                    std::memset(a+220-shift,0,shift);
+                } else if (shift<0) {
+                    std::memmove(a-shift,a,220+shift);
+                    std::memset(a,0,-shift);
+                }
+            }
+        }
         for (int i=0;i<N;++i) ridges(i);
         Line lines[12]={};
         int n=0;
@@ -127,7 +145,7 @@ public:
             for (int y=26;y<=211 && candidates<18;++y) {
                 if ((column_[seed][y+Pad]&7)!=3) continue;
                 ++candidates;
-                const Line a=fit(seed,y);
+                const Line a=fit(seed,y,guided ? 9 : 0);
                 if (!a.score) continue;
                 int k=0;
                 while (k<n && std::fabs(a.y-lines[k].y)>5) ++k;
@@ -166,6 +184,7 @@ public:
                 best=merit; result.y=a.y; result.slope=a.m; result.period=d; result.mask=mask;
             }
         }
+        if (result.valid()) result.slope+=slope;
         return result;
     }
 };
@@ -176,17 +195,25 @@ public:
 class Staging {
     enum State : unsigned { Empty, Writing, Ready, Reading };
     std::atomic<unsigned> state_{Empty};
+    std::atomic<unsigned> interval_{kGridIntervalUs};
     Samples samples_;
     uint64_t stamp_=0;
     int next_=10;
     uint32_t copy_us_=0;
 public:
+    // Decimate to three sensor periods while walking, four if already late.
+    void prioritizeFeet(bool walking, uint64_t age) {
+        interval_.store(walking ? (age>40000 ? 76000u : 56000u) : kGridIntervalUs,
+                        std::memory_order_relaxed);
+    }
     // HAL producer only. A partial DMA frame never defers a new attempt.
     // Keep a complete set of columns through the intervening foot frames.
     template<class Clock>
     void offerScheduled(const uint8_t* raw,int rows,int origin,uint64_t stamp,Clock clock) {
         if (stamp<stamp_) return;
-        if (next_==230 && stamp-stamp_<kGridIntervalUs) {
+        const unsigned interval=interval_.load(std::memory_order_relaxed);
+        if (next_==230 && stamp-stamp_<interval) {
+            if (interval!=kGridIntervalUs) return; // no catch-up copy during a walk
             // The driver may discard a completed image before delivery.
             // If its slot is still unclaimed late in the next frame, retry
             // on that new exposure rather than skipping another image.

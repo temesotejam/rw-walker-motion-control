@@ -65,6 +65,9 @@ static void captureRunState(void*, RunControlSnapshot& out) {
   out.pitch_deg = st.pitch_mekf_deg; out.rate_dps = st.physical_roll_rate_dps;
   out.mekf_attitude = st.mekf_attitude;
   out.steering = st.steering;
+#if GRID_LINE_TRIAL
+  out.grid_search_yaw = runner.gridSearchYaw();
+#endif
 #if WALKING_TURN_OBSERVER
   out.gait_turn = runner.gaitTurnStatus();
 #endif

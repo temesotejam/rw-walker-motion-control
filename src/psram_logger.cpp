@@ -554,14 +554,16 @@ bool PsramLogger::buildMetadataJson(PsramString& json) const {
 #endif
   if (continuous_step) {
 #if GRID_LINE_TRIAL
-    json+="\"steering\":{\"enabled\":true,\"heading_enabled\":true,\"feedback_enabled\":true,\"profile\":\"grid45j\","
-          "\"live_guide\":\"grid45i\",\"shadow_guide\":\"bearing_stripe_v1\",\"shadow_applied\":false,"
+    json+="\"steering\":{\"enabled\":true,\"heading_enabled\":true,\"feedback_enabled\":true,\"profile\":\"grid45k\","
+          "\"live_guide\":\"floor45_bearing_stripe\",\"shadow_guide\":\"same_guide_half_cycle_lead\",\"shadow_applied\":false,"
           "\"grid_receipt\":\"first_control_snapshot_since_epoch_us\","
           "\"grid_delivery\":\"after_foot_publication\",\"grid_us_zero\":\"no_completed_observation\","
           "\"grid_ready_age_us\":\"frame_to_grid_result_before_publication\","
+          "\"gyro_aligned_search\":true,\"grid_walk_interval_us\":[56000,76000],\"grid_foot_priority_us\":55000,"
+          "\"grid_bearing_confirmations\":2,\"grid_floor_deg\":45,\"grid_focal_px\":425,"
           "\"grid_fresh_us\":110000,\"grid_identity_us\":400000,\"grid_confirmations\":3,"
           "\"input\":\"right_positive_relative_gyro_yaw_rad_and_grid_target_rad\",\"grid_x_px\":128,"
-          "\"grid_center_y_px\":113,\"grid_pitch_mm_assumed\":10,\"lookahead_mm_assumed\":65,"
+          "\"grid_center_y_px\":113,\"grid_pitch_mm_assumed\":10,\"association_arm_mm_assumed\":65,\"lookahead_mm_assumed\":130,"
           "\"off_grid\":\"gyro_only\",\"grid_target_missing\":\"no_grid_correction\"},";
 #else
     json+="\"steering\":{\"enabled\":true,\"heading_enabled\":true,\"feedback_enabled\":true,\"profile\":\"support_work_and_foot_excursion\",\"input\":\"right_positive_relative_gyro_yaw_rad\"},";

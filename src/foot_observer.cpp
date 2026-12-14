@@ -583,17 +583,21 @@ void FootObserver::loop() {
     // the shared PSRAM fallback: neither foot will read its row cache again.
     static_assert(sizeof(grid_line::Detector)<=kRowScratchBytes &&
                   alignof(grid_line::Detector)==1,"grid fits camera scratch");
+    const bool walking=run.state_id==3;
+    const uint64_t age=f.timestamp_valid ? f.ready_us-f.frame_us : UINT64_MAX;
+    camera_row_overlap::grid.prioritizeFeet(walking,age);
     if (grid_held) {
-      // Skip the fit if the feet are already late. Reserve 35 ms before
-      // the steering deadline for processing and scheduling.
-      if (!f.frame_valid || f.ready_us-f.frame_us>75000) {
+      // Yield the next exposure to the feet on late or unusable frames.
+      if (!f.frame_valid || age>(walking ? 55000u : 75000u) ||
+          (walking && (!f.right_valid || !f.left_valid || !run.imu_ok ||
+                       !std::isfinite(run.grid_search_yaw)))) {
         camera_row_overlap::grid.discard();
       } else {
         const uint32_t start=micros();
         auto* detector=new (row_storage_) grid_line::Detector();
         uint32_t copy_us=0;
         camera_row_overlap::grid.consume(*detector,copy_us);
-        const auto view=detector->measure();
+        const auto view=detector->measure(walking ? run.grid_search_yaw : NAN);
         const uint32_t cost=copy_us+uint32_t(micros()-start);
         const uint64_t grid_now=esp_timer_get_time();
         portENTER_CRITICAL(&mux_);
@@ -653,6 +657,9 @@ void FootObserver::appendMetadata(PsramString& json) const {
   const auto s = snapshot();
   json += "\"foot_observation\":{\"revision\":\"freefoot_runtime_v2_0477\",\"observation_only\":false,\"balance_control_scope\":\"work_mode_target8_calibrated_phase_pair_positive_energy_cap_v1\",";
   json += "\"detector\":\"" + String(appcfg::kWhiteDetectorRevision) + "\",";
+#if GRID_LINE_TRIAL
+  json += "\"marker_first_x_px\":160,\"marker_row_width_px\":160,";
+#endif
   json += "\"weak_candidate_confirmation\":{\"frames\":" + String(appcfg::kWhiteReacquireFrames);
   json += ",\"min_x_step_px\":" + String(appcfg::kWhiteWeakXStepPx, 1);
   json += ",\"min_y_step_px\":" + String(appcfg::kWhiteWeakYStepPx, 1);

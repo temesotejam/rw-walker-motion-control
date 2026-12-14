@@ -50,6 +50,9 @@ inline double gravitySlope(double roll) {
 class Policy {
 #if GRID_LINE_TRIAL
     float grid_target_rad_=NAN;
+    bool heading_lead_=false;
+    double turn_delta_[2]{};
+    uint32_t peak_tick_[2]{};
 #endif
     int side_=1;
     bool started_=false, aligned_=false, departed_=false;
@@ -137,6 +140,7 @@ class Policy {
 
 public:
 #if GRID_LINE_TRIAL
+    void enableHeadingLead() { heading_lead_=true; }
     void setGridReference(float right_rad, bool fresh) {
         grid_target_rad_=fresh && std::isfinite(right_rad) ? right_rad : NAN;
     }
@@ -165,6 +169,11 @@ public:
         const double ramp=bound((s.tick-launch_tick_)*kDt/.90,0.,1.);
         double course=peaks_seen_==3 ? .5*(heading_at_peak_[0]+heading_at_peak_[1]) : 0.;
 #if GRID_LINE_TRIAL
+        // Half a cycle ahead, from the mean same-side yaw change over
+        // a full cycle. Limit this term alone to 5 deg (0.7 deg centre).
+        if (heading_lead_ && peaks_seen_==3 &&
+            s.tick-peak_tick_[0]<=240 && s.tick-peak_tick_[1]<=240)
+            course+=bound(.25*(turn_delta_[0]+turn_delta_[1]),-5.*kRad,5.*kRad);
         if (peaks_seen_==3 && std::isfinite(grid_target_rad_)) {
             course-=grid_target_rad_;
             d.grid_target_rad=grid_target_rad_;
@@ -182,6 +191,12 @@ public:
         if (reversed || wheel_spent) {
             d.event=reversed && departed_ ? BodyTurn : MissedTransfer;
             if (side_*angle>2.*kRad) {
+#if GRID_LINE_TRIAL
+                const uint32_t period=s.tick-peak_tick_[foot];
+                turn_delta_[foot]=(peaks_seen_&(1u<<foot)) && period>=80 && period<=240
+                    ? s.yaw_right_rad-heading_at_peak_[foot] : 0.;
+                peak_tick_[foot]=s.tick;
+#endif
                 heading_at_peak_[foot]=s.yaw_right_rad; peaks_seen_|=1u<<foot;
             }
             if (now_us-uint32_t(capture_)<=75000 && int64_t(capture_)>=int64_t(turn_tick_)*5000) {

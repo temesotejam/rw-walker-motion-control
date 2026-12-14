@@ -127,6 +127,45 @@ void staging() {
     assert(slot.take(300000,detector,elapsed));
 }
 
+void walkingPriority() {
+    using namespace grid_line;
+    Staging slot;
+    auto timer=[](){return 0u;};
+    uint32_t copy=0;
+    for (int phase=0;phase<3;++phase) {
+        const int frames=phase==2?2:phase+3;
+        slot.prioritizeFeet(phase!=2,phase==1?45000:32000);
+        for (int i=0;i<12;++i) {
+            uint64_t stamp=1000000+phase*500000+i*20000;
+            slot.offerScheduled(raw,236,-2,stamp,timer);
+            assert(slot.take(stamp,detector,copy)==(i%frames==0));
+        }
+    }
+    int seen=0, baseline=0, missing=0, wrong=0, total=0;
+    for (int psi=-36;psi<=36;psi+=3)
+    for (int tilt : {-12,0,12})
+    for (int shift : {-3,0,3})
+    for (int p=0;p<8;++p) {
+        const float estimate=(psi+shift)*rad;
+        const auto orig=sample(p*1.25f,psi*rad,tilt*rad,p*.75f,false,false,true);
+        baseline+=orig.valid();
+        detector.capture(raw,-2);
+        const auto actual=detector.measure(estimate);
+        if (actual.valid()) {
+            ++seen;
+            wrong+=std::fabs(grid_study::floorDirection(actual,tilt*rad)-psi*rad)>3*rad;
+        }
+        sample(p*1.25f,psi*rad,tilt*rad,p*.75f,true,false,true);
+        detector.capture(raw,-2);
+        missing+=detector.measure(estimate).valid();
+        ++total;
+    }
+    std::printf("guided %d/%d baseline %d over3deg %d false %d\n",seen,total,baseline,wrong,missing);
+    assert(seen>baseline && seen*10>=9*total && wrong*100<seen && missing*100<total);
+    detector.capture(raw,-2);
+    assert(!detector.measure(1.3f).valid());
+}
+
 void sparse() {
     // Skip the stale image if it was dropped by the camera driver.
     grid_line::Staging missed;
@@ -325,7 +364,13 @@ void compareGuidance() {
     // missing images. Both alternatives remain possible. Direction survives.
     const float yaw=.132f;
     const float y=113+32*(6.5f*yaw-.5f);
-    const View both{y,-yaw/.636f+(y-113)/450.f,32,62};
+    // An independently chosen line with the same initial direction.
+    // Invert the flat-floor tangent at the new camera roll.
+    const float a=-.05f, c=.70710678f, u=(128.f-159.5f)/425.f, vy=(y-119.5f)/425.f;
+    const float tangent=std::tan(yaw+std::atan(c*(113-119.5f)/425));
+    const float slope=(c*vy-tangent*(std::cos(a)-std::sin(a)*c*vy))/
+                      (c*(1+u)-tangent*std::sin(a)*c*(1-u));
+    const View both{y,slope,32,62};
     for (int t : {240000,280000,320000,360000}) steady.observe(t,both,yaw,-.05f);
     assert(steady.mode(360000)==Study::Bearing);
     assert(std::fabs(steady.reference(360000))<1.e-5f);
@@ -404,7 +449,7 @@ void energy() {
 }
 }
 int main() {
-    tracking(); staging(); sparse(); expiry(); recovery(); projectedGaps(); energy();
+    tracking(); staging(); walkingPriority(); sparse(); expiry(); recovery(); projectedGaps(); energy();
     compareGuidance(); randomGuidance();
     std::puts("grid and staged rows checks passed");
     return 0;
