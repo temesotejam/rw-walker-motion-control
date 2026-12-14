@@ -400,6 +400,47 @@ def lobes(grid, angle, rate, feet, model_foot, raw, yaw, cmd, rpm):
     return result
 
 
+def small_sway_observation(rows, energy):
+    """Separate measured rocking, controller transitions and issued current.
+
+    A gap or an invalid tick breaks the IMU excursion. Count extrema only
+    after a 0.6 degree return from a 0.6 degree move, independent of command
+    polarity. Neither an extremum nor a timeout is a measured foot contact.
+    """
+    extrema = timeouts = turns = at_limit = above_start = 0
+    previous, direction = None, 0
+    ceiling = float(energy['current_limit_mA'])
+    launch = float(energy['launch_limit_mA'])
+    for row in rows:
+        tick = int(row['tick'])
+        event = int(row['event']) & 7
+        timeouts += event == 4
+        turns += event == 1
+        if int(row['submit_ok']):
+            ma = abs(int(row['submitted_ma']))
+            at_limit += ma == ceiling
+            above_start += ma > launch
+        angle = float(row['angle_rad']) / RAD
+        if not np.isfinite(angle):
+            previous = None
+            continue
+        if previous is None or tick != previous + 1:
+            low = high = angle
+            direction = 0
+        previous = tick
+        low, high = min(low, angle), max(high, angle)
+        if direction <= 0 and angle-low >= .6:
+            extrema += direction < 0
+            high, direction = angle, 1
+        elif direction >= 0 and high-angle >= .6:
+            extrema += direction > 0
+            low, direction = angle, -1
+    return dict(imu_extrema=extrema, imu_hysteresis_deg=.6, timeout_changes=timeouts,
+                reversal_changes=turns, submitted_at_ceiling=at_limit,
+                submitted_above_launch=above_start, current_limit_mA=ceiling,
+                launch_limit_mA=launch, not_measured_steps=True)
+
+
 def step_observation(folder, meta, raw, log_epoch, run_id=None):
     """Compare stored controller outputs with replay, then match commands by queue sequence."""
     block = meta.get('step_energy_audit')
@@ -639,7 +680,10 @@ def step_observation(folder, meta, raw, log_epoch, run_id=None):
             cost_p95_us=q(costs,95), cost_max_us=max(costs,default=None),
             received=sum(bool(r['grid_rx_us']) for r in decisions),
             ambiguous=sum(r['grid_match']=='ambiguous' for r in decisions))
-    if grid or block['policy'] in (ROCKER_WORK_POLICY, GYRO_WORK_POLICY, GYRO_CADENCE_POLICY):
+    energy = meta.get('walking_energy') or {}
+    if block['policy'] == CADENCE_POLICY and energy.get('control_math_revision') in (28, 29):
+        result['small_sway'] = small_sway_observation(active, energy)
+    elif grid or block['policy'] in (ROCKER_WORK_POLICY, GYRO_WORK_POLICY, GYRO_CADENCE_POLICY):
         events = np.array([int(row['event']) for row in active], dtype=int)
         result['stationary_recovery'] = {
             'reserve_ticks': int(np.count_nonzero(events & 8)),

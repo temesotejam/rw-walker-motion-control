@@ -15,7 +15,7 @@ constexpr double kInertia=1./(1000.*.24919524904456966);
 constexpr double kFootGoal=1.25, kHalfCyclePeriod=0.32;
 constexpr double kLaunchDeg=1.7, kWorkAngle=kLaunchDeg*kRad;
 constexpr double kMaxTorqueNm=.016, kMaxMa=800., kLimitRpm=550., kTaperRpm=95.;
-constexpr double kCurrentLimitMa=260., kSlewMa=30., kLossMj=.075;
+constexpr double kStartLimitMa=260., kCurrentLimitMa=400., kSlewMa=30., kLossMj=.075;
 constexpr uint32_t kTransferTicks=60;
 constexpr double kSoleArmMm=80.8;
 constexpr double kOrbitStiffness=kInertia*(kPi/kHalfCyclePeriod)*(kPi/kHalfCyclePeriod);
@@ -192,7 +192,10 @@ public:
         }
         d.raw_ma=torque*kMaxMa/kMaxTorqueNm+(brake ? 0. : .08*s.encoder_rpm);
         const double last=started_ && last_tick_+1==s.tick ? last_ma_ : 0.;
-        const double limited=bound(d.raw_ma,-kCurrentLimitMa,kCurrentLimitMa);
+        // A timeout is not proof that a foot unloaded. Keep the lower
+        // ceiling until both IMU reversals have actually been observed.
+        const double limit=peaks_seen_==3 ? kCurrentLimitMa : kStartLimitMa;
+        const double limited=bound(d.raw_ma,-limit,limit);
         d.requested_ma=brake ? limited : bound(limited,last-kSlewMa,last+kSlewMa);
         d.torque_limited=d.raw_ma!=d.requested_ma;
         d.rpm_room=std::fmax(0.,kLimitRpm-std::copysign(1.,d.requested_ma)*s.encoder_rpm);
@@ -201,8 +204,8 @@ public:
         last_ma_=d.output_ma;
         d.swing_side=side_; d.elapsed_s=(s.tick-turn_tick_)*kDt;
         d.foot_goal_mm=goal; d.excursion_mm=excursion_mm_; d.foot_ahead_mm=kSoleArmMm*feet_[foot];
-        d.work_cap_mj=1000.*kWorkAngle*kMaxTorqueNm*kCurrentLimitMa/kMaxMa;
-        d.commanded_stroke_work_mj=side_*d.requested_ma*d.work_cap_mj/kCurrentLimitMa;
+        d.work_cap_mj=1000.*kWorkAngle*kMaxTorqueNm*limit/kMaxMa;
+        d.commanded_stroke_work_mj=side_*d.requested_ma*d.work_cap_mj/limit;
         last_tick_=s.tick; started_=d.valid=true;
         return d;
     }

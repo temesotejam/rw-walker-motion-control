@@ -110,10 +110,10 @@ function footTargetWalking(s = latest) {
   return stepEnergyWalking(s) || /^walking-support-transfer-v39-walk8-(?:foot1|yaw1(?:-align1)?|phase[1-6])-start1$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyWalking(s = latest) {
-  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c|grid45[a-m])|step7-(?:black|gyro)45a|step8-(?:cadence45[abc]|gyro45a))$/.test(s?.diagnostic_build_id || '');
+  return /^walking-support-transfer-v39-walk8-(?:step[1-6]-start1|step6-(?:timing[12]|footcal1|course1|mount45c|grid45[a-m])|step7-(?:black|gyro)45a|step8-(?:cadence45[abcd]|gyro45a))$/.test(s?.diagnostic_build_id || '');
 }
 function stepEnergyProfile(s) {
-  if (/step8-cadence45[abc]$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v3';
+  if (/step8-cadence45[abcd]$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v3';
   if (/step8-gyro45a$/.test(s?.diagnostic_build_id)) return 'step_energy_rocker_work_v7';
   if (/step7-black45a$/.test(s?.diagnostic_build_id)) return 'step_energy_grid_v2';
   if (/step7-gyro45a$/.test(s?.diagnostic_build_id)) return 'step_energy_rocker_work_v6';
@@ -125,7 +125,7 @@ function stepEnergyProfile(s) {
   return s?.diagnostic_build_id?.endsWith('step3-start1') ? 'step_energy_transfer_v2' : 'step_energy_frozen_v1';
 }
 function fixedSmallSway(s = latest) {
-  return s?.diagnostic_build_id?.endsWith('step8-cadence45c') === true;
+  return /step8-cadence45[cd]$/.test(s?.diagnostic_build_id || '');
 }
 function stepGoalText(s = latest) {
   if (fixedSmallSway(s)) return '遊脚の振り出し基準1.25 mm（足角から換算）';
@@ -728,8 +728,9 @@ function renderWalkingProfile(profile) {
       ? '黒帯の向きと中心位置で進路を補正します。黒帯が見えない間はジャイロを使います。両足を検出した最後の画像が250 msより古くなると通電を止めます。'
       : '左右の折り返しでの方位の平均を使い、揺れの中心を調節します。';
     $('run-adaptation').textContent = '左右の足の振り出し量から、次に加える仕事を調節します。表示値は床上の歩幅とは異なります。';
-    $('run-brake').textContent = small
-      ? '最大260 mA。通常の指令変化は5 msごとに最大30 mA。制動、回転数制限と停止を優先します。'
+    $('run-brake').textContent = small && latest?.diagnostic_build_id?.endsWith('cadence45d')
+      ? '始動時は最大260 mA。左右の折り返しを確認後は最大400 mA。通常は5 msごとに最大30 mAずつ変更し、制動、回転数制限と停止を優先します。'
+      : small ? '最大260 mA。通常の指令変化は5 msごとに最大30 mA。制動、回転数制限と停止を優先します。'
       : '始動時は最大340 mA。通常上限は800 mA。455～550 rpmで同方向の指令を絞ります。';
     return;
   }

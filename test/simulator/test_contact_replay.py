@@ -26,7 +26,7 @@ class ContactReplayTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('g++') and all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
                          'native compiler and simulator dependencies required')
     def test_short_recovery_hands_off_only_after_the_opposite_side_reverses(self):
-        from wheel_return_room import release_work_policy
+        from wheel_return_room import RAMPED_SWAY, recovery_source, release_work_policy
         include = Path(__file__).resolve().parents[2] / 'src/walking'
         program = r'''
 #include "step_energy_policy.h"
@@ -59,7 +59,7 @@ int main() {
 '''
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            header = release_work_policy((include/'step_energy_policy.h').read_text(encoding='utf8'))
+            header = release_work_policy(recovery_source(RAMPED_SWAY))
             (folder/'step_energy_policy.h').write_text(header,encoding='utf8')
             source = folder/'trial.cpp'
             source.write_text('#include <initializer_list>\n'+program,encoding='utf8')
@@ -70,9 +70,9 @@ int main() {
     @unittest.skipUnless(shutil.which('g++') and all(importlib.util.find_spec(k) for k in ('cv2', 'matplotlib')),
                          'native compiler and simulator dependencies required')
     def test_predicted_surplus_preserves_recovery_current_when_return_slows(self):
-        from wheel_return_room import response_policy
+        from wheel_return_room import RAMPED_SWAY, recovery_source, response_policy
         include = Path(__file__).resolve().parents[2] / 'src/walking'
-        header = (include/'step_energy_policy.h').read_text(encoding='utf8')
+        header = recovery_source(RAMPED_SWAY)
         program = r'''
 #include "step_energy_policy.h"
 #include <cstdio>

@@ -286,7 +286,8 @@ void fixed_small_energy() {
             assert(d.swing_side==sign*((i/kTransferTicks)%2 ? -1 : 1));
             assert(d.event==(i && i%kTransferTicks==0 ? MissedTransfer : NoEvent));
             assert(std::abs(d.output_ma-last)<=kSlewMa+1.e-8);
-            assert(std::abs(d.output_ma)<=kCurrentLimitMa && std::abs(d.correction_mj)<=.12);
+            assert(std::abs(d.output_ma)<=kStartLimitMa && std::abs(d.correction_mj)<=.12);
+            assert(near(d.work_cap_mj,1000.*kWorkAngle*kMaxTorqueNm*kStartLimitMa/kMaxMa));
             last=d.output_ma;
         }
         // A missing tick means that the driver may have been forced off.
@@ -308,6 +309,23 @@ void fixed_small_energy() {
         for(unsigned i=45;i<44+kTransferTicks;++i) sample(i,0.,0.,0.);
         auto next=sample(44+kTransferTicks,0.,0.,0.);
         assert(next.swing_side==sign && next.correction_mj<0.);
+        // No elapsed time, repeated timeouts or single reversal can release
+        // the higher limit. A measured peak on each side does.
+        p.reset(sign);
+        double previous=0.;
+        bool extra=false;
+        for (unsigned tick=0;tick<230;++tick) {
+            const double u=tick*kPi/60.;
+            auto d=sample(tick,1.6*std::sin(u),16.*std::cos(u),0.);
+            assert(std::abs(d.output_ma-previous)<=30.000001);
+            assert(std::abs(d.output_ma)<=400.);
+            if (tick<=90) assert(std::abs(d.output_ma)<=260.);
+            if (tick>90 && std::abs(d.output_ma)>260.01) extra=true;
+            previous=d.output_ma;
+        }
+        assert(extra);
+        p.reset(sign);
+        assert(near(sample(0,0.,0.,0.).work_cap_mj,1000.*kWorkAngle*kMaxTorqueNm*260./kMaxMa));
     }
 }
 void observed_turns() {

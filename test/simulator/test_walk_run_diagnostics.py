@@ -22,14 +22,14 @@ if has_physics:
     import convert_rwlog_to_csv as converter
 
 
-def write_decision_log(path, block, decisions, writes, build_id='PC fixture'):
+def write_decision_log(path, block, decisions, writes, build_id='PC fixture', energy=None):
     """Construct a v56 transport independently of the decoder's extension struct constants."""
     whole = block['policy'] in ('step_energy_whole_body_v3','step_energy_support_work_v4','step_energy_rocker_work_v5')
     row_bytes = 160 if whole else 144
     if block['policy'] in ('step_energy_grid_v1','step_energy_grid_v2','step_energy_grid_v3'):
         row_bytes=184 if block['revision']==3 else 160
     metadata = json.dumps({'diagnostic_build_id':build_id,'step_energy_audit':block,
-                           'walking_energy':{'revision':block['policy'],
+                           'walking_energy':energy or {'revision':block['policy'],
                                              'control_math_revision':{'step_energy_grid_v3':27,'step_energy_grid_v2':26,'step_energy_grid_v1':25,
                                                                       'step_energy_rocker_work_v5':25,'step_energy_support_work_v4':24,'step_energy_whole_body_v3':23,
                                                                       'step_energy_transfer_v2':22}.get(block['policy'],21),
@@ -51,15 +51,18 @@ def write_decision_log(path, block, decisions, writes, build_id='PC fixture'):
     path.write_bytes(data+struct.pack('<I',zlib.crc32(data)))
 
 
-def build_wire_probe(folder, *, installed_step5=False, current_grid=False):
+def build_wire_probe(folder, *, installed_step5=False, current_grid=False, grid_commit=None):
     root = Path(__file__).resolve().parents[2]
-    if not current_grid:
+    if not current_grid or grid_commit:
         # Build the historical policies against which the Python model was
         # tested. Do not label the new return floor as an old timing probe.
-        commit = ('f53e9f8197d4208d15007b93ee5440a755ba4c71' if installed_step5
+        commit = grid_commit or ('f53e9f8197d4208d15007b93ee5440a755ba4c71' if installed_step5
                   else 'e52aa917dd0cbf419acc58e528791830d310907a')
         (folder/'walking').mkdir()
-        for path in ('step_energy_log.h', 'walking/step_energy_policy.h', 'walking/whole_body_motion.h'):
+        headers = ['step_energy_log.h', 'walking/step_energy_policy.h', 'walking/whole_body_motion.h']
+        if grid_commit:
+            headers.extend(['walking/grid_shadow.h','walking/grid_line.h'])
+        for path in headers:
             data = subprocess.check_output(['git', '-c', f'safe.directory={root.as_posix()}', '-C', str(root),
                                             'show', f'{commit}:src/{path}'])
             (folder/path).write_bytes(data)
@@ -103,10 +106,11 @@ int main(int argc,char** argv) {
 @unittest.skipUnless(has_physics, 'install optional simulator dependencies')
 class WalkRunDiagnosticsTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
-    def test_grid_v3_live_wire_return_and_limit(self):
+    def test_grid_v3_ramped_wire_return_and_limit(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp)
-            binary=build_wire_probe(folder,current_grid=True)
+            binary=build_wire_probe(folder,current_grid=True,
+                                    grid_commit='3f3f8f0700ddb28dae1f11f2ad387d5b5cc26a7a')
             payload=folder/'rows.bin'
             for sign in (1,-1):
                 lines=[f'{sign} 0 0','0 0 0 0 0 0 0 0 1 1 0 0 0']
@@ -127,6 +131,46 @@ class WalkRunDiagnosticsTests(unittest.TestCase):
                 self.assertEqual([r['submitted_ma']*sign for r in rows],[340,800,0,800])
                 self.assertEqual(result['return_work_floor']['submitted_inward'],2)
                 self.assertFalse(result['grid_shadow']['applied'])
+
+    @unittest.skipUnless(shutil.which('g++'),'needs C++17 compiler')
+    def test_small_sway_wire_separates_timeout_from_real_motion(self):
+        for rev, commit, cap in ((28,'cd6a9fc39387e84b1c0d7bc918d3379ffa2c391c',260),(29,None,400)):
+            with self.subTest(revision=rev), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                binary = build_wire_probe(folder, current_grid=True, grid_commit=commit)
+                payload = folder/'rows.bin'
+                n = 181
+                for sign in (-1,1):
+                    lines = [f'{sign} 0 0']
+                    for tick in range(n):
+                        us = tick*5000
+                        lines.append(f'{tick} {us} 0 0 0 0 0 0 {tick+1} {tick+1} 0 0 {us}')
+                    subprocess.run([str(binary),str(payload)],input='\n'.join(lines)+'\n',text=True,check=True)
+                    self.assertEqual(payload.stat().st_size,n*184)
+                    block = dict(revision=3,policy='step_energy_grid_v3',available=True,start_sign=sign,period_us=5000,
+                                 initial_left_rad=0.,initial_right_rad=0.,epoch_boot_us=321000,seal_boot_us=1226000,
+                                 count=n,dropped=0,capacity=6000,write_count=0,write_dropped=0,write_capacity=6064)
+                    source = folder/'trial.rwlog'
+                    energy = dict(revision=block['policy'],control_math_revision=rev,launch_limit_mA=260,current_limit_mA=cap)
+                    write_decision_log(source,block,payload.read_bytes(),[],energy=energy)
+                    with redirect_stdout(io.StringIO()):
+                        converter.convert(source,folder)
+                    meta = json.loads((folder/'metadata.json').read_text(encoding='utf8'))
+                    result = diag.step_observation(folder,meta,dict(readback=diag.series({},1)),321000)
+                    report = result['small_sway']
+                    self.assertNotIn('return_work_floor',result)
+                    self.assertEqual((report['imu_extrema'],report['timeout_changes'],report['reversal_changes']),(0,3,0))
+                    self.assertEqual(report['submitted_above_launch'],0)
+                    i = result['decision_columns'].index('submitted_ma')
+                    ma = [r[i]*sign for r in result['decisions']]
+                    self.assertEqual(ma[:9],[30,60,90,120,150,180,210,240,260])
+                    self.assertLessEqual(max(abs(np.diff(ma))),30)
+
+    def test_motion_count_ignores_jitter_and_gaps(self):
+        rows = [dict(tick=t,angle_rad=np.deg2rad(a),event=0,submit_ok=1,submitted_ma=0)
+                for t,a in enumerate([0,1.2,1.1,1.2,.1,-1.,-.9,1.,-2.,-2.]) if t!=8]
+        report = diag.small_sway_observation(rows,dict(current_limit_mA=400,launch_limit_mA=260))
+        self.assertEqual(report['imu_extrema'],2)
 
     def test_grid_comparison_is_separate_from_actual_current(self):
         block = dict(revision=3,policy='step_energy_grid_v1',available=True,start_sign=1,period_us=5000,

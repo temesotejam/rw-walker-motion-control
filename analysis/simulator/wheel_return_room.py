@@ -6,6 +6,7 @@ from functools import partial
 import hashlib
 import itertools
 import json
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -171,8 +172,20 @@ def release_work_policy(src):
     return src
 
 
+# These offline experiments patch recovery terms removed from the live
+# controller. Pin their baseline so a checkout cannot change the comparison.
+RECOVERY_STUDY = '25ee00e6efef1d47de285755ff62c88f8521d6b0'
+RAMPED_SWAY = '3f3f8f0700ddb28dae1f11f2ad387d5b5cc26a7a'
+
+
+def recovery_source(commit=RECOVERY_STUDY):
+    return subprocess.check_output(
+        ['git', '-c', f'safe.directory={suite.ROOT.as_posix()}', '-C', str(suite.ROOT),
+         'show', f'{commit}:src/walking/step_energy_policy.h'], encoding='utf8')
+
+
 def library(out, mode):
-    src = (suite.ROOT/'src/walking/step_energy_policy.h').read_text(encoding='utf8')
+    src = recovery_source()
     if mode in ('response','response_cut','response_centre','response_predict'):
         src = response_policy(src,mode)
     if mode in ('wheel_lead','wheel_budget'):

@@ -10037,7 +10037,7 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
   if (stepEnergyWalking()) {
     json += ",\"walking_energy\":{\"revision\":\"";
     json += step_energy::kPolicyId;
-    json += "\",\"control_math_revision\":28,"
+    json += "\",\"control_math_revision\":29,"
             "\"target_foot_excursion_mm\":1.25,\"nominal_amplitude_deg\":[1.7,1.7],"
             "\"launch_hold_s\":0,\"launch_ramp_s\":0,\"stiffness_half_period_s\":0.32,\"work_arc_deg\":[1.7,1.7],"
             "\"launch_limit_mA\":260,\"slew_mA_per_5ms\":30,\"foot_correction_bounds_mj\":[-0.12,0.12],"
@@ -10051,7 +10051,7 @@ void ExperimentRunner::appendWalkingEnergyMetadata(PsramString& json) const {
             "\"nominal_loss_mj\":0.075,\"launch_loss_mj\":0.075,\"foot_gain_mj_per_mm\":0.006,\"foot_memory\":0.85,"
             "\"initial_roll_limit_deg\":4,\"roll_rate_mean_ticks\":3,\"overspeed_source\":\"raw\","
             "\"pitch_role\":\"observer_and_separate_fore_aft_guard\",\"timing_probe_active\":false,"
-            "\"current_limit_mA\":260,\"rpm_taper_start\":455,\"rpm_taper_end\":550}";
+            "\"current_limit_mA\":400,\"current_release\":\"imu_reversal_on_both_sides\",\"rpm_taper_start\":455,\"rpm_taper_end\":550}";
     return;
   }
 #endif
