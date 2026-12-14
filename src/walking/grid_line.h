@@ -10,8 +10,9 @@ namespace grid_line {
 // do not span the view. Values are image observations, not measured distances.
 struct View {
     float y=0, slope=0, period=0;
-    uint8_t mask=0; // bits 0..6: observed lines -3..+3 about y
-    bool valid() const { return mask && period>=24 && period<=42; }
+    static constexpr uint8_t Black=0x80; // period stores mean band width in pixels
+    uint8_t mask=0; // grid bits 0..6 or a single Black band
+    bool valid() const { return mask==Black ? period>=6 && period<=28 : mask && mask<Black && period>=24 && period<=42; }
 };
 
 // Bind the grid to its own camera exposure, even when the feet have advanced.
@@ -116,6 +117,49 @@ public:
     void capture(const Samples& staged) {
         for (int i=0;i<N;++i)
             std::memcpy(column_[i]+Pad+10,staged.column[i],220);
+    }
+
+    // A single 4 mm dark band on light paper. Each column must have two
+    // bright shoulders. Parallel dark stripes and clipped edges do not vote.
+    View blackBand() const {
+        int mid[N]={}, width[N]={};
+        for (int i=0;i<N;++i) {
+            const auto* p=column_[i]+Pad;
+            int paper=0;
+            for(int y=10;y<230;++y) if(p[y]>paper)paper=p[y];
+            if (paper<80) continue;
+            const int cut=paper*5/8;
+            for (int y=10;y<230;) {
+                if (p[y]>cut) {++y;continue;}
+                const int first=y;
+                while (y<230 && p[y]<=cut) ++y;
+                const int w=y-first;
+                if (first<14 || y>226 || w<6 || w>28) continue;
+                const int lo=(p[first-3]+p[first-4])/2, hi=(p[y+2]+p[y+3])/2;
+                const int center=(first+y-1)/2;
+                const int ink=(p[center-1]+p[center]+p[center+1])/3;
+                if (lo-ink<45 || hi-ink<45 || std::abs(lo-hi)>60 || ink*2>paper) continue;
+                if (mid[i]) { mid[i]=0; break; }
+                mid[i]=first+y-1; // twice the centre in image pixels
+                width[i]=w;
+            }
+        }
+        // One least-squares line, then require agreement across the image.
+        int count=0,sx=0,sy=0,sxx=0,sxy=0,sw=0;
+        for(int i=0;i<N;++i) if(mid[i]) {
+            int dx=x(i); ++count; sx+=dx; sy+=mid[i]; sxx+=dx*dx; sxy+=dx*mid[i]; sw+=width[i];
+        }
+        const int det=count*sxx-sx*sx;
+        if(count<7 || det<27000) return {};
+        const float slope=.5f*(count*sxy-sx*sy)/det;
+        const float y=(.5f*sy-slope*sx)/count;
+        if (y<12 || y>227 || std::fabs(slope)>1.5f) return {};
+        for(int i=0;i<N;++i) if(mid[i] &&
+            (std::fabs(.5f*mid[i]-y-slope*x(i))>2.5f ||
+             std::abs(count*width[i]-sw)>count*6)) return {};
+        View band;
+        band.y=y; band.slope=slope; band.period=float(sw)/count; band.mask=View::Black;
+        return band;
     }
 
     // Align existing columns to the estimated slope. The final slope

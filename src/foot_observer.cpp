@@ -616,7 +616,7 @@ void FootObserver::loop() {
         auto* detector=new (row_storage_) grid_line::Detector();
         uint32_t copy_us=0;
         camera_row_overlap::grid.consume(*detector,copy_us);
-        const auto view=detector->measure(walking ? run.grid_search_yaw : NAN);
+        const auto view=detector->blackBand();
         const uint32_t cost=copy_us+uint32_t(micros()-start);
         const uint64_t grid_now=esp_timer_get_time();
         portENTER_CRITICAL(&mux_);

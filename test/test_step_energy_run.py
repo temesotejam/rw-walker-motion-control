@@ -355,10 +355,10 @@ void observed_turns() {
         // A drifting heading after occlusion exercises the comparison
         // without letting its current flow to the actual driver.
         if(tick>=300) r.status_.steering.yaw_deg-=.06;
-        // A distinct grid every third frame, one control poll after the feet.
+        // A black stripe to the right, every third frame. Hide it at tick 300.
         if(tick%15==1) {
             const auto& frame=r.walking_return_frame_;
-            r.step_grid_.view={103.f,0.f,32.f,uint8_t(tick<300 ? 0x1c : 0)};
+            r.step_grid_.view={103.f,-.036f,13.f,uint8_t(tick<300 ? grid_line::View::Black : 0)};
             r.step_grid_.run_id=frame.run_id;
             r.step_grid_.frame_us=frame.image_us;
             r.step_grid_received_us_=t.origin+5000*tick;
@@ -383,7 +383,8 @@ void observed_turns() {
         if(tick>=301 || tick<31) assert(std::isnan(row.yaw_mj));
         if(std::isfinite(row.yaw_mj)) {
             ++used;
-            assert(std::abs(row.yaw_mj-10.f/(32*13.f))<.003f);
+            // 103 px gives about +3.4 mm on the flat floor at x=128.
+            assert(std::abs(row.yaw_mj-3.4f/130.f)<.003f);
         }
 #else
         if(tick%5==0)t.frame(1+tick/5,5000*tick);

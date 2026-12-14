@@ -609,7 +609,7 @@ void WebUi::status() {
 #endif
   json += ",\"foot\":{\"available\":" + String(f.available ? "true" : "false");
 #if GRID_LINE_TRIAL
-  json += ",\"grid_period_px\":" + num(f.grid.view.period);
+  json += ",\"black_band_width_px\":" + num(f.grid.view.period);
   json += ",\"grid_us\":" + String(f.grid.processing_us);
   json += ",\"grid_sequence\":" + String(f.grid.sequence);
   json += ",\"grid_age_ms\":" + String(f.grid.frame_us && foot_now>=f.grid.frame_us ?

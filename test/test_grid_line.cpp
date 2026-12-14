@@ -40,6 +40,58 @@ grid_line::View sample(float right, float yaw, float roll, float advance,
     return detector.measure();
 }
 
+void blackBandStudy() {
+    using namespace grid_study;
+    using namespace grid_line;
+    auto band=[](int y,int w,bool twin=false,int paper=205,int ink=32) {
+        Samples s{};
+        for (auto& col:s.column) for(int j=0;j<220;++j) {
+            bool dark=(j+10>=y-w/2 && j+10<y-w/2+w) ||
+                      (twin && j+10>=165 && j+10<178);
+            col[j]=uint8_t(dark?ink:paper);
+        }
+        detector.capture(s);
+        return detector.blackBand();
+    };
+    assert(!band(110,0).valid() && !band(110,13,true).valid());
+    assert(!band(110,45).valid() && !band(110,13,false,200,148).valid());
+    assert(!band(10,13).valid() && !band(229,13).valid());
+    const auto mid=band(113,13),left=band(137,13),right=band(89,13);
+    assert(mid.mask==View::Black && mid.period==13 && mid.y==113);
+    assert(band(113,9,false,115,21).valid() && band(113,18).valid());
+    grid_study::Guide delayed;
+    for(int i=0;i<4;++i) assert(delayed.observe(900000+i*80000,mid,0,0)==Match);
+    assert(delayed.mode(1140000)==grid_study::Guide::Stripe);
+    assert(delayed.mode(1250001)==grid_study::Guide::Gyro);
+    assert(delayed.observe(1300000,mid,0,0)==Match);
+    assert(delayed.mode(1300000)==grid_study::Guide::Stripe);
+    assert(delayed.observe(1460000,right,0,0)==Match);
+    assert(delayed.observe(1520000,left,0,0)==Inconsistent);
+    // Keep gyro and line direction aligned as a lateral translation
+    // changes the apparent image slope under perspective.
+    for (const auto& v:{left,right}) {
+        grid_study::Guide guide;
+        for(int i=0;i<5;++i) {
+            assert(guide.observe(i*60000,mid,0,0)==Match);
+            if(i<3) assert(guide.mode(i*60000)==grid_study::Guide::Gyro);
+        }
+        assert(guide.mode(240000)==grid_study::Guide::Stripe);
+        assert(guide.observe(300000,{},0,0)==InvalidView);
+        assert(guide.mode(300000)==grid_study::Guide::Gyro);
+        auto translated=v;
+        translated.slope=(v.y-mid.y)/457.f;
+        for(int i=0;i<3;++i) {
+            const int now=840000+i*60000;
+            assert(guide.observe(now,translated,0,0)==Match);
+            assert((guide.mode(now)==grid_study::Guide::Stripe)==(i==2));
+        }
+        assert(guide.reference(960000)*(113-v.y)>0);
+        assert(guide.mode(1070001)==grid_study::Guide::Gyro);
+        assert(guide.observe(1080000,mid,.22f,0)==Inconsistent);
+    }
+    puts("black band: edges, contrast, initial anchor, loss, reacquisition, sign and expiry PASS");
+}
+
 void tracking() {
     for (int mode=0;mode<4;++mode) {
         grid_line::Guide guide;
@@ -449,6 +501,7 @@ void energy() {
 }
 }
 int main() {
+    blackBandStudy();
     tracking(); staging(); walkingPriority(); sparse(); expiry(); recovery(); projectedGaps(); energy();
     compareGuidance(); randomGuidance();
     std::puts("grid and staged rows checks passed");

@@ -366,11 +366,12 @@ vm.runInContext(code,context);
     assert.match(element('work-description').textContent,/左右5°/);
     assert.match(element('run-model').textContent,/角速度に逆らう/);
   }
-  for (const suffix of ['grid45a','grid45b','grid45c','grid45d','grid45e','grid45f','grid45g','grid45h','grid45i','grid45j','grid45k','grid45l']) {
+  for (const suffix of ['grid45a','grid45b','grid45c','grid45d','grid45e','grid45f','grid45g','grid45h','grid45i','grid45j','grid45k','grid45l','grid45m']) {
     gate.diagnostic_build_id='walking-support-transfer-v39-walk8-step6-'+suffix;
     vm.runInContext('adoptStatus(gate);render(gate);renderWalkingProfile(stepEnergyProfile(gate))',context);
     assert.strictEqual(element('walking-start-direction').hidden,false);
-    assert.match(element('work-description').textContent,/白い実線/);
+    assert.match(element('work-description').textContent,suffix==='grid45m'?/幅4 mmの黒帯/:/白い実線/);
+    if(suffix==='grid45m') assert.match(element('run-percent').textContent,/黒帯/);
     assert.strictEqual(element('work-description').textContent.includes('比較用に記録'),suffix==='grid45j');
     assert.match(element('run-percent').textContent,/追跡が途切れても歩行は続きます/);
   }

@@ -898,6 +898,16 @@ static void lowerOverlapAdmission(){
 static void mountCalibration() {
 #if GRID_LINE_TRIAL
     // Positions are full camera x, even though the packed rows start at 160.
+    // White paper and a 4 mm band in the forward part of the same raw frame.
+    Plan paper;
+    paper.original=image(270,282);
+    for(int y=10;y<230;++y) for(int x=0;x<160;++x)
+      paper.original[320*foot_image_rows::rawYForLogical(y)+x]=(y>=107 && y<=119)?26:210;
+    auto bandTest=run({paper},true);
+    const auto& observation=bandTest.history[0].snapshot;
+    assert(observation.grid.view.mask==grid_line::View::Black);
+    assert(observation.grid.view.period==13 && observation.grid.view.y==113);
+    assert(equal(observation.latest.right_x,270) && equal(observation.latest.left_x,282));
     for (int x : {185,245,295,300}) {
         Plan p; p.original=image(x,x);
         auto result=run({p},true);

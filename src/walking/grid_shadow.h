@@ -64,17 +64,43 @@ public:
 
         // The first three consistent views set the initial line direction.
         const float residual=yaw-floorDirection(v,roll);
+        const bool black=v.mask==grid_line::View::Black;
+        // A unique band can be confirmed across one missed exposure. An
+        // old steering command still expires at 110 ms in mode().
+        const int continuity=black ? 180000 : grid_line::kFreshUs;
+        if (black && std::fabs(residual)>.14f) {invalidate();return Inconsistent;}
         if (anchors_<3) {
-            if (us>500000) return NoAnchor;
+            if (!black && us>500000) return NoAnchor;
+            if (black && (!matches_ || us-last_>continuity)) anchors_=0;
             if (anchors_ && std::fabs(residual-origin_)>kAngleGate) { invalidate(); return Inconsistent; }
             origin_+=(residual-origin_)/float(++anchors_);
         }
         if (std::fabs(residual-origin_)>kAngleGate) { invalidate(); return Inconsistent; }
         if (anchors_==3) {
-            if (bearingUs_<0 || us-bearingUs_>grid_line::kFreshUs) directions_=0;
+            if (bearingUs_<0 || us-bearingUs_>continuity) directions_=0;
             bias_+= (directions_ ? .22f : 1.f)*(residual-origin_-bias_);
             bearingUs_=us;
             if (directions_<2) ++directions_;
+        }
+        if (black) {
+            // A unique stripe can be found again without tracking a grid
+            // index. Project its centre at x=128 onto the flat floor (mm).
+            constexpr float c=.70710678f, u=(128.f-159.5f)/425.f;
+            const float y=(v.y-119.5f)/425.f, a=std::sin(roll), b=std::cos(roll);
+            const float t=(89*b+1.9f*a)/(b*c*(1+u)-a*y);
+            if (!std::isfinite(t) || t<75 || t>220) { invalidate(); return InvalidView; }
+            const float right=-1.9f*b+89*a+t*(-b*y-a*c*(1+u));
+            const float forward=t*c*(1-u)-16.5f;
+            const float psi=yaw-bias_;
+            const float offset=std::cos(psi)*right+std::sin(psi)*forward;
+            if (last_<0 || us-last_>continuity) matches_=0;
+            if (matches_ && std::fabs(offset-ratio_)>10.f) {invalidate();return Inconsistent;}
+            ratio_=offset;
+            const float target=bias_+grid_line::limit(offset/65.f,.45f);
+            aim_+=(matches_ ? .22f : 1.f)*(target-aim_);
+            last_=us; row_=v.y;
+            if (matches_<3) ++matches_;
+            return Match;
         }
         // Failure to identify the starting stripe never disables bearing.
         if (lost_) return Lost;
