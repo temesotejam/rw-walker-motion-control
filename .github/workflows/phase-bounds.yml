@@ -1,0 +1,30 @@
+name: Check bounded displacement on a periodic surface
+
+on:
+  push:
+    branches: ['codex/mat-phase-tests']
+    paths:
+      - 'analysis/phase_bounds/**'
+      - '.github/workflows/phase-bounds.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: analysis/phase_bounds
+      - name: Test the decoder on synthetic phase differences
+        working-directory: analysis/phase_bounds
+        run: |
+          set -euo pipefail
+          for compiler in g++ clang++; do
+            echo "### $compiler" >> "$GITHUB_STEP_SUMMARY"
+            "$compiler" -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -fno-fast-math -ffp-contract=off test_phase.cpp -o "$RUNNER_TEMP/test_phase"
+            "$RUNNER_TEMP/test_phase" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
